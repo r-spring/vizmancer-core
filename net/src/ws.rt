@@ -1,0 +1,109 @@
+// WebSocket, RFC 6455, version 13, no extensions, no subprotocols. ws:// only (no TLS).
+// Contract: a message (all fragments) <= max_msg else close 1009 + E_LIMIT; protocol violation -> close 1002 + E_PROTO;
+// invalid UTF-8 text -> close 1007 + E_PROTO; client frames are masked with fresh random keys, server frames unmasked.
+
+use crate::http::{Request, Response};
+use crate::tcp::{Conn, Limits};
+use crate::{fail, Fail, SocketAddr};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    Cont,
+    Text,
+    Binary,
+    Close,
+    Ping,
+    Pong,
+}
+
+#[derive(Drop)]
+pub struct Frame {
+    pub fin: bool,
+    pub op: Op,
+    pub data: Vec<u8>, // unmasked
+}
+
+#[derive(Drop)]
+pub enum Msg {
+    Text(String),
+    Binary(Vec<u8>),
+    Ping(Vec<u8>), // already answered with a Pong
+    Pong(Vec<u8>),
+    Close(u16, String), // 1005 if the peer sent no code; echoed already
+}
+
+/// Some((frame, bytes used)) or Ok(None) if incomplete. `from_client`: mask bit must be set iff true.
+/// E_PROTO: reserved bit or opcode, wrong masking, control frame fragmented or > 125 bytes,
+/// non-minimal or > 63-bit length. E_LIMIT: declared length > max_data (checked before the payload arrives).
+pub fn parse_frame(buf: &[u8], from_client: bool, max_data: usize) -> Result<Option<(Frame, usize)>, Fail> {
+    Err(fail(crate::E_PROTO, "todo"))
+}
+
+/// One frame, minimal length encoding, masked iff mask is Some.
+pub fn write_frame(frame: &Frame, mask: Option<[u8; 4]>) -> Vec<u8> {
+    Vec::new()
+}
+
+/// Sec-WebSocket-Accept for a Sec-WebSocket-Key (RFC 6455 4.2.2).
+pub fn accept_key(key: &str) -> String {
+    String::new()
+}
+
+/// The 101 response for a valid upgrade request (RFC 6455 4.2.1), else E_PROTO.
+pub fn upgrade_response(req: &Request) -> Result<Response, Fail> {
+    Err(fail(crate::E_PROTO, "todo"))
+}
+
+pub struct Ws {
+    conn: Conn,
+    client: bool,
+    max_msg: usize,
+    partial: Vec<u8>, // fragments of the unfinished message; <= max_msg
+    partial_op: Option<Op>,
+    sent_close: bool,
+    got_close: bool,
+}
+
+impl Ws {
+    /// Server side: queues upgrade_response(req) on a connection req was taken from. conn's send cap must hold it.
+    pub fn accept(conn: Conn, req: &Request, max_msg: usize) -> Result<Ws, Fail> {
+        Err(fail(crate::E_PROTO, "todo"))
+    }
+
+    /// Client side: TCP connect + handshake, verifying status 101 and Sec-WebSocket-Accept. BLOCKS up to timeout_ms.
+    /// lim.recv must be >= max_msg + 14 and lim.send likewise, else E_ARG.
+    #[unconfined]
+    pub fn connect(addr: SocketAddr, host: &str, path: &str, max_msg: usize, lim: Limits, timeout_ms: u64) -> Result<Ws, Fail> {
+        Err(fail(crate::E_IO, "todo"))
+    }
+
+    /// conn.poll().
+    #[unconfined]
+    pub fn poll(&mut self) -> Result<(), Fail> {
+        Err(fail(crate::E_IO, "todo"))
+    }
+
+    /// Next whole message from the receive queue, or None. Reassembles fragments, answers Ping and Close.
+    /// E_CLOSED once the peer closed and nothing remains. Unconfined: a client masks its replies with random keys.
+    #[unconfined]
+    pub fn next(&mut self) -> Result<Option<Msg>, Fail> {
+        Err(fail(crate::E_PROTO, "todo"))
+    }
+
+    /// Queues `msg` as one frame. E_FULL if it does not fit; E_CLOSED after a Close was sent;
+    /// E_ARG for a control payload > 125 bytes (Close reason > 123) or a close code not allowed on the wire.
+    #[unconfined]
+    pub fn send(&mut self, msg: &Msg) -> Result<(), Fail> {
+        Err(fail(crate::E_PROTO, "todo"))
+    }
+
+    /// True once Close has gone both ways, or the TCP connection is Closed.
+    pub fn is_closed(&self) -> bool {
+        false
+    }
+
+    /// Bytes not yet handed to the OS.
+    pub fn pending(&self) -> usize {
+        self.conn.pending()
+    }
+}

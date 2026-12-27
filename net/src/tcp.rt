@@ -1,0 +1,105 @@
+// Non-blocking TCP with a bounded queue each way.
+// Contract: a full receive queue stops socket reads (TCP flow control applies; nothing is lost);
+// `send` is all-or-nothing; queued bytes are written in order.
+
+use std::net::{TcpListener, TcpStream};
+
+use crate::queue::ByteQueue;
+use crate::{fail, Fail, SocketAddr};
+
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub recv: usize, // receive queue cap, bytes, > 0
+    pub send: usize, // send queue cap, bytes, > 0
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Open,
+    PeerClosed, // peer's EOF seen; received() may still hold data; send still allowed
+    Closed, // both directions done, or failed; received() may still hold data
+}
+
+pub struct Listener {
+    sock: TcpListener,
+}
+
+impl Listener {
+    /// Bound, listening, non-blocking. Port 0 = OS picks.
+    #[unconfined]
+    pub fn bind(addr: SocketAddr) -> Result<Listener, Fail> {
+        Err(fail(crate::E_IO, "todo"))
+    }
+
+    #[unconfined]
+    pub fn local_addr(&self) -> Result<SocketAddr, Fail> {
+        Err(fail(crate::E_IO, "todo"))
+    }
+
+    /// Ok(None) if no connection waits. E_ARG if a limit is 0.
+    #[unconfined]
+    pub fn accept(&self, lim: Limits) -> Result<Option<Conn>, Fail> {
+        Err(fail(crate::E_IO, "todo"))
+    }
+}
+
+pub struct Conn {
+    sock: TcpStream,
+    rx: ByteQueue,
+    tx: ByteQueue,
+    state: State,
+    closing: bool, // close() called
+    shut: bool, // write side shut down
+}
+
+impl Conn {
+    /// BLOCKS up to timeout_ms (> 0, else E_ARG); E_TIMEOUT / E_IO.
+    #[unconfined]
+    pub fn connect(addr: SocketAddr, timeout_ms: u64, lim: Limits) -> Result<Conn, Fail> {
+        Err(fail(crate::E_IO, "todo"))
+    }
+
+    /// Pump: writes queued bytes and reads into free receive space until the socket would block.
+    /// Work is bounded by the caps. Peer EOF -> PeerClosed. E_IO on socket error -> Closed (send queue dropped).
+    #[unconfined]
+    pub fn poll(&mut self) -> Result<(), Fail> {
+        Err(fail(crate::E_IO, "todo"))
+    }
+
+    /// Queues all of `data` or nothing. E_FULL if data.len() > space(); E_CLOSED after close() or Closed.
+    pub fn send(&mut self, data: &[u8]) -> Result<(), Fail> {
+        Err(fail(crate::E_IO, "todo"))
+    }
+
+    /// Free bytes in the send queue.
+    pub fn space(&self) -> usize {
+        self.tx.space()
+    }
+
+    /// Bytes queued and not yet handed to the OS.
+    pub fn pending(&self) -> usize {
+        self.tx.len()
+    }
+
+    /// Received, unconsumed bytes, oldest first.
+    pub fn received(&self) -> &[u8] {
+        self.rx.peek()
+    }
+
+    /// True if the receive queue is at its cap.
+    pub fn recv_full(&self) -> bool {
+        self.rx.space() == 0
+    }
+
+    pub fn consume(&mut self, n: usize) {
+        self.rx.consume(n)
+    }
+
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    /// No further send. Later polls flush the queue, then shut the write side.
+    /// Closed once shut and the peer's EOF is seen. Idempotent.
+    pub fn close(&mut self) {}
+}

@@ -1,0 +1,45 @@
+// Bounded byte FIFO. Contract: len() <= cap() always; bytes leave in the order pushed.
+
+#[derive(Drop)]
+pub struct ByteQueue {
+    buf: Vec<u8>,
+    head: usize, // head <= buf.len(); live bytes are buf[head..]
+    cap: usize,
+}
+
+impl ByteQueue {
+    /// Empty queue. Allocates lazily.
+    pub fn new(cap: usize) -> ByteQueue {
+        ByteQueue { buf: Vec::new(), head: 0, cap }
+    }
+
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    pub fn len(&self) -> usize {
+        self.buf.len() - self.head
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// cap() - len()
+    pub fn space(&self) -> usize {
+        self.cap - self.len()
+    }
+
+    /// Appends the longest prefix of `data` that fits; returns its length = min(data.len(), space()).
+    pub fn push(&mut self, data: &[u8]) -> usize {
+        0
+    }
+
+    /// All queued bytes, oldest first, contiguous.
+    pub fn peek(&self) -> &[u8] {
+        &self.buf[self.head..]
+    }
+
+    /// Drops the oldest min(n, len()) bytes. Memory held stays O(cap).
+    pub fn consume(&mut self, n: usize) {}
+}

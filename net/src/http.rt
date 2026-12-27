@@ -1,0 +1,83 @@
+// HTTP/1.1 message codec (RFC 9112, semantics RFC 9110) plus helpers over tcp::Conn.
+// Contract: parse_* never consume more than one message; Ok(None) = need more bytes;
+// head (start line + headers, through CRLF CRLF) <= lim.head else E_LIMIT; decoded body <= lim.body else E_LIMIT.
+// Malformed input -> E_PROTO, including: bare CR or LF, whitespace before ':', obs-fold,
+// Content-Length together with Transfer-Encoding, differing Content-Length values,
+// request Transfer-Encoding whose final coding is not chunked. Only the chunked coding is decoded (other -> E_PROTO);
+// chunk extensions and trailers are skipped. Bodies are returned de-chunked.
+
+use crate::tcp::{Conn, Limits};
+use crate::{fail, Fail, SocketAddr};
+
+#[derive(Drop)]
+pub struct Header {
+    pub name: String, // token; compared case-insensitively
+    pub value: String, // surrounding SP/HTAB trimmed
+}
+
+#[derive(Drop)]
+pub struct Request {
+    pub method: String,
+    pub target: String,
+    pub headers: Vec<Header>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Drop)]
+pub struct Response {
+    pub status: u16, // 100..=999
+    pub reason: String,
+    pub headers: Vec<Header>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+pub struct HttpLimits {
+    pub head: usize,
+    pub body: usize,
+}
+
+/// Value of the first header named `name`.
+pub fn header<'a>(headers: &'a [Header], name: &str) -> Option<&'a str> {
+    None
+}
+
+/// Some((request, bytes used)). No Content-Length and no Transfer-Encoding = empty body.
+pub fn parse_request(buf: &[u8], lim: HttpLimits) -> Result<Option<(Request, usize)>, Fail> {
+    Err(fail(crate::E_PROTO, "todo"))
+}
+
+/// `head_request`: the request was HEAD, so no body. 1xx, 204, 304 have no body.
+/// With neither length header the body runs to `eof` (RFC 9112 6.3).
+pub fn parse_response(buf: &[u8], lim: HttpLimits, head_request: bool, eof: bool) -> Result<Option<(Response, usize)>, Fail> {
+    Err(fail(crate::E_PROTO, "todo"))
+}
+
+/// Serialises with a Content-Length it computes (omitted when body is empty and method is GET, HEAD, DELETE, OPTIONS).
+/// E_ARG if a field holds CR, LF or NUL, a name or method is not a token, target is empty or holds SP,
+/// or headers name Content-Length or Transfer-Encoding.
+pub fn write_request(req: &Request) -> Result<Vec<u8>, Fail> {
+    Err(fail(crate::E_ARG, "todo"))
+}
+
+/// As write_request; Content-Length is omitted for 1xx, 204, 304 (those require an empty body, else E_ARG).
+pub fn write_response(res: &Response) -> Result<Vec<u8>, Fail> {
+    Err(fail(crate::E_ARG, "todo"))
+}
+
+/// Takes one request out of the receive queue; does not poll.
+/// E_LIMIT if the queue is full and still incomplete; E_CLOSED if the peer closed and no whole request remains.
+pub fn take_request(conn: &mut Conn, lim: HttpLimits) -> Result<Option<Request>, Fail> {
+    Err(fail(crate::E_PROTO, "todo"))
+}
+
+/// Response counterpart of take_request.
+pub fn take_response(conn: &mut Conn, lim: HttpLimits, head_request: bool) -> Result<Option<Response>, Fail> {
+    Err(fail(crate::E_PROTO, "todo"))
+}
+
+/// One request on a new connection; skips 1xx responses; closes. BLOCKS up to timeout_ms overall.
+#[unconfined]
+pub fn fetch(addr: SocketAddr, req: &Request, lim: HttpLimits, timeout_ms: u64) -> Result<Response, Fail> {
+    Err(fail(crate::E_IO, "todo"))
+}
