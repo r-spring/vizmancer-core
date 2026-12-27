@@ -1,0 +1,497 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Vec ⦃this_target : ThisTarget⦄ where
+
+from Rattle.math.crate.needs use
+    vec-impl-V2-add-returns-clause-add_x-goal,
+    vec-impl-V2-add-returns-clause-add_y-goal,
+    vec-impl-V2-sub-returns-clause-sub_x-goal,
+    vec-impl-V2-sub-returns-clause-sub_y-goal,
+    vec-impl-V2-scale-returns-clause-scale_x-goal,
+    vec-impl-V2-scale-returns-clause-scale_y-goal,
+    vec-impl-V2-dot-returns-goal,
+    vec-impl-V2-lerp-returns-clause-lerp_x-goal,
+    vec-impl-V2-lerp-returns-clause-lerp_y-goal,
+    vec-impl-V3-add-returns-clause-add_x-goal,
+    vec-impl-V3-add-returns-clause-add_y-goal,
+    vec-impl-V3-add-returns-clause-add_z-goal,
+    vec-impl-V3-sub-returns-clause-sub_x-goal,
+    vec-impl-V3-sub-returns-clause-sub_y-goal,
+    vec-impl-V3-sub-returns-clause-sub_z-goal,
+    vec-impl-V3-scale-returns-clause-scale_x-goal,
+    vec-impl-V3-scale-returns-clause-scale_y-goal,
+    vec-impl-V3-scale-returns-clause-scale_z-goal,
+    vec-impl-V3-dot-returns-goal,
+    vec-impl-V3-lerp-returns-clause-lerp_x-goal,
+    vec-impl-V3-lerp-returns-clause-lerp_y-goal,
+    vec-impl-V3-lerp-returns-clause-lerp_z-goal,
+    vec-impl-V3-cross-returns-clause-cross_x-goal,
+    vec-impl-V3-cross-returns-clause-cross_y-goal,
+    vec-impl-V3-cross-returns-clause-cross_z-goal,
+    vec-impl-V4-add-returns-clause-add_x-goal,
+    vec-impl-V4-add-returns-clause-add_y-goal,
+    vec-impl-V4-add-returns-clause-add_z-goal,
+    vec-impl-V4-add-returns-clause-add_w-goal,
+    vec-impl-V4-sub-returns-clause-sub_x-goal,
+    vec-impl-V4-sub-returns-clause-sub_y-goal,
+    vec-impl-V4-sub-returns-clause-sub_z-goal,
+    vec-impl-V4-sub-returns-clause-sub_w-goal,
+    vec-impl-V4-scale-returns-clause-scale_x-goal,
+    vec-impl-V4-scale-returns-clause-scale_y-goal,
+    vec-impl-V4-scale-returns-clause-scale_z-goal,
+    vec-impl-V4-scale-returns-clause-scale_w-goal,
+    vec-impl-V4-dot-returns-goal,
+    vec-impl-V4-lerp-returns-clause-lerp_x-goal,
+    vec-impl-V4-lerp-returns-clause-lerp_y-goal,
+    vec-impl-V4-lerp-returns-clause-lerp_z-goal,
+    vec-impl-V4-lerp-returns-clause-lerp_w-goal
+from Rattle.math.crate.proofs.Floats use adds, kept, muls, one-fits, own, subs
+from RattleIeee.Arithmetic use add, mul, sub
+from RattleIeee.Bits use of_bits
+from RattleIeee.Float use binary32
+
+pub vec-impl-V2-add-returns-clause-add_x {𝓁} : vec-impl-V2-add-returns-clause-add_x-goal {𝓁}
+vec-impl-V2-add-returns-clause-add_x known =
+    adds known.args.self.x known.args.o.x
+      (own known.ranges.self-x.0)
+      (own known.ranges.o-x.0)
+      known.add.ensures.value
+
+pub vec-impl-V2-add-returns-clause-add_y {𝓁} : vec-impl-V2-add-returns-clause-add_y-goal {𝓁}
+vec-impl-V2-add-returns-clause-add_y known =
+    adds known.args.self.y known.args.o.y
+      (own known.ranges.self-y.0)
+      (own known.ranges.o-y.0)
+      known.add-2.ensures.value
+
+pub vec-impl-V2-sub-returns-clause-sub_x {𝓁} : vec-impl-V2-sub-returns-clause-sub_x-goal {𝓁}
+vec-impl-V2-sub-returns-clause-sub_x known =
+    subs known.args.self.x known.args.o.x
+      (own known.ranges.self-x.0)
+      (own known.ranges.o-x.0)
+      known.sub.ensures.value
+
+pub vec-impl-V2-sub-returns-clause-sub_y {𝓁} : vec-impl-V2-sub-returns-clause-sub_y-goal {𝓁}
+vec-impl-V2-sub-returns-clause-sub_y known =
+    subs known.args.self.y known.args.o.y
+      (own known.ranges.self-y.0)
+      (own known.ranges.o-y.0)
+      known.sub-2.ensures.value
+
+pub vec-impl-V2-scale-returns-clause-scale_x {𝓁} : vec-impl-V2-scale-returns-clause-scale_x-goal {𝓁}
+vec-impl-V2-scale-returns-clause-scale_x known =
+    muls known.args.self.x known.args.s
+      (own known.ranges.self-x.0)
+      (own known.ranges.s.0)
+      known.mul.ensures.value
+
+pub vec-impl-V2-scale-returns-clause-scale_y {𝓁} : vec-impl-V2-scale-returns-clause-scale_y-goal {𝓁}
+vec-impl-V2-scale-returns-clause-scale_y known =
+    muls known.args.self.y known.args.s
+      (own known.ranges.self-y.0)
+      (own known.ranges.s.0)
+      known.mul-2.ensures.value
+
+pub vec-impl-V2-dot-returns {𝓁} : vec-impl-V2-dot-returns-goal {𝓁}
+vec-impl-V2-dot-returns known =
+    adds (mul binary32 known.args.self.x known.args.o.x) (mul binary32 known.args.self.y known.args.o.y)
+      (kept known.mul.range.0
+        (muls known.args.self.x known.args.o.x
+          (own known.ranges.self-x.0)
+          (own known.ranges.o-x.0)
+          known.mul.ensures.value))
+      (kept known.mul-2.range.0
+        (muls known.args.self.y known.args.o.y
+          (own known.ranges.self-y.0)
+          (own known.ranges.o-y.0)
+          known.mul-2.ensures.value))
+      known.add.ensures.value
+
+pub vec-impl-V2-lerp-returns-clause-lerp_x {𝓁} : vec-impl-V2-lerp-returns-clause-lerp_x-goal {𝓁}
+vec-impl-V2-lerp-returns-clause-lerp_x known =
+    adds (mul binary32 known.args.self.x (sub binary32 (of_bits binary32 1065353216) known.args.t)) (mul binary32 known.args.o.x known.args.t)
+      (kept known.mul.range.0
+        (muls known.args.self.x (sub binary32 (of_bits binary32 1065353216) known.args.t)
+          (own known.ranges.self-x.0)
+          (kept known.sub-s.range.0
+            (subs (of_bits binary32 1065353216) known.args.t (own one-fits) (own known.ranges.t.0) known.sub-s.ensures.value))
+          known.mul.ensures.value))
+      (kept known.mul-2.range.0
+        (muls known.args.o.x known.args.t
+          (own known.ranges.o-x.0)
+          (own known.ranges.t.0)
+          known.mul-2.ensures.value))
+      known.add.ensures.value
+
+pub vec-impl-V2-lerp-returns-clause-lerp_y {𝓁} : vec-impl-V2-lerp-returns-clause-lerp_y-goal {𝓁}
+vec-impl-V2-lerp-returns-clause-lerp_y known =
+    adds (mul binary32 known.args.self.y (sub binary32 (of_bits binary32 1065353216) known.args.t)) (mul binary32 known.args.o.y known.args.t)
+      (kept known.mul-3.range.0
+        (muls known.args.self.y (sub binary32 (of_bits binary32 1065353216) known.args.t)
+          (own known.ranges.self-y.0)
+          (kept known.sub-s.range.0
+            (subs (of_bits binary32 1065353216) known.args.t (own one-fits) (own known.ranges.t.0) known.sub-s.ensures.value))
+          known.mul-3.ensures.value))
+      (kept known.mul-4.range.0
+        (muls known.args.o.y known.args.t
+          (own known.ranges.o-y.0)
+          (own known.ranges.t.0)
+          known.mul-4.ensures.value))
+      known.add-2.ensures.value
+
+pub vec-impl-V3-add-returns-clause-add_x {𝓁} : vec-impl-V3-add-returns-clause-add_x-goal {𝓁}
+vec-impl-V3-add-returns-clause-add_x known =
+    adds known.args.self.x known.args.o.x
+      (own known.ranges.self-x.0)
+      (own known.ranges.o-x.0)
+      known.add.ensures.value
+
+pub vec-impl-V3-add-returns-clause-add_y {𝓁} : vec-impl-V3-add-returns-clause-add_y-goal {𝓁}
+vec-impl-V3-add-returns-clause-add_y known =
+    adds known.args.self.y known.args.o.y
+      (own known.ranges.self-y.0)
+      (own known.ranges.o-y.0)
+      known.add-2.ensures.value
+
+pub vec-impl-V3-add-returns-clause-add_z {𝓁} : vec-impl-V3-add-returns-clause-add_z-goal {𝓁}
+vec-impl-V3-add-returns-clause-add_z known =
+    adds known.args.self.z known.args.o.z
+      (own known.ranges.self-z.0)
+      (own known.ranges.o-z.0)
+      known.add-3.ensures.value
+
+pub vec-impl-V3-sub-returns-clause-sub_x {𝓁} : vec-impl-V3-sub-returns-clause-sub_x-goal {𝓁}
+vec-impl-V3-sub-returns-clause-sub_x known =
+    subs known.args.self.x known.args.o.x
+      (own known.ranges.self-x.0)
+      (own known.ranges.o-x.0)
+      known.sub.ensures.value
+
+pub vec-impl-V3-sub-returns-clause-sub_y {𝓁} : vec-impl-V3-sub-returns-clause-sub_y-goal {𝓁}
+vec-impl-V3-sub-returns-clause-sub_y known =
+    subs known.args.self.y known.args.o.y
+      (own known.ranges.self-y.0)
+      (own known.ranges.o-y.0)
+      known.sub-2.ensures.value
+
+pub vec-impl-V3-sub-returns-clause-sub_z {𝓁} : vec-impl-V3-sub-returns-clause-sub_z-goal {𝓁}
+vec-impl-V3-sub-returns-clause-sub_z known =
+    subs known.args.self.z known.args.o.z
+      (own known.ranges.self-z.0)
+      (own known.ranges.o-z.0)
+      known.sub-3.ensures.value
+
+pub vec-impl-V3-scale-returns-clause-scale_x {𝓁} : vec-impl-V3-scale-returns-clause-scale_x-goal {𝓁}
+vec-impl-V3-scale-returns-clause-scale_x known =
+    muls known.args.self.x known.args.s
+      (own known.ranges.self-x.0)
+      (own known.ranges.s.0)
+      known.mul.ensures.value
+
+pub vec-impl-V3-scale-returns-clause-scale_y {𝓁} : vec-impl-V3-scale-returns-clause-scale_y-goal {𝓁}
+vec-impl-V3-scale-returns-clause-scale_y known =
+    muls known.args.self.y known.args.s
+      (own known.ranges.self-y.0)
+      (own known.ranges.s.0)
+      known.mul-2.ensures.value
+
+pub vec-impl-V3-scale-returns-clause-scale_z {𝓁} : vec-impl-V3-scale-returns-clause-scale_z-goal {𝓁}
+vec-impl-V3-scale-returns-clause-scale_z known =
+    muls known.args.self.z known.args.s
+      (own known.ranges.self-z.0)
+      (own known.ranges.s.0)
+      known.mul-3.ensures.value
+
+pub vec-impl-V3-dot-returns {𝓁} : vec-impl-V3-dot-returns-goal {𝓁}
+vec-impl-V3-dot-returns known =
+    adds (add binary32 (mul binary32 known.args.self.x known.args.o.x) (mul binary32 known.args.self.y known.args.o.y)) (mul binary32 known.args.self.z known.args.o.z)
+      (kept known.add.range.0
+        (adds (mul binary32 known.args.self.x known.args.o.x) (mul binary32 known.args.self.y known.args.o.y)
+          (kept known.mul.range.0
+            (muls known.args.self.x known.args.o.x
+              (own known.ranges.self-x.0)
+              (own known.ranges.o-x.0)
+              known.mul.ensures.value))
+          (kept known.mul-2.range.0
+            (muls known.args.self.y known.args.o.y
+              (own known.ranges.self-y.0)
+              (own known.ranges.o-y.0)
+              known.mul-2.ensures.value))
+          known.add.ensures.value))
+      (kept known.mul-3.range.0
+        (muls known.args.self.z known.args.o.z
+          (own known.ranges.self-z.0)
+          (own known.ranges.o-z.0)
+          known.mul-3.ensures.value))
+      known.add-2.ensures.value
+
+pub vec-impl-V3-lerp-returns-clause-lerp_x {𝓁} : vec-impl-V3-lerp-returns-clause-lerp_x-goal {𝓁}
+vec-impl-V3-lerp-returns-clause-lerp_x known =
+    adds (mul binary32 known.args.self.x (sub binary32 (of_bits binary32 1065353216) known.args.t)) (mul binary32 known.args.o.x known.args.t)
+      (kept known.mul.range.0
+        (muls known.args.self.x (sub binary32 (of_bits binary32 1065353216) known.args.t)
+          (own known.ranges.self-x.0)
+          (kept known.sub-s.range.0
+            (subs (of_bits binary32 1065353216) known.args.t (own one-fits) (own known.ranges.t.0) known.sub-s.ensures.value))
+          known.mul.ensures.value))
+      (kept known.mul-2.range.0
+        (muls known.args.o.x known.args.t
+          (own known.ranges.o-x.0)
+          (own known.ranges.t.0)
+          known.mul-2.ensures.value))
+      known.add.ensures.value
+
+pub vec-impl-V3-lerp-returns-clause-lerp_y {𝓁} : vec-impl-V3-lerp-returns-clause-lerp_y-goal {𝓁}
+vec-impl-V3-lerp-returns-clause-lerp_y known =
+    adds (mul binary32 known.args.self.y (sub binary32 (of_bits binary32 1065353216) known.args.t)) (mul binary32 known.args.o.y known.args.t)
+      (kept known.mul-3.range.0
+        (muls known.args.self.y (sub binary32 (of_bits binary32 1065353216) known.args.t)
+          (own known.ranges.self-y.0)
+          (kept known.sub-s.range.0
+            (subs (of_bits binary32 1065353216) known.args.t (own one-fits) (own known.ranges.t.0) known.sub-s.ensures.value))
+          known.mul-3.ensures.value))
+      (kept known.mul-4.range.0
+        (muls known.args.o.y known.args.t
+          (own known.ranges.o-y.0)
+          (own known.ranges.t.0)
+          known.mul-4.ensures.value))
+      known.add-2.ensures.value
+
+pub vec-impl-V3-lerp-returns-clause-lerp_z {𝓁} : vec-impl-V3-lerp-returns-clause-lerp_z-goal {𝓁}
+vec-impl-V3-lerp-returns-clause-lerp_z known =
+    adds (mul binary32 known.args.self.z (sub binary32 (of_bits binary32 1065353216) known.args.t)) (mul binary32 known.args.o.z known.args.t)
+      (kept known.mul-5.range.0
+        (muls known.args.self.z (sub binary32 (of_bits binary32 1065353216) known.args.t)
+          (own known.ranges.self-z.0)
+          (kept known.sub-s.range.0
+            (subs (of_bits binary32 1065353216) known.args.t (own one-fits) (own known.ranges.t.0) known.sub-s.ensures.value))
+          known.mul-5.ensures.value))
+      (kept known.mul-6.range.0
+        (muls known.args.o.z known.args.t
+          (own known.ranges.o-z.0)
+          (own known.ranges.t.0)
+          known.mul-6.ensures.value))
+      known.add-3.ensures.value
+
+pub vec-impl-V3-cross-returns-clause-cross_x {𝓁} : vec-impl-V3-cross-returns-clause-cross_x-goal {𝓁}
+vec-impl-V3-cross-returns-clause-cross_x known =
+    subs (mul binary32 known.args.self.y known.args.o.z) (mul binary32 known.args.self.z known.args.o.y)
+      (kept known.mul.range.0
+        (muls known.args.self.y known.args.o.z
+          (own known.ranges.self-y.0)
+          (own known.ranges.o-z.0)
+          known.mul.ensures.value))
+      (kept known.mul-2.range.0
+        (muls known.args.self.z known.args.o.y
+          (own known.ranges.self-z.0)
+          (own known.ranges.o-y.0)
+          known.mul-2.ensures.value))
+      known.sub.ensures.value
+
+pub vec-impl-V3-cross-returns-clause-cross_y {𝓁} : vec-impl-V3-cross-returns-clause-cross_y-goal {𝓁}
+vec-impl-V3-cross-returns-clause-cross_y known =
+    subs (mul binary32 known.args.self.z known.args.o.x) (mul binary32 known.args.self.x known.args.o.z)
+      (kept known.mul-3.range.0
+        (muls known.args.self.z known.args.o.x
+          (own known.ranges.self-z.0)
+          (own known.ranges.o-x.0)
+          known.mul-3.ensures.value))
+      (kept known.mul-4.range.0
+        (muls known.args.self.x known.args.o.z
+          (own known.ranges.self-x.0)
+          (own known.ranges.o-z.0)
+          known.mul-4.ensures.value))
+      known.sub-2.ensures.value
+
+pub vec-impl-V3-cross-returns-clause-cross_z {𝓁} : vec-impl-V3-cross-returns-clause-cross_z-goal {𝓁}
+vec-impl-V3-cross-returns-clause-cross_z known =
+    subs (mul binary32 known.args.self.x known.args.o.y) (mul binary32 known.args.self.y known.args.o.x)
+      (kept known.mul-5.range.0
+        (muls known.args.self.x known.args.o.y
+          (own known.ranges.self-x.0)
+          (own known.ranges.o-y.0)
+          known.mul-5.ensures.value))
+      (kept known.mul-6.range.0
+        (muls known.args.self.y known.args.o.x
+          (own known.ranges.self-y.0)
+          (own known.ranges.o-x.0)
+          known.mul-6.ensures.value))
+      known.sub-3.ensures.value
+
+pub vec-impl-V4-add-returns-clause-add_x {𝓁} : vec-impl-V4-add-returns-clause-add_x-goal {𝓁}
+vec-impl-V4-add-returns-clause-add_x known =
+    adds known.args.self.x known.args.o.x
+      (own known.ranges.self-x.0)
+      (own known.ranges.o-x.0)
+      known.add.ensures.value
+
+pub vec-impl-V4-add-returns-clause-add_y {𝓁} : vec-impl-V4-add-returns-clause-add_y-goal {𝓁}
+vec-impl-V4-add-returns-clause-add_y known =
+    adds known.args.self.y known.args.o.y
+      (own known.ranges.self-y.0)
+      (own known.ranges.o-y.0)
+      known.add-2.ensures.value
+
+pub vec-impl-V4-add-returns-clause-add_z {𝓁} : vec-impl-V4-add-returns-clause-add_z-goal {𝓁}
+vec-impl-V4-add-returns-clause-add_z known =
+    adds known.args.self.z known.args.o.z
+      (own known.ranges.self-z.0)
+      (own known.ranges.o-z.0)
+      known.add-3.ensures.value
+
+pub vec-impl-V4-add-returns-clause-add_w {𝓁} : vec-impl-V4-add-returns-clause-add_w-goal {𝓁}
+vec-impl-V4-add-returns-clause-add_w known =
+    adds known.args.self.w known.args.o.w
+      (own known.ranges.self-w.0)
+      (own known.ranges.o-w.0)
+      known.add-4.ensures.value
+
+pub vec-impl-V4-sub-returns-clause-sub_x {𝓁} : vec-impl-V4-sub-returns-clause-sub_x-goal {𝓁}
+vec-impl-V4-sub-returns-clause-sub_x known =
+    subs known.args.self.x known.args.o.x
+      (own known.ranges.self-x.0)
+      (own known.ranges.o-x.0)
+      known.sub.ensures.value
+
+pub vec-impl-V4-sub-returns-clause-sub_y {𝓁} : vec-impl-V4-sub-returns-clause-sub_y-goal {𝓁}
+vec-impl-V4-sub-returns-clause-sub_y known =
+    subs known.args.self.y known.args.o.y
+      (own known.ranges.self-y.0)
+      (own known.ranges.o-y.0)
+      known.sub-2.ensures.value
+
+pub vec-impl-V4-sub-returns-clause-sub_z {𝓁} : vec-impl-V4-sub-returns-clause-sub_z-goal {𝓁}
+vec-impl-V4-sub-returns-clause-sub_z known =
+    subs known.args.self.z known.args.o.z
+      (own known.ranges.self-z.0)
+      (own known.ranges.o-z.0)
+      known.sub-3.ensures.value
+
+pub vec-impl-V4-sub-returns-clause-sub_w {𝓁} : vec-impl-V4-sub-returns-clause-sub_w-goal {𝓁}
+vec-impl-V4-sub-returns-clause-sub_w known =
+    subs known.args.self.w known.args.o.w
+      (own known.ranges.self-w.0)
+      (own known.ranges.o-w.0)
+      known.sub-4.ensures.value
+
+pub vec-impl-V4-scale-returns-clause-scale_x {𝓁} : vec-impl-V4-scale-returns-clause-scale_x-goal {𝓁}
+vec-impl-V4-scale-returns-clause-scale_x known =
+    muls known.args.self.x known.args.s
+      (own known.ranges.self-x.0)
+      (own known.ranges.s.0)
+      known.mul.ensures.value
+
+pub vec-impl-V4-scale-returns-clause-scale_y {𝓁} : vec-impl-V4-scale-returns-clause-scale_y-goal {𝓁}
+vec-impl-V4-scale-returns-clause-scale_y known =
+    muls known.args.self.y known.args.s
+      (own known.ranges.self-y.0)
+      (own known.ranges.s.0)
+      known.mul-2.ensures.value
+
+pub vec-impl-V4-scale-returns-clause-scale_z {𝓁} : vec-impl-V4-scale-returns-clause-scale_z-goal {𝓁}
+vec-impl-V4-scale-returns-clause-scale_z known =
+    muls known.args.self.z known.args.s
+      (own known.ranges.self-z.0)
+      (own known.ranges.s.0)
+      known.mul-3.ensures.value
+
+pub vec-impl-V4-scale-returns-clause-scale_w {𝓁} : vec-impl-V4-scale-returns-clause-scale_w-goal {𝓁}
+vec-impl-V4-scale-returns-clause-scale_w known =
+    muls known.args.self.w known.args.s
+      (own known.ranges.self-w.0)
+      (own known.ranges.s.0)
+      known.mul-4.ensures.value
+
+pub vec-impl-V4-dot-returns {𝓁} : vec-impl-V4-dot-returns-goal {𝓁}
+vec-impl-V4-dot-returns known =
+    adds (add binary32 (add binary32 (mul binary32 known.args.self.x known.args.o.x) (mul binary32 known.args.self.y known.args.o.y)) (mul binary32 known.args.self.z known.args.o.z)) (mul binary32 known.args.self.w known.args.o.w)
+      (kept known.add-2.range.0
+        (adds (add binary32 (mul binary32 known.args.self.x known.args.o.x) (mul binary32 known.args.self.y known.args.o.y)) (mul binary32 known.args.self.z known.args.o.z)
+          (kept known.add.range.0
+            (adds (mul binary32 known.args.self.x known.args.o.x) (mul binary32 known.args.self.y known.args.o.y)
+              (kept known.mul.range.0
+                (muls known.args.self.x known.args.o.x
+                  (own known.ranges.self-x.0)
+                  (own known.ranges.o-x.0)
+                  known.mul.ensures.value))
+              (kept known.mul-2.range.0
+                (muls known.args.self.y known.args.o.y
+                  (own known.ranges.self-y.0)
+                  (own known.ranges.o-y.0)
+                  known.mul-2.ensures.value))
+              known.add.ensures.value))
+          (kept known.mul-3.range.0
+            (muls known.args.self.z known.args.o.z
+              (own known.ranges.self-z.0)
+              (own known.ranges.o-z.0)
+              known.mul-3.ensures.value))
+          known.add-2.ensures.value))
+      (kept known.mul-4.range.0
+        (muls known.args.self.w known.args.o.w
+          (own known.ranges.self-w.0)
+          (own known.ranges.o-w.0)
+          known.mul-4.ensures.value))
+      known.add-3.ensures.value
+
+pub vec-impl-V4-lerp-returns-clause-lerp_x {𝓁} : vec-impl-V4-lerp-returns-clause-lerp_x-goal {𝓁}
+vec-impl-V4-lerp-returns-clause-lerp_x known =
+    adds (mul binary32 known.args.self.x (sub binary32 (of_bits binary32 1065353216) known.args.t)) (mul binary32 known.args.o.x known.args.t)
+      (kept known.mul.range.0
+        (muls known.args.self.x (sub binary32 (of_bits binary32 1065353216) known.args.t)
+          (own known.ranges.self-x.0)
+          (kept known.sub-s.range.0
+            (subs (of_bits binary32 1065353216) known.args.t (own one-fits) (own known.ranges.t.0) known.sub-s.ensures.value))
+          known.mul.ensures.value))
+      (kept known.mul-2.range.0
+        (muls known.args.o.x known.args.t
+          (own known.ranges.o-x.0)
+          (own known.ranges.t.0)
+          known.mul-2.ensures.value))
+      known.add.ensures.value
+
+pub vec-impl-V4-lerp-returns-clause-lerp_y {𝓁} : vec-impl-V4-lerp-returns-clause-lerp_y-goal {𝓁}
+vec-impl-V4-lerp-returns-clause-lerp_y known =
+    adds (mul binary32 known.args.self.y (sub binary32 (of_bits binary32 1065353216) known.args.t)) (mul binary32 known.args.o.y known.args.t)
+      (kept known.mul-3.range.0
+        (muls known.args.self.y (sub binary32 (of_bits binary32 1065353216) known.args.t)
+          (own known.ranges.self-y.0)
+          (kept known.sub-s.range.0
+            (subs (of_bits binary32 1065353216) known.args.t (own one-fits) (own known.ranges.t.0) known.sub-s.ensures.value))
+          known.mul-3.ensures.value))
+      (kept known.mul-4.range.0
+        (muls known.args.o.y known.args.t
+          (own known.ranges.o-y.0)
+          (own known.ranges.t.0)
+          known.mul-4.ensures.value))
+      known.add-2.ensures.value
+
+pub vec-impl-V4-lerp-returns-clause-lerp_z {𝓁} : vec-impl-V4-lerp-returns-clause-lerp_z-goal {𝓁}
+vec-impl-V4-lerp-returns-clause-lerp_z known =
+    adds (mul binary32 known.args.self.z (sub binary32 (of_bits binary32 1065353216) known.args.t)) (mul binary32 known.args.o.z known.args.t)
+      (kept known.mul-5.range.0
+        (muls known.args.self.z (sub binary32 (of_bits binary32 1065353216) known.args.t)
+          (own known.ranges.self-z.0)
+          (kept known.sub-s.range.0
+            (subs (of_bits binary32 1065353216) known.args.t (own one-fits) (own known.ranges.t.0) known.sub-s.ensures.value))
+          known.mul-5.ensures.value))
+      (kept known.mul-6.range.0
+        (muls known.args.o.z known.args.t
+          (own known.ranges.o-z.0)
+          (own known.ranges.t.0)
+          known.mul-6.ensures.value))
+      known.add-3.ensures.value
+
+pub vec-impl-V4-lerp-returns-clause-lerp_w {𝓁} : vec-impl-V4-lerp-returns-clause-lerp_w-goal {𝓁}
+vec-impl-V4-lerp-returns-clause-lerp_w known =
+    adds (mul binary32 known.args.self.w (sub binary32 (of_bits binary32 1065353216) known.args.t)) (mul binary32 known.args.o.w known.args.t)
+      (kept known.mul-7.range.0
+        (muls known.args.self.w (sub binary32 (of_bits binary32 1065353216) known.args.t)
+          (own known.ranges.self-w.0)
+          (kept known.sub-s.range.0
+            (subs (of_bits binary32 1065353216) known.args.t (own one-fits) (own known.ranges.t.0) known.sub-s.ensures.value))
+          known.mul-7.ensures.value))
+      (kept known.mul-8.range.0
+        (muls known.args.o.w known.args.t
+          (own known.ranges.o-w.0)
+          (own known.ranges.t.0)
+          known.mul-8.ensures.value))
+      known.add-4.ensures.value

@@ -1,0 +1,90 @@
+-- f32 operations read through `canonicalize`: which NaN an operand is never matters.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleGenerated.Prelude use List, Option, Some, [], ◌∷◌
+from RattleIeee.Arithmetic use add, mul, sub
+from RattleIeee.Bits use of_bits
+from RattleIeee.Convert use rounded
+from RattleIeee.Float use Float, binary32, canonicalize, fin, inf, nan
+from RattleSep.Proofs.Floats use rounded_same
+from RattleSep.Proofs.Ieee.Class use fits
+from RattleTriples.Tests use T
+from native.List use get_elem?, get_or
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- `x` is an f32, and is `a` up to a NaN's bits.
+abbrev pub Stands : Float → Float → Type 0
+Stands x a = T (fits binary32 x) × (canonicalize x ≡ canonicalize a)
+
+pub own : {x : Float} → T (fits binary32 x) → Stands x x
+own it = (it, refl)
+
+pub one-fits : T (fits binary32 (of_bits binary32 1065353216))
+unfolding fits
+one-fits = tt
+
+canonical_twice : (x : Float) → canonicalize (canonicalize x) ≡ canonicalize x
+canonical_twice (nan _ _ _) = refl
+canonical_twice (inf _) = refl
+canonical_twice (fin _ _ _) = refl
+
+pub kept : {x a : Float} → T (fits binary32 x) → canonicalize x ≡ a → Stands x a
+kept {x} it is = (it, sym (canonical_twice x) ∙ ap canonicalize is)
+
+converts : {x a : Float} → Stands x a → rounded binary32 x ≡ canonicalize a
+converts {x} it = rounded_same binary32 x it.0 ∙ it.1
+
+add_any : (a b : Float) → add binary32 (canonicalize a) (canonicalize b) ≡ add binary32 a b
+add_any (nan _ _ _) _ = refl
+add_any (inf _) (nan _ _ _) = refl
+add_any (inf _) (inf _) = refl
+add_any (inf _) (fin _ _ _) = refl
+add_any (fin _ _ _) (nan _ _ _) = refl
+add_any (fin _ _ _) (inf _) = refl
+add_any (fin _ _ _) (fin _ _ _) = refl
+
+sub_any : (a b : Float) → sub binary32 (canonicalize a) (canonicalize b) ≡ sub binary32 a b
+sub_any (nan _ _ _) _ = refl
+sub_any (inf _) (nan _ _ _) = refl
+sub_any (inf _) (inf _) = refl
+sub_any (inf _) (fin _ _ _) = refl
+sub_any (fin _ _ _) (nan _ _ _) = refl
+sub_any (fin _ _ _) (inf _) = refl
+sub_any (fin _ _ _) (fin _ _ _) = refl
+
+mul_any : (a b : Float) → mul binary32 (canonicalize a) (canonicalize b) ≡ mul binary32 a b
+mul_any (nan _ _ _) _ = refl
+mul_any (inf _) (nan _ _ _) = refl
+mul_any (inf _) (inf _) = refl
+mul_any (inf _) (fin _ _ _) = refl
+mul_any (fin _ _ _) (nan _ _ _) = refl
+mul_any (fin _ _ _) (inf _) = refl
+mul_any (fin _ _ _) (fin _ _ _) = refl
+
+pub adds : {x y r : Float} (a b : Float) → Stands x a → Stands y b
+    → r ≡ add binary32 (rounded binary32 x) (rounded binary32 y)
+    → r ≡ add binary32 a b
+adds a b p q is = is ∙ (λ i. add binary32 (converts p i) (converts q i)) ∙ add_any a b
+
+pub subs : {x y r : Float} (a b : Float) → Stands x a → Stands y b
+    → r ≡ sub binary32 (rounded binary32 x) (rounded binary32 y)
+    → r ≡ sub binary32 a b
+subs a b p q is = is ∙ (λ i. sub binary32 (converts p i) (converts q i)) ∙ sub_any a b
+
+pub muls : {x y r : Float} (a b : Float) → Stands x a → Stands y b
+    → r ≡ mul binary32 (rounded binary32 x) (rounded binary32 y)
+    → r ≡ mul binary32 a b
+muls a b p q is = is ∙ (λ i. mul binary32 (converts p i) (converts q i)) ∙ mul_any a b
+
+found_is : (xs : List Float) (i : ℕ) {v : Float} (d : Float)
+    → get_elem? xs i ≡ Some v
+    → v ≡ get_or xs i d
+found_is [] _ _ found = grind
+found_is (_ ∷ _) zero _ found = grind
+found_is (_ ∷ xs) (suc i) d found = found_is xs i d found
+
+pub entry : (xs : List Float) (i : ℕ) {v d : Float}
+    → get_elem? xs i ≡ Some v
+    → T (fits binary32 v)
+    → Stands v (get_or xs i d)
+entry xs i {d} found it = (it, ap canonicalize (found_is xs i d found))

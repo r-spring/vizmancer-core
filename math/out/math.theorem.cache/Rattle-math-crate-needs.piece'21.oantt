@@ -1,132 +1,0 @@
---@ antt-checked 98
---@ seal 1c38e4dd2df072426a1f87186b87ab2cfd3b697b179618dcc82b8bab6dd1e27e
---@ kernel antt-checked-98/0.0.0/src-1cdaee743c7e0d3e0b822a8d11d51727b2d718601d1ad90746df933e35073cc1.bid-a50cdbd38d0714417a14c265d3ae7b8b3b07f72a
---@ module Rattle-math-crate-needs.piece'21
---@ library Rattle-math-crate-needs
---@ source sha256:4360db3fe1b419c90569a86dbeedf1d627916e69866867c7d29dc27f8d957d23
---@ content sha256:fcb4787b5f045e4e96ece8cb41ca375981259b02315fb06d5e0404b24b816666
---@ exports sha256:b7161c2f952ea76967c5f0f3a655e44c367d8c9bef8b687111e1a8ee5e395100 sha256:b7161c2f952ea76967c5f0f3a655e44c367d8c9bef8b687111e1a8ee5e395100
---@ shows 824
---@ import Rattle-core-contracts-'-' - -
---@ import Rattle-core-mir-'-' - -
---@ import Rattle-math-contracts part part
---@ import Rattle-math-crate-contracts - -
---@ import Rattle-math-crate-goals - -
---@ import Rattle-math-crate-needs.piece'164 - -
---@ import Rattle-math-crate-needs.piece'173 - -
---@ import Rattle-math-crate-src - -
---@ import Rattle-math-mir part part
---@ import Rattle-std-contracts-'-' - -
---@ import RattleChecker.Generics.Evidence - -
---@ import RattleChecker.Generics.GenericImpls - -
---@ import RattleChecker.Meaning - -
---@ import RattleChecker.Proofs.Constants - -
---@ import RattleChecker.Tables - -
---@ import RattleChecker.Terms - -
---@ import RattleDescriptions.Callable - -
---@ import RattleDescriptions.Derived - -
---@ import RattleDescriptions.Function - -
---@ import RattleDescriptions.Heads - -
---@ import RattleDescriptions.Linking.HostFacts - -
---@ import RattleDescriptions.Mode - -
---@ import RattleDescriptions.Tuple - -
---@ import RattleDescriptions.Use - -
---@ import RattleGenerated.Prelude - -
---@ import RattleGenerated.Ranges - -
---@ import RattleGenerated.StatedFacts - -
---@ import RattleGenerated.Terms - -
---@ import RattleGlue.Logic - -
---@ import RattleLanguage.Syntax - -
---@ import RattleOwnership.Lifetime - -
---@ import RattleOwnership.Name - -
---@ import RattleOwnership.Place.Pin - -
---@ import RattleSep.Statements.Symbolic - -
---@ import RattleSpecs.Markers - -
---@ import RattleStatements.Goal - -
---@ import RattleStatements.Use - -
---@ import RattleTypes.Slice - -
---@ import RattleTyping.Givens - -
---@ import RattleTyping.Holders.Data - -
---@ import RattleTyping.Items - -
---@ import RattleTyping.Items.Markers - -
---@ import RattleTyping.Relaxed - -
---@ import RattleTyping.Rules.Sequences - -
---@ import std.List - -
---@ import std.Option - -
---@ import std.Path - -
---@ saw Rattle-math-contracts-'.piece'0_0_0_1 part part
---@ saw Rattle-math-contracts-'.piece'0_0_0_2 part part
---@ saw Rattle-math-contracts-'.piece'1_0_0_2 part part
---@ saw Rattle-math-crate-needs.piece'116 - -
---@ saw Rattle-math-crate-needs.piece'132 - -
---@ saw Rattle-math-crate-needs.piece'52 - -
---@ saw Rattle-math-crate-needs.piece'84 - -
---@ saw Rattle-math-types part part
---@ saw RattleDescriptions.Calls - -
---@ saw RattleIeee.Float - -
---@ saw RattleLanguage.Target - -
---@ saw RattleOwnership.Formula.Forms - -
---@ saw RattleSpecs.ThisTarget - -
---@ reaches Prim Rattle-alloc-contracts-' Rattle-alloc-crate-declarations Rattle-alloc-crate-impls Rattle-alloc-specs Rattle-alloc-types Rattle-core-contracts-' Rattle-core-crate-declarations Rattle-core-crate-impls Rattle-core-mir-' Rattle-core-specs Rattle-core-types Rattle-global-specs Rattle-global-types Rattle-heap-types Rattle-math-contracts-' Rattle-math-crate-contracts Rattle-math-crate-goals Rattle-math-crate-needs Rattle-math-crate-src Rattle-math-mir Rattle-math-types Rattle-os-contracts Rattle-os-specs Rattle-os-types Rattle-std-contracts-' Rattle-std-crate-declarations-' Rattle-std-crate-impls Rattle-std-specs Rattle-std-types RattleAssertions RattleChecker RattleContracts RattleCoroutines RattleDenotation RattleDescriptions RattleFloats RattleFutures RattleGenerated RattleGlue RattleGuarantees RattleIeee RattleIntegers RattleLanguage RattleLinuxInputs RattleLinuxSignatures RattleMachine RattleMemory RattleOwnership RattleSep RattleSpecs RattleStatements RattleTrees RattleTriples RattleTypeCheck RattleTypes RattleTyping collections native reals seplogic std
---@ over-parts
---@ imports-written Rattle-core-contracts-'-' Rattle-core-mir-'-' Rattle-math-contracts Rattle-math-crate-contracts Rattle-math-crate-goals Rattle-math-crate-needs.piece'164 Rattle-math-crate-needs.piece'173 Rattle-math-crate-src Rattle-math-mir Rattle-std-contracts-'-' RattleChecker.Generics.Evidence RattleChecker.Generics.GenericImpls RattleChecker.Meaning RattleChecker.Proofs.Constants RattleChecker.Tables RattleChecker.Terms RattleDescriptions.Callable RattleDescriptions.Derived RattleDescriptions.Function RattleDescriptions.Heads RattleDescriptions.Linking.HostFacts RattleDescriptions.Mode RattleDescriptions.Tuple RattleDescriptions.Use RattleGenerated.Prelude RattleGenerated.Ranges RattleGenerated.StatedFacts RattleGenerated.Terms RattleGlue.Logic RattleLanguage.Syntax RattleOwnership.Lifetime RattleOwnership.Name RattleOwnership.Place.Pin RattleSep.Statements.Symbolic RattleSpecs.Markers RattleStatements.Goal RattleStatements.Use RattleTypes.Slice RattleTyping.Givens RattleTyping.Holders.Data RattleTyping.Items RattleTyping.Items.Markers RattleTyping.Relaxed RattleTyping.Rules.Sequences std.List std.Option std.Path
---@ declarations 2
---@ limits steps 50000000 bytes 8589934592 nodes 536870912
---@ natives 
---@ walked Rattle-core-contracts-'-' 2147483648 2147483648 n Rattle-core-mir-'-' 2147483649 2147483649 n Rattle-math-contracts 2147483650 2147483650 n Rattle-math-crate-contracts 2147483651 2147483651 n Rattle-math-crate-goals 2147483652 2147483652 n Rattle-math-crate-needs.piece'164 2147483653 2147483653 n Rattle-math-crate-needs.piece'173 2147483654 2147483654 n Rattle-math-crate-src 2147483655 2147483655 n Rattle-math-mir 2147483656 2147483656 n Rattle-std-contracts-'-' 2147483657 2147483657 n RattleChecker.Generics.Evidence 2147483658 2147483658 n RattleChecker.Generics.GenericImpls 2147483659 2147483659 n RattleChecker.Meaning 2147483660 2147483660 n RattleChecker.Proofs.Constants 2147483661 2147483661 n RattleChecker.Tables 2147483662 2147483662 n RattleChecker.Terms 2147483663 2147483663 n RattleDescriptions.Callable 2147483664 2147483664 n RattleDescriptions.Derived 2147483665 2147483665 n RattleDescriptions.Function 2147483666 2147483666 n RattleDescriptions.Heads 2147483667 2147483667 n RattleDescriptions.Linking.HostFacts 2147483668 2147483668 n RattleDescriptions.Mode 2147483669 2147483669 n RattleDescriptions.Tuple 2147483670 2147483670 n RattleDescriptions.Use 2147483671 2147483671 n RattleGenerated.Prelude 2147483672 2147483672 n RattleGenerated.Ranges 2147483673 2147483673 n RattleGenerated.StatedFacts 2147483674 2147483674 n RattleGenerated.Terms 2147483675 2147483675 n RattleGlue.Logic 2147483676 2147483676 n RattleLanguage.Syntax 2147483677 2147483677 n RattleOwnership.Lifetime 2147483678 2147483678 n RattleOwnership.Name 2147483679 2147483679 n RattleOwnership.Place.Pin 2147483680 2147483680 n RattleSep.Statements.Symbolic 2147483681 2147483681 n RattleSpecs.Markers 2147483682 2147483682 n RattleStatements.Goal 2147483683 2147483683 n RattleStatements.Use 2147483684 2147483684 n RattleTypes.Slice 2147483685 2147483685 n RattleTyping.Givens 2147483686 2147483686 n RattleTyping.Holders.Data 2147483687 2147483687 n RattleTyping.Items 2147483688 2147483688 n RattleTyping.Items.Markers 2147483689 2147483689 n RattleTyping.Relaxed 2147483690 2147483690 n RattleTyping.Rules.Sequences 2147483691 2147483691 n std.List 2147483692 2147483692 n std.Option 2147483693 2147483693 n std.Path 2147483694 2147483694 n
---@ paths 
---@ unused 
---@ warnings []
---@ handles 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 181025375 181025375 2532843882 2532843882
---@ holes []
---@ axioms []
---@ rests-on []
---@ notes []
---@ reads complete 49 3922
---@ items 2
---@ directory 515
---@ head xxh64:14645978979f1a05
---@ interface {"derived":[],"exports":[{"fixity":null,"global":1,"pub":true,"spelling":"mat-cell-at-check_bound-3-allowed","unfoldable":true},{"fixity":null,"global":0,"pub":true,"spelling":"vec-impl-V4-lerp-returns-clause-lerp_w-goal","unfoldable":true}],"globals":[{"axiom":false,"determined":[null],"kernel":{"def":"Rattle-math-crate-needs.piece'21.vec-impl-V4-lerp-returns-clause-lerp_w-goal"},"kind":"def","levels":["ùìÅ"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V4-lerp-returns-clause-lerp_w-goal","pattern":false,"private":false,"scope_name":"vec-impl-V4-lerp-returns-clause-lerp_w-goal","set":[],"span":[49],"telescope":[{"instance":"this_target"}],"unfoldable":false},{"axiom":false,"determined":[null],"kernel":{"def":"Rattle-math-crate-needs.piece'21.mat-cell-at-check_bound-3-allowed"},"kind":"def","levels":["ùìÅ"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"mat-cell-at-check_bound-3-allowed","pattern":false,"private":false,"scope_name":"mat-cell-at-check_bound-3-allowed","set":[],"span":[51],"telescope":[{"instance":"this_target"}],"unfoldable":false}],"modules":[],"takes":1,"uses":[]}
---@ digest xxh64:219d33a6b06a66cf
---@ body 5876
-ATB2LRattle-math-crate-needs.piece'21.vec-impl-V4-lerp-returns-clause-lerp_w-goalùìÅthis_targetbefore	this-callargsselfotaddresultadd-2add-3add-4xyzwBRattle-math-crate-needs.piece'21.mat-cell-at-check_bound-3-allowed!RattleSpecs.ThisTarget.ThisTarget:Rattle-math-crate-needs.piece'164.vec-impl-V4-lerp-known-4ERattle-math-contracts-'.piece'1_0_0_2.vec-impl-V4-lerp-ensures-lerp_w2Rattle-math-crate-needs.piece'173.mat-cell-known-4      $  Ñ Ö     	 
-
-
-
-
-
-
-
-
-
-	
-
-
-
-
-
-
-
-
-
-
-	á
-ÖÜ#   Ñ Ö   áÜADR2%Rattle-math-contracts-'.piece'1_0_0_2!Rattle-math-crate-needs.piece'164!Rattle-math-crate-needs.piece'173RattleSpecs.ThisTarget ERattle-math-contracts-'.piece'1_0_0_2.vec-impl-V4-lerp-ensures-lerp_w:Rattle-math-crate-needs.piece'164.vec-impl-V4-lerp-known-42Rattle-math-crate-needs.piece'173.mat-cell-known-4!RattleSpecs.ThisTarget.ThisTargetœLRattle-math-crate-needs.piece'21.vec-impl-V4-lerp-returns-clause-lerp_w-goal    BRattle-math-crate-needs.piece'21.mat-cell-at-check_bound-3-allowed  ARD2BRattle-math-crate-needs.piece'21.mat-cell-at-check_bound-3-allowedLRattle-math-crate-needs.piece'21.vec-impl-V4-lerp-returns-clause-lerp_w-goalall .%all mat-cell-at-check_bound-3-allowed/all vec-impl-V4-lerp-returns-clause-lerp_w-goalpub .%pub mat-cell-at-check_bound-3-allowed/pub vec-impl-V4-lerp-returns-clause-lerp_w-goal  ïµmÉyëµÓXªÉG˜¸¥“f)$uŒ‘òó¸ó©  æ‹'•∑0ë¶Iú™¯ÚC°ãU°¥Ú™'lc–jªÈ  “:,yF)∫}ﬂÀG#uœ˝‘§öaï%y1)ˇ‰Û˛^                                   £”ˆóL√Œ ∏ÁÙ$‡˝_IT’ÄWÒUÃúFñÓ¨e æ‹'•∑0ë¶Iú™¯ÚC°ãU°¥Ú™'lc–jªÈ ú‚æ Æ1}P‚~∏Ü∏Ñ"◊4K¿<–µ˝hÔÂ                                  
-›ºº†X–àci8+∫Q∂%O˝Ãn’Nﬂ≈˛π(Á 
-9[Î∑Ó≥àP∫€Wï-QW˘úª7∑bf=`'ﬂvÊR‚ 
-å∂ÄO∏·]ÈÎ9DÏ1äÀÊ°¿—F =¥ÅØ„€!§A 
-›ºº†X–àci8+∫Q∂%O˝Ãn’Nﬂ≈˛π(Á 
-9[Î∑Ó≥àP∫€Wï-QW˘úª7∑bf=`'ﬂvÊR‚ 
-å∂ÄO∏·]ÈÎ9DÏ1äÀÊ°¿—F =¥ÅØ„€!§A ARD26Prim.Native.Nat.‚Ñï	Prim.UnitRattle-math-contracts%Rattle-math-contracts-'.piece'0_0_0_12Rattle-math-contracts-'.piece'0_0_0_1.vec-V4-Value%Rattle-math-contracts-'.piece'0_0_0_2=Rattle-math-contracts-'.piece'0_0_0_2.vec-impl-V4-lerp-GhostsERattle-math-contracts-'.piece'0_0_0_2.vec-impl-V4-lerp-Ghosts.@abbrev%Rattle-math-contracts-'.piece'1_0_0_2ERattle-math-contracts-'.piece'1_0_0_2.vec-impl-V4-lerp-ensures-lerp_w!Rattle-math-crate-needs.piece'116:Rattle-math-crate-needs.piece'116.vec-impl-V4-lerp-known-2@Rattle-math-crate-needs.piece'116.vec-impl-V4-lerp-known-2.add-2ARattle-math-crate-needs.piece'116.vec-impl-V4-lerp-known-2.before!Rattle-math-crate-needs.piece'132:Rattle-math-crate-needs.piece'132.vec-impl-V4-lerp-known-3@Rattle-math-crate-needs.piece'132.vec-impl-V4-lerp-known-3.add-3ARattle-math-crate-needs.piece'132.vec-impl-V4-lerp-known-3.before!Rattle-math-crate-needs.piece'164:Rattle-math-crate-needs.piece'164.vec-impl-V4-lerp-known-4@Rattle-math-crate-needs.piece'164.vec-impl-V4-lerp-known-4.add-4ARattle-math-crate-needs.piece'164.vec-impl-V4-lerp-known-4.before!Rattle-math-crate-needs.piece'1732Rattle-math-crate-needs.piece'173.mat-cell-known-4 Rattle-math-crate-needs.piece'529Rattle-math-crate-needs.piece'52.vec-impl-V4-lerp-known-0>Rattle-math-crate-needs.piece'52.vec-impl-V4-lerp-known-0.argsCRattle-math-crate-needs.piece'52.vec-impl-V4-lerp-known-0.this-call Rattle-math-crate-needs.piece'849Rattle-math-crate-needs.piece'84.vec-impl-V4-lerp-known-1=Rattle-math-crate-needs.piece'84.vec-impl-V4-lerp-known-1.add@Rattle-math-crate-needs.piece'84.vec-impl-V4-lerp-known-1.beforeRattle-math-typesRattle-math-types.vec-V4Rattle-math-types.vec-V4.wRattle-math-types.vec-V4.xRattle-math-types.vec-V4.yRattle-math-types.vec-V4.zRattleDescriptions.Calls!RattleDescriptions.Calls.ThisCallRattleGenerated.PreludeRattleIeee.FloatRattleIeee.Float.FloatRattleLanguage.Target!RattleLanguage.Target.PointerSizeRattleLanguage.Target.TargetRattleOwnership.Formula.Forms%RattleOwnership.Formula.Forms.TrivialRattleSpecs.ThisTarget!RattleSpecs.ThisTarget.ThisTargetpub ThisTargetpub mat-cell-known-4#pub vec-impl-V4-lerp-ensures-lerp_wpub vec-impl-V4-lerp-known-41 /û†
-E<ñ %õ=˛3“ßD2Dg·’ª‰&’≠˙i7® !'rRøÑÁ˜ ò≤zÚÕÑ√kk%%TX∑õ¿Õ`"P^ x}˚P`äÖ(í£ΩˆY8◊é§IJ=~|ûvﬂ^ë„ í”=πÈûß·vSàÏîÛ	`É‡4Cbˇm»˚∫w¯ TvY [‡J‹ŒÌ ¯ØEâ⁄D‚ZãÍÿ≠~%qs»Çøó Ç·oö∆Qï.q±˙I\∂•áY,§€¿∑∞
-ÍS£êa}ˇd‚tí,°8˝=2Óï¯ é◊e∏Ÿî˘íØ°u]≤v[U]7Ãl~âhÑû® j–,ê‡ü<#X™≠ê¶$ 	ÖÒ ˝qåÜA»u)9•®$}V£π„ˇ~4[¬		d®|¥¯ÔJ:É¢Fo‡≈
-à≠?f¡∏w+ÈΩ≈g		                                	Jã¬c®»ÆÇQäN»ˆL"√BMõS§ü]æE<# Zu~´¨∏Âyw[‹‚ñí·~ù[Ùñ<úÓ¬£N†çﬂ œÕ#J–YB…|wg:+]”£Ïq…2 ≈ˇ[øÏãS©¨-F‘˛ﬁ¥)∏H“sX¿ü¸^v"Ìb^ 
-ùáæPålÆ›§‡dƒÊlwS≈:±‘ü0†lgÇƒ7 ≠^⁄Ã«Cëñ™∫	•rn|ˇi<‰>‰àQ˙iÁı» ”µﬂ€˛=åüÒ=Ú„{¨C√±±
-x›$∏Û=‰‰ÌàœæåÕıü‚∂HCÀé≠—ÿ”•¸–˝´À(6â√ee                                 RLﬂ#—©8NÀ‹=ˇÉ…∂C¥Ùªe˘∂«≥◊ [ÂJT4#§[U∫	û◊ÊÁ‚ÿ]>zb/m—¢€ﬁˇ—˘R 9•[<”ÏˇÿΩuóÚ^ÛOiÖ*\TlÏìB"qêÿÔÈÀ¬‰vß©å‚*A≥HÊ˘DMF≠≠ú∞Lˇ$?√∆à                                Ωèªµ[µà–¢'äN.VV¯ª+Zs;¶O‚ÉKÌÌíÀ 2˙zR.}!K¢±ÙƒV:jƒ«^[?ˆå∂πl ]Vì3ãº∑í`5j]P`—ÿpÁMVSÚàkmÙ¬vﬁ⁄≤ –PÇ:ª'±&ù≈≤«ølûJoD«òÁ3+âÏf †¢fÁC˝6¶]-ñÛ‘Èöñû G^ÙëM˚<Ù5S/Wû !Ãˆ5|ô≈RU…í˛;ñhp≥w†°
-™;ëªÓZ∂’!Ó/øLxKÀ=`	~L‡Z–ö–3æzxA/Esv! "ßÚÑºò·wh5Ù˜Ûæó pKÖ, 	é&¢‚÷A◊F©\! #N¨ê˚;D-Ω:¯b÷hEäwì ¨rbÔ˘ÁÂò˜'! $xIQÂ@nx·ÿ∫yu≠FØ—öÍl√ï3Pa¥5iv<ï! %°Ë∑ﬁküîU“}"—m¢GyE«Æ8pÄG÷û¶ùu!'∂ÓóÙIN˚TïÀÏò+Ñ6UÂIåµŸ]ππ'*w≈F+≥Z‰˝+“+‹ÒÊ£EEÏÍπrÛ/wur*,ê
-óÚAÕó≥¡Ms¢ƒ—xòUN7£á∏Eˆx{]T,-0Bs˙À#∆"n–"sA©Ò·7‘8rÕ˛<Êàg8°),/Û’ÿaÄòù%©÷ñíﬁÜ›ÈﬂÑº¬2íê8$hZSNÄ//ßsBπùö_‚ÄÖ√^„˝°◊âC’§"D˘áÇIÙ/ 1€¬#∑Dﬁ!ÉÀ≥.ÛÜ0m§(≠©-»îjÕÅ|UÎ11◊;‹ˆÁ-≠[vCb¿ÉÉXµı±\T÷	˙x=˙ÊV11                                1
-2∫
-]ï‘∞úhº€A{ﬁÃå{§åëµÄ*√´ùü3)
-3ê·Ü~ál÷ÄÅ‹∂;˛	©n˚ˇã˝÷ÒNZSÏhD™¥⁄
-4iP‹L†9Èv&É∆tåÙn„V6UöyOFˇ£¸eâ÷„
-5;h· Ç`ôWÏ7ÊD:ç~.5˝)Î∆˝„¢ÿòêÏw

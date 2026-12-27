@@ -1,5 +1,6 @@
-// UNCHECKED: not yet compiled or run (no compiler).
+// Standalone program: main returns 0 on pass, else the number of the failing check (1..23).
 #![dialect(Rust)]
+#![targets("x86_64-linux")]
 
 use math::quat::{from_axis_angle, identity, Quat};
 use math::vec::V3;
@@ -17,72 +18,100 @@ fn same(a: Quat, b: Quat) -> bool {
 fn axis_angle(x: f32, y: f32, z: f32, rad: f32) -> Quat {
     match from_axis_angle(V3 { x, y, z }, rad) {
         Ok(q) => q,
-        Err(_) => panic!(),
+        Err(_) => std::process::exit(23),
     }
 }
 
-#[test]
-fn identity_leaves_vectors_unchanged() {
+fn identity_leaves_vectors_unchanged() -> u8 {
     let r = identity().rotate(V3 { x: 1.0, y: -2.0, z: 3.0 });
-    assert!(close(r.x, 1.0) && close(r.y, -2.0) && close(r.z, 3.0));
+    if !(close(r.x, 1.0) && close(r.y, -2.0) && close(r.z, 3.0)) { return 1; }
+    0
 }
 
-#[test]
-fn quarter_turn_about_z_takes_x_to_y() {
+fn quarter_turn_about_z_takes_x_to_y() -> u8 {
     let r = axis_angle(0.0, 0.0, 2.0, HALF_PI).rotate(V3 { x: 1.0, y: 0.0, z: 0.0 });
-    assert!(close(r.x, 0.0) && close(r.y, 1.0) && close(r.z, 0.0));
+    if !(close(r.x, 0.0) && close(r.y, 1.0) && close(r.z, 0.0)) { return 2; }
+    0
 }
 
-#[test]
-fn unit_times_conjugate_and_inverse_is_identity() {
+fn unit_times_conjugate_and_inverse_is_identity() -> u8 {
     let q = axis_angle(1.0, 2.0, 3.0, 0.7);
-    assert!(same(q.mul(q.conjugate()), identity()));
+    if !(same(q.mul(q.conjugate()), identity())) { return 3; }
     match q.inverse() {
-        Ok(i) => assert!(same(q.mul(i), identity())),
-        Err(_) => panic!(),
+        Ok(i) => if !(same(q.mul(i), identity())) { return 4; },
+        Err(_) => return 5,
     }
+    0
 }
 
-#[test]
-fn slerp_endpoints_midpoint_and_clamp() {
+fn slerp_endpoints_midpoint_and_clamp() -> u8 {
     let a = axis_angle(0.0, 0.0, 1.0, 0.2);
     let b = axis_angle(0.0, 0.0, 1.0, 1.4);
-    assert!(same(a.slerp(b, 0.0), a));
-    assert!(same(a.slerp(b, 1.0), b));
-    assert!(same(a.slerp(b, 0.5), axis_angle(0.0, 0.0, 1.0, 0.8)));
-    assert!(same(a.slerp(b, -3.0), a));
-    assert!(same(a.slerp(b, 7.0), b));
+    if !(same(a.slerp(b, 0.0), a)) { return 6; }
+    if !(same(a.slerp(b, 1.0), b)) { return 7; }
+    if !(same(a.slerp(b, 0.5), axis_angle(0.0, 0.0, 1.0, 0.8))) { return 8; }
+    if !(same(a.slerp(b, -3.0), a)) { return 9; }
+    if !(same(a.slerp(b, 7.0), b)) { return 10; }
     // short arc: -b is the same rotation as b
     let nb = Quat { x: -b.x, y: -b.y, z: -b.z, w: -b.w };
-    assert!(same(a.slerp(nb, 1.0), b));
+    if !(same(a.slerp(nb, 1.0), b)) { return 11; }
     // nearly parallel branch
-    assert!(same(a.slerp(a, 0.5), a));
+    if !(same(a.slerp(a, 0.5), a)) { return 12; }
+    0
 }
 
-#[test]
-fn matrix_agrees_with_rotate() {
+fn matrix_agrees_with_rotate() -> u8 {
     let q = axis_angle(1.0, -2.0, 0.5, 1.1);
     let m = q.to_mat4().m;
     let r = q.rotate(V3 { x: 0.3, y: 0.5, z: -0.9 });
-    assert!(close(m[0] * 0.3 + m[4] * 0.5 + m[8] * -0.9, r.x));
-    assert!(close(m[1] * 0.3 + m[5] * 0.5 + m[9] * -0.9, r.y));
-    assert!(close(m[2] * 0.3 + m[6] * 0.5 + m[10] * -0.9, r.z));
-    assert!(close(m[15], 1.0));
+    if !(close(m[0] * 0.3 + m[4] * 0.5 + m[8] * -0.9, r.x)) { return 13; }
+    if !(close(m[1] * 0.3 + m[5] * 0.5 + m[9] * -0.9, r.y)) { return 14; }
+    if !(close(m[2] * 0.3 + m[6] * 0.5 + m[10] * -0.9, r.z)) { return 15; }
+    if !(close(m[15], 1.0)) { return 16; }
+    0
 }
 
-#[test]
-fn zero_inputs_are_errors() {
+fn zero_inputs_are_errors() -> u8 {
     match from_axis_angle(V3 { x: 0.0, y: 0.0, z: 0.0 }, 1.0) {
-        Ok(_) => panic!(),
-        Err(e) => assert!(e.code == 5),
+        Ok(_) => return 17,
+        Err(e) => if !(e.code == 5) { return 18; },
     }
     let z = Quat { x: 0.0, y: 0.0, z: 0.0, w: 0.0 };
     match z.normalize() {
-        Ok(_) => panic!(),
-        Err(e) => assert!(e.code == 6),
+        Ok(_) => return 19,
+        Err(e) => if !(e.code == 6) { return 20; },
     }
     match z.inverse() {
-        Ok(_) => panic!(),
-        Err(e) => assert!(e.code == 6),
+        Ok(_) => return 21,
+        Err(e) => if !(e.code == 6) { return 22; },
     }
+    0
+}
+
+fn main() -> u8 {
+    let code = identity_leaves_vectors_unchanged();
+    if code != 0 {
+        return code;
+    }
+    let code = quarter_turn_about_z_takes_x_to_y();
+    if code != 0 {
+        return code;
+    }
+    let code = unit_times_conjugate_and_inverse_is_identity();
+    if code != 0 {
+        return code;
+    }
+    let code = slerp_endpoints_midpoint_and_clamp();
+    if code != 0 {
+        return code;
+    }
+    let code = matrix_agrees_with_rotate();
+    if code != 0 {
+        return code;
+    }
+    let code = zero_inputs_are_errors();
+    if code != 0 {
+        return code;
+    }
+    0
 }

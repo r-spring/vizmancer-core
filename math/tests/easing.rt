@@ -1,4 +1,6 @@
-// Tests of math::easing. UNCHECKED: no compiler available; never run.
+// Standalone program: main returns 0 on pass, else the number of the failing check (1..25).
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
 
 use math::easing::{Ease, apply, clamp01, lerp_eased, parse};
 
@@ -20,75 +22,111 @@ const GRID: [f32; 21] = [
     0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.0,
 ];
 
-#[test]
-fn every_curve_has_exact_ends() {
+fn every_curve_has_exact_ends() -> u8 {
     for e in ALL {
-        assert!(apply(e, 0.0) == 0.0);
-        assert!(apply(e, 1.0) == 1.0);
+        if !(apply(e, 0.0) == 0.0) { return 1; }
+        if !(apply(e, 1.0) == 1.0) { return 2; }
     }
+    0
 }
 
-#[test]
-fn every_curve_clamps() {
+fn every_curve_clamps() -> u8 {
     for e in ALL {
-        assert!(apply(e, -2.5) == 0.0);
-        assert!(apply(e, 7.0) == 1.0);
-        assert!(apply(e, f32::NEG_INFINITY) == 0.0);
-        assert!(apply(e, f32::INFINITY) == 1.0);
-        assert!(apply(e, f32::NAN) == 0.0);
+        if !(apply(e, -2.5) == 0.0) { return 3; }
+        if !(apply(e, 7.0) == 1.0) { return 4; }
+        if !(apply(e, f32::NEG_INFINITY) == 0.0) { return 5; }
+        if !(apply(e, f32::INFINITY) == 1.0) { return 6; }
+        if !(apply(e, f32::NAN) == 0.0) { return 7; }
     }
+    0
 }
 
-#[test]
-fn clamp_values() {
-    assert!(clamp01(-1.0) == 0.0);
-    assert!(clamp01(0.25) == 0.25);
-    assert!(clamp01(2.0) == 1.0);
-    assert!(clamp01(f32::NAN) == 0.0);
+fn clamp_values() -> u8 {
+    if !(clamp01(-1.0) == 0.0) { return 8; }
+    if !(clamp01(0.25) == 0.25) { return 9; }
+    if !(clamp01(2.0) == 1.0) { return 10; }
+    if !(clamp01(f32::NAN) == 0.0) { return 11; }
+    0
 }
 
-#[test]
-fn known_values() {
-    assert!(apply(Ease::Linear, 0.25) == 0.25);
-    assert!(apply(Ease::InQuad, 0.5) == 0.25);
-    assert!(apply(Ease::OutQuad, 0.5) == 0.75);
-    assert!(apply(Ease::OutBounce, 0.5) == 0.765625);
-    assert!(apply(Ease::InBack, 0.25) < 0.0);
-    assert!(apply(Ease::OutBack, 0.75) > 1.0);
+fn known_values() -> u8 {
+    if !(apply(Ease::Linear, 0.25) == 0.25) { return 12; }
+    if !(apply(Ease::InQuad, 0.5) == 0.25) { return 13; }
+    if !(apply(Ease::OutQuad, 0.5) == 0.75) { return 14; }
+    if !(apply(Ease::OutBounce, 0.5) == 0.765625) { return 15; }
+    if !(apply(Ease::InBack, 0.25) < 0.0) { return 16; }
+    if !(apply(Ease::OutBack, 0.75) > 1.0) { return 17; }
+    0
 }
 
-#[test]
-fn out_curves_never_fall() {
+fn out_curves_never_fall() -> u8 {
     for e in [Ease::OutQuad, Ease::OutCubic, Ease::OutSine] {
         let mut previous: f32 = 0.0;
         for t in GRID {
             let value = apply(e, t);
-            assert!(value >= previous);
+            if !(value >= previous) { return 18; }
             previous = value;
         }
     }
+    0
 }
 
-#[test]
-fn lerp_between_ends() {
-    assert!(lerp_eased(2.0, 6.0, Ease::Linear, 0.5) == 4.0);
-    assert!(lerp_eased(2.0, 6.0, Ease::InQuad, 0.5) == 3.0);
-    assert!(lerp_eased(2.0, 6.0, Ease::OutBounce, 0.0) == 2.0);
-    assert!(lerp_eased(2.0, 6.0, Ease::OutBounce, 1.0) == 6.0);
+fn lerp_between_ends() -> u8 {
+    if !(lerp_eased(2.0, 6.0, Ease::Linear, 0.5) == 4.0) { return 19; }
+    if !(lerp_eased(2.0, 6.0, Ease::InQuad, 0.5) == 3.0) { return 20; }
+    if !(lerp_eased(2.0, 6.0, Ease::OutBounce, 0.0) == 2.0) { return 21; }
+    if !(lerp_eased(2.0, 6.0, Ease::OutBounce, 1.0) == 6.0) { return 22; }
+    0
 }
 
-#[test]
-fn parse_known_name() {
+fn parse_known_name() -> u8 {
     match parse("OutBounce") {
         Ok(Ease::OutBounce) => {}
-        _ => panic!(),
+        _ => return 23,
     }
+    0
 }
 
-#[test]
-fn parse_is_case_sensitive() {
+fn parse_is_case_sensitive() -> u8 {
     match parse("outbounce") {
-        Err(fail) => assert!(fail.code == 8),
-        Ok(_) => panic!(),
+        Err(fail) => if !(fail.code == 8) { return 24; },
+        Ok(_) => return 25,
     }
+    0
+}
+
+fn main() -> u8 {
+    let code = every_curve_has_exact_ends();
+    if code != 0 {
+        return code;
+    }
+    let code = every_curve_clamps();
+    if code != 0 {
+        return code;
+    }
+    let code = clamp_values();
+    if code != 0 {
+        return code;
+    }
+    let code = known_values();
+    if code != 0 {
+        return code;
+    }
+    let code = out_curves_never_fall();
+    if code != 0 {
+        return code;
+    }
+    let code = lerp_between_ends();
+    if code != 0 {
+        return code;
+    }
+    let code = parse_known_name();
+    if code != 0 {
+        return code;
+    }
+    let code = parse_is_case_sensitive();
+    if code != 0 {
+        return code;
+    }
+    0
 }

@@ -1,343 +1,0 @@
---@ antt-checked 98
---@ seal e3d3f035504314aef67d805e56ec201c39aac2436af1fbdfd8e562aabf6c6495
---@ kernel antt-checked-98/0.0.0/src-1cdaee743c7e0d3e0b822a8d11d51727b2d718601d1ad90746df933e35073cc1.bid-a50cdbd38d0714417a14c265d3ae7b8b3b07f72a
---@ module Rattle-math-crate-needs.piece'70
---@ library Rattle-math-crate-needs
---@ source sha256:6da98db37c2fc57f2b19b4a810a042cd2d4ae60e8bd7de0a2b0ce63888f5a1e3
---@ content sha256:462bf75d90c9d77e94e85b573de393efd221e544b20cd194ccebd28a7ac1937d
---@ exports sha256:2168675fa0f96f491b3f6928822eb0cecb597dab3d9a36e8ec2959fe66261564 sha256:dd4cb146a320b0283d664de96a8f1051c449865c60a3636030666c81dfeabc93
---@ shows 7579
---@ import Rattle-core-contracts-'-' - -
---@ import Rattle-core-mir-'-' - -
---@ import Rattle-math-contracts part part
---@ import Rattle-math-crate-contracts - -
---@ import Rattle-math-crate-goals - -
---@ import Rattle-math-crate-needs.piece'38 - -
---@ import Rattle-math-crate-src - -
---@ import Rattle-math-mir part part
---@ import Rattle-std-contracts-'-' - -
---@ import RattleChecker.Generics.Evidence - -
---@ import RattleChecker.Generics.GenericImpls - -
---@ import RattleChecker.Meaning - -
---@ import RattleChecker.Proofs.Constants - -
---@ import RattleChecker.Tables - -
---@ import RattleChecker.Terms - -
---@ import RattleDescriptions.Callable - -
---@ import RattleDescriptions.Derived - -
---@ import RattleDescriptions.Function - -
---@ import RattleDescriptions.Heads - -
---@ import RattleDescriptions.Linking.HostFacts - -
---@ import RattleDescriptions.Mode - -
---@ import RattleDescriptions.Tuple - -
---@ import RattleDescriptions.Use - -
---@ import RattleGenerated.Prelude - -
---@ import RattleGenerated.Ranges - -
---@ import RattleGenerated.StatedFacts - -
---@ import RattleGenerated.Terms - -
---@ import RattleGlue.Logic - -
---@ import RattleLanguage.Syntax - -
---@ import RattleOwnership.Lifetime - -
---@ import RattleOwnership.Name - -
---@ import RattleOwnership.Place.Pin - -
---@ import RattleSep.Statements.Symbolic - -
---@ import RattleSpecs.Markers - -
---@ import RattleStatements.Goal - -
---@ import RattleStatements.Use - -
---@ import RattleTypes.Slice - -
---@ import RattleTyping.Givens - -
---@ import RattleTyping.Holders.Data - -
---@ import RattleTyping.Items - -
---@ import RattleTyping.Items.Markers - -
---@ import RattleTyping.Relaxed - -
---@ import RattleTyping.Rules.Sequences - -
---@ import std.List - -
---@ import std.Option - -
---@ import std.Path - -
---@ saw Rattle-math-contracts-'.piece'0_0_0_0 part part
---@ saw Rattle-math-contracts-'.piece'0_0_0_1 part part
---@ saw Rattle-math-contracts-'.piece'0_0_0_2 part part
---@ saw Rattle-math-contracts-'.piece'0_0_0_3 part part
---@ saw Rattle-math-contracts-'.piece'1_0_0_0 part part
---@ saw Rattle-math-contracts-'.piece'1_0_0_1 part part
---@ saw Rattle-math-types part part
---@ saw RattleDescriptions.Calls - -
---@ saw RattleIeee.Arithmetic - -
---@ saw RattleIeee.Float - -
---@ saw RattleLanguage.Floats - -
---@ saw RattleLanguage.Target - -
---@ saw RattleOwnership.Formula.Forms - -
---@ saw RattleOwnership.Values - -
---@ saw RattleSpecs.ThisTarget - -
---@ saw RattleTyping.Proofs.Citations - -
---@ saw RattleTyping.Scalars - -
---@ reaches Prim Rattle-alloc-contracts-' Rattle-alloc-crate-declarations Rattle-alloc-crate-impls Rattle-alloc-specs Rattle-alloc-types Rattle-core-contracts-' Rattle-core-crate-declarations Rattle-core-crate-impls Rattle-core-mir-' Rattle-core-specs Rattle-core-types Rattle-global-specs Rattle-global-types Rattle-heap-types Rattle-math-contracts-' Rattle-math-crate-contracts Rattle-math-crate-goals Rattle-math-crate-needs Rattle-math-crate-src Rattle-math-mir Rattle-math-types Rattle-os-contracts Rattle-os-specs Rattle-os-types Rattle-std-contracts-' Rattle-std-crate-declarations-' Rattle-std-crate-impls Rattle-std-specs Rattle-std-types RattleAssertions RattleChecker RattleContracts RattleCoroutines RattleDenotation RattleDescriptions RattleFloats RattleFutures RattleGenerated RattleGlue RattleGuarantees RattleIeee RattleIntegers RattleLanguage RattleLinuxInputs RattleLinuxSignatures RattleMachine RattleMemory RattleOwnership RattleSep RattleSpecs RattleStatements RattleTrees RattleTriples RattleTypeCheck RattleTypes RattleTyping collections native reals seplogic std
---@ over-parts
---@ imports-written Rattle-core-contracts-'-' Rattle-core-mir-'-' Rattle-math-contracts Rattle-math-crate-contracts Rattle-math-crate-goals Rattle-math-crate-needs.piece'38 Rattle-math-crate-src Rattle-math-mir Rattle-std-contracts-'-' RattleChecker.Generics.Evidence RattleChecker.Generics.GenericImpls RattleChecker.Meaning RattleChecker.Proofs.Constants RattleChecker.Tables RattleChecker.Terms RattleDescriptions.Callable RattleDescriptions.Derived RattleDescriptions.Function RattleDescriptions.Heads RattleDescriptions.Linking.HostFacts RattleDescriptions.Mode RattleDescriptions.Tuple RattleDescriptions.Use RattleGenerated.Prelude RattleGenerated.Ranges RattleGenerated.StatedFacts RattleGenerated.Terms RattleGlue.Logic RattleLanguage.Syntax RattleOwnership.Lifetime RattleOwnership.Name RattleOwnership.Place.Pin RattleSep.Statements.Symbolic RattleSpecs.Markers RattleStatements.Goal RattleStatements.Use RattleTypes.Slice RattleTyping.Givens RattleTyping.Holders.Data RattleTyping.Items RattleTyping.Items.Markers RattleTyping.Relaxed RattleTyping.Rules.Sequences std.List std.Option std.Path
---@ declarations 15
---@ limits steps 50000000 bytes 8589934592 nodes 536870912
---@ natives 
---@ walked Rattle-core-contracts-'-' 2147483648 2147483648 n Rattle-core-mir-'-' 2147483649 2147483649 n Rattle-math-contracts 2147483650 2147483650 n Rattle-math-crate-contracts 2147483651 2147483651 n Rattle-math-crate-goals 2147483652 2147483652 n Rattle-math-crate-needs.piece'38 2147483653 2147483653 n Rattle-math-crate-src 2147483654 2147483654 n Rattle-math-mir 2147483655 2147483655 n Rattle-std-contracts-'-' 2147483656 2147483656 n RattleChecker.Generics.Evidence 2147483657 2147483657 n RattleChecker.Generics.GenericImpls 2147483658 2147483658 n RattleChecker.Meaning 2147483659 2147483659 n RattleChecker.Proofs.Constants 2147483660 2147483660 n RattleChecker.Tables 2147483661 2147483661 n RattleChecker.Terms 2147483662 2147483662 n RattleDescriptions.Callable 2147483663 2147483663 n RattleDescriptions.Derived 2147483664 2147483664 n RattleDescriptions.Function 2147483665 2147483665 n RattleDescriptions.Heads 2147483666 2147483666 n RattleDescriptions.Linking.HostFacts 2147483667 2147483667 n RattleDescriptions.Mode 2147483668 2147483668 n RattleDescriptions.Tuple 2147483669 2147483669 n RattleDescriptions.Use 2147483670 2147483670 n RattleGenerated.Prelude 2147483671 2147483671 n RattleGenerated.Ranges 2147483672 2147483672 n RattleGenerated.StatedFacts 2147483673 2147483673 n RattleGenerated.Terms 2147483674 2147483674 n RattleGlue.Logic 2147483675 2147483675 n RattleLanguage.Syntax 2147483676 2147483676 n RattleOwnership.Lifetime 2147483677 2147483677 n RattleOwnership.Name 2147483678 2147483678 n RattleOwnership.Place.Pin 2147483679 2147483679 n RattleSep.Statements.Symbolic 2147483680 2147483680 n RattleSpecs.Markers 2147483681 2147483681 n RattleStatements.Goal 2147483682 2147483682 n RattleStatements.Use 2147483683 2147483683 n RattleTypes.Slice 2147483684 2147483684 n RattleTyping.Givens 2147483685 2147483685 n RattleTyping.Holders.Data 2147483686 2147483686 n RattleTyping.Items 2147483687 2147483687 n RattleTyping.Items.Markers 2147483688 2147483688 n RattleTyping.Relaxed 2147483689 2147483689 n RattleTyping.Rules.Sequences 2147483690 2147483690 n std.List 2147483691 2147483691 n std.Option 2147483692 2147483692 n std.Path 2147483693 2147483693 n
---@ paths 
---@ unused 
---@ warnings []
---@ handles 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 2723907359 2723907359 3170925203 3170925203 2340157549 2340157549 4241398886 4241398886 4185902321 4185902321 3305431262 3305431262 3405167071 3405167071 2989021295 2989021295 2320819417 2320819417 202597101 202597101 404600329 404600329 4213881008 4213881008 1669497418 1669497418 2651985017 2651985017 14210372 14210372
---@ holes []
---@ axioms []
---@ rests-on []
---@ notes []
---@ reads complete 140 9076
---@ items 25
---@ directory 3366
---@ head xxh64:920268dff0052417
---@ interface {"derived":[],"exports":[{"fixity":null,"global":2,"pub":true,"spelling":"vec-impl-V2-sub-at-returns-clause-sub_x","unfoldable":true},{"fixity":null,"global":3,"pub":true,"spelling":"vec-impl-V2-sub-at-returns-clause-sub_y","unfoldable":true},{"fixity":null,"global":4,"pub":true,"spelling":"vec-impl-V2-sub-needs","unfoldable":false},{"fixity":null,"global":0,"pub":true,"spelling":"vec-impl-V2-sub-returns-clause-sub_x-goal","unfoldable":true},{"fixity":null,"global":1,"pub":true,"spelling":"vec-impl-V2-sub-returns-clause-sub_y-goal","unfoldable":true},{"fixity":null,"global":16,"pub":true,"spelling":"vec-impl-V3-extend-at-returns-clause-keeps_x","unfoldable":true},{"fixity":null,"global":17,"pub":true,"spelling":"vec-impl-V3-extend-at-returns-clause-keeps_y","unfoldable":true},{"fixity":null,"global":18,"pub":true,"spelling":"vec-impl-V3-extend-at-returns-clause-keeps_z","unfoldable":true},{"fixity":null,"global":19,"pub":true,"spelling":"vec-impl-V3-extend-at-returns-clause-sets_w","unfoldable":true},{"fixity":null,"global":20,"pub":true,"spelling":"vec-impl-V3-extend-needs","unfoldable":false},{"fixity":null,"global":12,"pub":true,"spelling":"vec-impl-V3-extend-returns-clause-keeps_x-goal","unfoldable":true},{"fixity":null,"global":13,"pub":true,"spelling":"vec-impl-V3-extend-returns-clause-keeps_y-goal","unfoldable":true},{"fixity":null,"global":14,"pub":true,"spelling":"vec-impl-V3-extend-returns-clause-keeps_z-goal","unfoldable":true},{"fixity":null,"global":15,"pub":true,"spelling":"vec-impl-V3-extend-returns-clause-sets_w-goal","unfoldable":true},{"fixity":null,"global":7,"pub":true,"spelling":"vec-impl-V3-lerp-known-1","unfoldable":false}],"globals":[{"axiom":false,"determined":[null],"kernel":{"def":"Rattle-math-crate-needs.piece'70.vec-impl-V2-sub-returns-clause-sub_x-goal"},"kind":"def","levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V2-sub-returns-clause-sub_x-goal","pattern":false,"private":false,"scope_name":"vec-impl-V2-sub-returns-clause-sub_x-goal","set":[],"span":[48],"telescope":[{"instance":"this_target"}],"unfoldable":false},{"axiom":false,"determined":[null],"kernel":{"def":"Rattle-math-crate-needs.piece'70.vec-impl-V2-sub-returns-clause-sub_y-goal"},"kind":"def","levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V2-sub-returns-clause-sub_y-goal","pattern":false,"private":false,"scope_name":"vec-impl-V2-sub-returns-clause-sub_y-goal","set":[],"span":[50],"telescope":[{"instance":"this_target"}],"unfoldable":false},{"axiom":false,"determined":[null],"kernel":{"def":"Rattle-math-crate-needs.piece'70.vec-impl-V2-sub-at-returns-clause-sub_x"},"kind":"def","levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V2-sub-at-returns-clause-sub_x","pattern":false,"private":false,"scope_name":"vec-impl-V2-sub-at-returns-clause-sub_x","set":[],"span":[52],"telescope":[{"instance":"this_target"}],"unfoldable":false},{"axiom":false,"determined":[null],"kernel":{"def":"Rattle-math-crate-needs.piece'70.vec-impl-V2-sub-at-returns-clause-sub_y"},"kind":"def","levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V2-sub-at-returns-clause-sub_y","pattern":false,"private":false,"scope_name":"vec-impl-V2-sub-at-returns-clause-sub_y","set":[],"span":[54],"telescope":[{"instance":"this_target"}],"unfoldable":false},{"axiom":false,"determined":[null],"kernel":{"record":"Rattle-math-crate-needs.piece'70.vec-impl-V2-sub-needs"},"kind":"record","levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V2-sub-needs","pattern":false,"private":false,"scope_name":"vec-impl-V2-sub-needs","set":[],"span":[56],"telescope":[{"instance":"this_target"}],"unfoldable":false},{"axiom":false,"determined":["args:1",null],"kernel":{"fieldfn":"Rattle-math-crate-needs.piece'70.vec-impl-V2-sub-needs.returns-clause-sub_x"},"kind":{"field":4,"fixity":null,"index":0,"pub":true},"levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V2-sub-needs.returns-clause-sub_x","pattern":false,"private":false,"scope_name":"returns-clause-sub_x","set":[],"span":[57],"telescope":["this_target",null,null],"unfoldable":false},{"axiom":false,"determined":["args:1",null],"kernel":{"fieldfn":"Rattle-math-crate-needs.piece'70.vec-impl-V2-sub-needs.returns-clause-sub_y"},"kind":{"field":4,"fixity":null,"index":1,"pub":true},"levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V2-sub-needs.returns-clause-sub_y","pattern":false,"private":false,"scope_name":"returns-clause-sub_y","set":[],"span":[57],"telescope":["this_target",null,null],"unfoldable":false},{"axiom":false,"determined":[null],"kernel":{"record":"Rattle-math-crate-needs.piece'70.vec-impl-V3-lerp-known-1"},"kind":"record","levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V3-lerp-known-1","pattern":false,"private":false,"scope_name":"vec-impl-V3-lerp-known-1","set":[],"span":[58],"telescope":[{"instance":"this_target"}],"unfoldable":false},{"axiom":false,"determined":["args:1",null],"kernel":{"fieldfn":"Rattle-math-crate-needs.piece'70.vec-impl-V3-lerp-known-1.before"},"kind":{"field":7,"fixity":null,"index":0,"opened":true,"pub":true},"levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V3-lerp-known-1.before","pattern":false,"private":false,"scope_name":"before","set":[],"span":[59],"telescope":["this_target",null],"unfoldable":false},{"axiom":false,"determined":["args:1",null],"kernel":{"fieldfn":"Rattle-math-crate-needs.piece'70.vec-impl-V3-lerp-known-1.mul-2"},"kind":{"field":7,"fixity":null,"index":1,"pub":true},"levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V3-lerp-known-1.mul-2","pattern":false,"private":false,"scope_name":"mul-2","set":[],"span":[59],"telescope":["this_target",null],"unfoldable":false},{"axiom":false,"determined":["args:1",null],"kernel":{"fieldfn":"Rattle-math-crate-needs.piece'70.vec-impl-V3-lerp-known-1.add"},"kind":{"field":7,"fixity":null,"index":2,"pub":true},"levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V3-lerp-known-1.add","pattern":false,"private":false,"scope_name":"add","set":[],"span":[59],"telescope":["this_target",null],"unfoldable":false},{"axiom":false,"determined":["args:1",null],"kernel":{"fieldfn":"Rattle-math-crate-needs.piece'70.vec-impl-V3-lerp-known-1.mul-3"},"kind":{"field":7,"fixity":null,"index":3,"pub":true},"levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V3-lerp-known-1.mul-3","pattern":false,"private":false,"scope_name":"mul-3","set":[],"span":[59],"telescope":["this_target",null],"unfoldable":false},{"axiom":false,"determined":[null],"kernel":{"def":"Rattle-math-crate-needs.piece'70.vec-impl-V3-extend-returns-clause-keeps_x-goal"},"kind":"def","levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V3-extend-returns-clause-keeps_x-goal","pattern":false,"private":false,"scope_name":"vec-impl-V3-extend-returns-clause-keeps_x-goal","set":[],"span":[60],"telescope":[{"instance":"this_target"}],"unfoldable":false},{"axiom":false,"determined":[null],"kernel":{"def":"Rattle-math-crate-needs.piece'70.vec-impl-V3-extend-returns-clause-keeps_y-goal"},"kind":"def","levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V3-extend-returns-clause-keeps_y-goal","pattern":false,"private":false,"scope_name":"vec-impl-V3-extend-returns-clause-keeps_y-goal","set":[],"span":[62],"telescope":[{"instance":"this_target"}],"unfoldable":false},{"axiom":false,"determined":[null],"kernel":{"def":"Rattle-math-crate-needs.piece'70.vec-impl-V3-extend-returns-clause-keeps_z-goal"},"kind":"def","levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V3-extend-returns-clause-keeps_z-goal","pattern":false,"private":false,"scope_name":"vec-impl-V3-extend-returns-clause-keeps_z-goal","set":[],"span":[64],"telescope":[{"instance":"this_target"}],"unfoldable":false},{"axiom":false,"determined":[null],"kernel":{"def":"Rattle-math-crate-needs.piece'70.vec-impl-V3-extend-returns-clause-sets_w-goal"},"kind":"def","levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V3-extend-returns-clause-sets_w-goal","pattern":false,"private":false,"scope_name":"vec-impl-V3-extend-returns-clause-sets_w-goal","set":[],"span":[66],"telescope":[{"instance":"this_target"}],"unfoldable":false},{"axiom":false,"determined":[null],"kernel":{"def":"Rattle-math-crate-needs.piece'70.vec-impl-V3-extend-at-returns-clause-keeps_x"},"kind":"def","levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V3-extend-at-returns-clause-keeps_x","pattern":false,"private":false,"scope_name":"vec-impl-V3-extend-at-returns-clause-keeps_x","set":[],"span":[68],"telescope":[{"instance":"this_target"}],"unfoldable":false},{"axiom":false,"determined":[null],"kernel":{"def":"Rattle-math-crate-needs.piece'70.vec-impl-V3-extend-at-returns-clause-keeps_y"},"kind":"def","levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V3-extend-at-returns-clause-keeps_y","pattern":false,"private":false,"scope_name":"vec-impl-V3-extend-at-returns-clause-keeps_y","set":[],"span":[70],"telescope":[{"instance":"this_target"}],"unfoldable":false},{"axiom":false,"determined":[null],"kernel":{"def":"Rattle-math-crate-needs.piece'70.vec-impl-V3-extend-at-returns-clause-keeps_z"},"kind":"def","levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V3-extend-at-returns-clause-keeps_z","pattern":false,"private":false,"scope_name":"vec-impl-V3-extend-at-returns-clause-keeps_z","set":[],"span":[72],"telescope":[{"instance":"this_target"}],"unfoldable":false},{"axiom":false,"determined":[null],"kernel":{"def":"Rattle-math-crate-needs.piece'70.vec-impl-V3-extend-at-returns-clause-sets_w"},"kind":"def","levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V3-extend-at-returns-clause-sets_w","pattern":false,"private":false,"scope_name":"vec-impl-V3-extend-at-returns-clause-sets_w","set":[],"span":[74],"telescope":[{"instance":"this_target"}],"unfoldable":false},{"axiom":false,"determined":[null],"kernel":{"record":"Rattle-math-crate-needs.piece'70.vec-impl-V3-extend-needs"},"kind":"record","levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V3-extend-needs","pattern":false,"private":false,"scope_name":"vec-impl-V3-extend-needs","set":[],"span":[76],"telescope":[{"instance":"this_target"}],"unfoldable":false},{"axiom":false,"determined":["args:1",null],"kernel":{"fieldfn":"Rattle-math-crate-needs.piece'70.vec-impl-V3-extend-needs.returns-clause-keeps_x"},"kind":{"field":20,"fixity":null,"index":0,"pub":true},"levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V3-extend-needs.returns-clause-keeps_x","pattern":false,"private":false,"scope_name":"returns-clause-keeps_x","set":[],"span":[77],"telescope":["this_target",null,null],"unfoldable":false},{"axiom":false,"determined":["args:1",null],"kernel":{"fieldfn":"Rattle-math-crate-needs.piece'70.vec-impl-V3-extend-needs.returns-clause-keeps_y"},"kind":{"field":20,"fixity":null,"index":1,"pub":true},"levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V3-extend-needs.returns-clause-keeps_y","pattern":false,"private":false,"scope_name":"returns-clause-keeps_y","set":[],"span":[77],"telescope":["this_target",null,null],"unfoldable":false},{"axiom":false,"determined":["args:1",null],"kernel":{"fieldfn":"Rattle-math-crate-needs.piece'70.vec-impl-V3-extend-needs.returns-clause-keeps_z"},"kind":{"field":20,"fixity":null,"index":2,"pub":true},"levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V3-extend-needs.returns-clause-keeps_z","pattern":false,"private":false,"scope_name":"returns-clause-keeps_z","set":[],"span":[77],"telescope":["this_target",null,null],"unfoldable":false},{"axiom":false,"determined":["args:1",null],"kernel":{"fieldfn":"Rattle-math-crate-needs.piece'70.vec-impl-V3-extend-needs.returns-clause-sets_w"},"kind":{"field":20,"fixity":null,"index":3,"pub":true},"levels":["ğ“"],"module":[[4294967295,1,0],[1073741824,0,1]],"name":"vec-impl-V3-extend-needs.returns-clause-sets_w","pattern":false,"private":false,"scope_name":"returns-clause-sets_w","set":[],"span":[77],"telescope":["this_target",null,null],"unfoldable":false}],"modules":[],"takes":1,"uses":[]}
---@ digest xxh64:03122b7c0990860a
---@ body 25752
-ATB2PJRattle-math-crate-needs.piece'70.vec-impl-V2-sub-returns-clause-sub_x-goalğ“this_target	this-callargsselfosubresultsub-2xybeforeJRattle-math-crate-needs.piece'70.vec-impl-V2-sub-returns-clause-sub_y-goalHRattle-math-crate-needs.piece'70.vec-impl-V2-sub-at-returns-clause-sub_xHRattle-math-crate-needs.piece'70.vec-impl-V2-sub-at-returns-clause-sub_y6Rattle-math-crate-needs.piece'70.vec-impl-V2-sub-needsreturns-clause-sub_xreturns-clause-sub_yKRattle-math-crate-needs.piece'70.vec-impl-V2-sub-needs.returns-clause-sub_xrKRattle-math-crate-needs.piece'70.vec-impl-V2-sub-needs.returns-clause-sub_ytvalueensuresrangemulsub-s9Rattle-math-crate-needs.piece'70.vec-impl-V3-lerp-known-1mul-2addmul-3@Rattle-math-crate-needs.piece'70.vec-impl-V3-lerp-known-1.before?Rattle-math-crate-needs.piece'70.vec-impl-V3-lerp-known-1.mul-2=Rattle-math-crate-needs.piece'70.vec-impl-V3-lerp-known-1.add?Rattle-math-crate-needs.piece'70.vec-impl-V3-lerp-known-1.mul-3ORattle-math-crate-needs.piece'70.vec-impl-V3-extend-returns-clause-keeps_x-goalwzORattle-math-crate-needs.piece'70.vec-impl-V3-extend-returns-clause-keeps_y-goalORattle-math-crate-needs.piece'70.vec-impl-V3-extend-returns-clause-keeps_z-goalNRattle-math-crate-needs.piece'70.vec-impl-V3-extend-returns-clause-sets_w-goalMRattle-math-crate-needs.piece'70.vec-impl-V3-extend-at-returns-clause-keeps_xMRattle-math-crate-needs.piece'70.vec-impl-V3-extend-at-returns-clause-keeps_yMRattle-math-crate-needs.piece'70.vec-impl-V3-extend-at-returns-clause-keeps_zLRattle-math-crate-needs.piece'70.vec-impl-V3-extend-at-returns-clause-sets_w9Rattle-math-crate-needs.piece'70.vec-impl-V3-extend-needsreturns-clause-keeps_xreturns-clause-keeps_yreturns-clause-keeps_zreturns-clause-sets_wPRattle-math-crate-needs.piece'70.vec-impl-V3-extend-needs.returns-clause-keeps_xPRattle-math-crate-needs.piece'70.vec-impl-V3-extend-needs.returns-clause-keeps_yPRattle-math-crate-needs.piece'70.vec-impl-V3-extend-needs.returns-clause-keeps_zORattle-math-crate-needs.piece'70.vec-impl-V3-extend-needs.returns-clause-sets_w!RattleSpecs.ThisTarget.ThisTarget8Rattle-math-crate-needs.piece'38.vec-impl-V2-sub-known-0CRattle-math-contracts-'.piece'1_0_0_1.vec-impl-V2-sub-ensures-sub_xCRattle-math-contracts-'.piece'1_0_0_1.vec-impl-V2-sub-ensures-sub_y9Rattle-math-crate-needs.piece'38.vec-impl-V3-lerp-known-0RattleIeee.Float.Float#RattleTyping.Proofs.Citations.EqualRattleIeee.Float.canonicalizeRattleIeee.Arithmetic.mulRattleIeee.Float.FormatRattleIeee.Float.binary32RattleTyping.Scalars.convertedRattleTyping.Scalars.ConversionRattleTyping.Scalars.roundingRattleOwnership.Values.plainRattleTyping.Scalars.SortRattleTyping.Scalars.floatsRattleOwnership.Values.or_nanRattleTyping.Scalars.InRangeRattleIeee.Arithmetic.add;Rattle-math-crate-needs.piece'38.vec-impl-V3-extend-known-0HRattle-math-contracts-'.piece'1_0_0_0.vec-impl-V3-extend-ensures-keeps_xHRattle-math-contracts-'.piece'1_0_0_0.vec-impl-V3-extend-ensures-keeps_yHRattle-math-contracts-'.piece'1_0_0_0.vec-impl-V3-extend-ensures-keeps_zGRattle-math-contracts-'.piece'1_0_0_0.vec-impl-V3-extend-ensures-sets_w   78 9 :;< = > ?@A BCD EFG H I JK L M N O    „ …     	 
-
-	
-
-
-
-
-	
-	
-‡…†   „ …     	 
-
-	
-
-
-
-
-	
-	
-‡…†   „ …   ‡†   „ …   ‡†!   € ‡ €‡‰ ‡Š‡Š	Š‡Š‡ŠŠŠ	Š‰
-‡…‡ €‡‡‡‡‡‡…	             	 
-
-
-
-
-
-
-
-	
-	
-‡………Š††          	 
-
-
-
-
-
-
-
-	
-	
-‡………Š††[   € ‡‹  ‡ ‡‡	 Œ
- ‡ Œ ‡ ‡Œ‡ ‡
-Œ‡€ŠŠŠ
-‡Š‡‡‡‡Š	‡Š‡‡ˆ ‡‡ˆ'‡'(‡% ‡$‡#"‡‡€ŠŠ‡Š‡	‡,+‡(‡%Š$‡Š‡‡ˆˆ>‡>?‡<‡;:‡98‡5‡2€ŠŠŠ‡Š‡
-‡CB‡?‡<Š
-Š‡Š‡‡ˆˆV0  +BZ  	       ‡……Š†† !/2     ‹  ‡ ‡	 
-     
- 
-
-
-
-
-
-
-	
-‡ˆ ‡ˆ(…*….Š-††.1 "/2     ‹  ‡ ‡ 
-     
- 
-
-
-
-
-
-
-
-‡ˆ ‡ˆ(…*….Š-††.1 #03     ‹  ‡ ‡	 
-     
- 
-
-
-
-
-
-
-
-
-‡ˆ ‡ˆ)…+…/Š.††/2 $  „ …     	 
-
-	
-
-%
-
-
-
-&	
-&%‡…† '  „ …     	 
-
-	
-
-%
-
-
-
-&	
-&%‡…† (  „ …     	 
-
-	
-
-%
-
-
-
-&	
-&%‡…† )  „ …     	 
-
-	
-
-%
-
-
-
-&	
-&%‡…† *  „ …   ‡† +  „ …   ‡† ,  „ …   ‡† -  „ …   ‡†4   € ‡ €‡‰ ‡Š‡Š	Š‡Š%‡Š
-ŠŠ&‰
-&%‡…‡ €‡‡‡‡‡‡…	‡ €‡‡‡‡‡‡…	‡) €‡‡'‡&‡$‡#‡…	.  /01)23 3         	 
-
-
-
-
-%
-
-
-
-&	
-&%‡………Š/†† 4         	 
-
-
-
-
-%
-
-
-
-&	
-&%‡………Š0†† 5         	 
-
-
-
-
-%
-
-
-
-&	
-&%‡………Š1†† 6         	 
-
-
-
-
-%
-
-
-
-&	
-&%‡………Š2††ADR2	%Rattle-math-contracts-'.piece'1_0_0_0%Rattle-math-contracts-'.piece'1_0_0_1 Rattle-math-crate-needs.piece'38RattleIeee.ArithmeticRattleIeee.FloatRattleOwnership.ValuesRattleSpecs.ThisTargetRattleTyping.Proofs.CitationsRattleTyping.Scalars HRattle-math-contracts-'.piece'1_0_0_0.vec-impl-V3-extend-ensures-keeps_x HRattle-math-contracts-'.piece'1_0_0_0.vec-impl-V3-extend-ensures-keeps_y HRattle-math-contracts-'.piece'1_0_0_0.vec-impl-V3-extend-ensures-keeps_z GRattle-math-contracts-'.piece'1_0_0_0.vec-impl-V3-extend-ensures-sets_wCRattle-math-contracts-'.piece'1_0_0_1.vec-impl-V2-sub-ensures-sub_xCRattle-math-contracts-'.piece'1_0_0_1.vec-impl-V2-sub-ensures-sub_y8Rattle-math-crate-needs.piece'38.vec-impl-V2-sub-known-0;Rattle-math-crate-needs.piece'38.vec-impl-V3-extend-known-09Rattle-math-crate-needs.piece'38.vec-impl-V3-lerp-known-0RattleIeee.Arithmetic.addRattleIeee.Arithmetic.mulRattleIeee.Float.FloatRattleIeee.Float.FormatRattleIeee.Float.canonicalizeRattleOwnership.Values.or_nanRattleOwnership.Values.plain!RattleSpecs.ThisTarget.ThisTarget#RattleTyping.Proofs.Citations.EqualRattleTyping.Scalars.ConversionRattleTyping.Scalars.InRangeRattleTyping.Scalars.SortRattleTyping.Scalars.convertedˆJRattle-math-crate-needs.piece'70.vec-impl-V2-sub-returns-clause-sub_x-goal  áJRattle-math-crate-needs.piece'70.vec-impl-V2-sub-returns-clause-sub_y-goal  ºHRattle-math-crate-needs.piece'70.vec-impl-V2-sub-at-returns-clause-sub_x  ×HRattle-math-crate-needs.piece'70.vec-impl-V2-sub-at-returns-clause-sub_y  ô6Rattle-math-crate-needs.piece'70.vec-impl-V2-sub-needs éKRattle-math-crate-needs.piece'70.vec-impl-V2-sub-needs.returns-clause-sub_x ÓKRattle-math-crate-needs.piece'70.vec-impl-V2-sub-needs.returns-clause-sub_y ½9Rattle-math-crate-needs.piece'70.vec-impl-V3-lerp-known-1 	
-	
-ô@Rattle-math-crate-needs.piece'70.vec-impl-V3-lerp-known-1.before 	¢ ?Rattle-math-crate-needs.piece'70.vec-impl-V3-lerp-known-1.mul-2	 
-
-Ì!=Rattle-math-crate-needs.piece'70.vec-impl-V3-lerp-known-1.add
- 	ö"?Rattle-math-crate-needs.piece'70.vec-impl-V3-lerp-known-1.mul-3 
-£$ORattle-math-crate-needs.piece'70.vec-impl-V3-extend-returns-clause-keeps_x-goal   ı$ORattle-math-crate-needs.piece'70.vec-impl-V3-extend-returns-clause-keeps_y-goal  ×%ORattle-math-crate-needs.piece'70.vec-impl-V3-extend-returns-clause-keeps_z-goal  ±&NRattle-math-crate-needs.piece'70.vec-impl-V3-extend-returns-clause-sets_w-goal  ‹'MRattle-math-crate-needs.piece'70.vec-impl-V3-extend-at-returns-clause-keeps_x  ¨'MRattle-math-crate-needs.piece'70.vec-impl-V3-extend-at-returns-clause-keeps_y  Å'MRattle-math-crate-needs.piece'70.vec-impl-V3-extend-at-returns-clause-keeps_z  â'LRattle-math-crate-needs.piece'70.vec-impl-V3-extend-at-returns-clause-sets_w  ÿ'9Rattle-math-crate-needs.piece'70.vec-impl-V3-extend-needs  ·)PRattle-math-crate-needs.piece'70.vec-impl-V3-extend-needs.returns-clause-keeps_x  ¢*PRattle-math-crate-needs.piece'70.vec-impl-V3-extend-needs.returns-clause-keeps_y +PRattle-math-crate-needs.piece'70.vec-impl-V3-extend-needs.returns-clause-keeps_z ø+ORattle-math-crate-needs.piece'70.vec-impl-V3-extend-needs.returns-clause-sets_w ARD29HRattle-math-crate-needs.piece'70.vec-impl-V2-sub-at-returns-clause-sub_xHRattle-math-crate-needs.piece'70.vec-impl-V2-sub-at-returns-clause-sub_y6Rattle-math-crate-needs.piece'70.vec-impl-V2-sub-needsKRattle-math-crate-needs.piece'70.vec-impl-V2-sub-needs.returns-clause-sub_xKRattle-math-crate-needs.piece'70.vec-impl-V2-sub-needs.returns-clause-sub_yJRattle-math-crate-needs.piece'70.vec-impl-V2-sub-returns-clause-sub_x-goalJRattle-math-crate-needs.piece'70.vec-impl-V2-sub-returns-clause-sub_y-goalMRattle-math-crate-needs.piece'70.vec-impl-V3-extend-at-returns-clause-keeps_xMRattle-math-crate-needs.piece'70.vec-impl-V3-extend-at-returns-clause-keeps_yMRattle-math-crate-needs.piece'70.vec-impl-V3-extend-at-returns-clause-keeps_zLRattle-math-crate-needs.piece'70.vec-impl-V3-extend-at-returns-clause-sets_w9Rattle-math-crate-needs.piece'70.vec-impl-V3-extend-needsPRattle-math-crate-needs.piece'70.vec-impl-V3-extend-needs.returns-clause-keeps_xPRattle-math-crate-needs.piece'70.vec-impl-V3-extend-needs.returns-clause-keeps_yPRattle-math-crate-needs.piece'70.vec-impl-V3-extend-needs.returns-clause-keeps_zORattle-math-crate-needs.piece'70.vec-impl-V3-extend-needs.returns-clause-sets_wORattle-math-crate-needs.piece'70.vec-impl-V3-extend-returns-clause-keeps_x-goalORattle-math-crate-needs.piece'70.vec-impl-V3-extend-returns-clause-keeps_y-goalORattle-math-crate-needs.piece'70.vec-impl-V3-extend-returns-clause-keeps_z-goalNRattle-math-crate-needs.piece'70.vec-impl-V3-extend-returns-clause-sets_w-goal9Rattle-math-crate-needs.piece'70.vec-impl-V3-lerp-known-1=Rattle-math-crate-needs.piece'70.vec-impl-V3-lerp-known-1.add@Rattle-math-crate-needs.piece'70.vec-impl-V3-lerp-known-1.before?Rattle-math-crate-needs.piece'70.vec-impl-V3-lerp-known-1.mul-2?Rattle-math-crate-needs.piece'70.vec-impl-V3-lerp-known-1.mul-3all .+all vec-impl-V2-sub-at-returns-clause-sub_x+all vec-impl-V2-sub-at-returns-clause-sub_yall vec-impl-V2-sub-needs-all vec-impl-V2-sub-returns-clause-sub_x-goal-all vec-impl-V2-sub-returns-clause-sub_y-goal0all vec-impl-V3-extend-at-returns-clause-keeps_x0all vec-impl-V3-extend-at-returns-clause-keeps_y0all vec-impl-V3-extend-at-returns-clause-keeps_z/all vec-impl-V3-extend-at-returns-clause-sets_wall vec-impl-V3-extend-needs2all vec-impl-V3-extend-returns-clause-keeps_x-goal2all vec-impl-V3-extend-returns-clause-keeps_y-goal2all vec-impl-V3-extend-returns-clause-keeps_z-goal1all vec-impl-V3-extend-returns-clause-sets_w-goalall vec-impl-V3-lerp-known-1pub .+pub vec-impl-V2-sub-at-returns-clause-sub_x+pub vec-impl-V2-sub-at-returns-clause-sub_ypub vec-impl-V2-sub-needs-pub vec-impl-V2-sub-returns-clause-sub_x-goal-pub vec-impl-V2-sub-returns-clause-sub_y-goal0pub vec-impl-V3-extend-at-returns-clause-keeps_x0pub vec-impl-V3-extend-at-returns-clause-keeps_y0pub vec-impl-V3-extend-at-returns-clause-keeps_z/pub vec-impl-V3-extend-at-returns-clause-sets_wpub vec-impl-V3-extend-needs2pub vec-impl-V3-extend-returns-clause-keeps_x-goal2pub vec-impl-V3-extend-returns-clause-keeps_y-goal2pub vec-impl-V3-extend-returns-clause-keeps_z-goal1pub vec-impl-V3-extend-returns-clause-sets_w-goalpub vec-impl-V3-lerp-known-1~  ¡"´QÃc›Z“X“«ÿş
- SBë8]ñ‡3ÃÅ  ¾Ü'¥·0‘¦IœªøòC¡‹U¡´òª'lcĞj»é  $’w*¹o›w†Qï›˜Æî‡×§÷İbÜ·"8                                   º+ 9ô´¶¸´Ë?ë¤¯'‘ŠÜƒ)=iî –ÓùÏ ¾Ü'¥·0‘¦IœªøòC¡‹U¡´òª'lcĞj»é $’w*¹o›w†Qï›˜Æî‡×§÷İbÜ·"8                                  ÍVa£SÑH{k’eó%_—g2%£°jÛ³$ZA 43¥.á¤òÚi’ähj˜¤çXòRZ¾É^"UR­du  $éxæ6¯]3Ù‘n@ŞĞ¤şœ‡Ÿ0˜è]ßL 'o;íXÔf’ÙŞx“•Ö„	ˆÚ@«+ÚMïû ´šTãÒG¬ïDÓU:ÔjïIA’¥º3¤›\ÿQºİ                                  fP=–ÃaŠµ•ÅÊA´³ôµB®0>†±ElŒxn BÊ—Ğ"GG°&ù<kò^÷&EWßÇ$V3+'ò i$!€Ğ‰g´Ô"»~Ì ¥Û-_!‡V+°şìÙ                                  ©fE¬%iÙ.âLÎ§ ÆËŠ==(»@×áÀ€N ¾Ü'¥·0‘¦IœªøòC¡‹U¡´òª'lcĞj»é Ö¥*ó_åŒöîú6ë µóvuDóƒ Ó°Û                                   >§a¹=ı7¹tbbüIlf¿Ñ¤ xÀNÔ_£¾x“°…* ¾Ü'¥·0‘¦IœªøòC¡‹U¡´òª'lcĞj»é Ç#[]Æ‚UÙlÀqMBSóº¿Ñ›gÎzÂFŞáxœÄ                                   _¾¿-{\028Á4Øg‚EbŠèËE¿ãgF½Èÿ¿ ¾Ü'¥·0‘¦IœªøòC¡‹U¡´òª'lcĞj»é À;¾0dZ†B~ùŠï[^ŒÉÿülH°®ÙG›yt                                  uË‹Qö5í×ğ_¢ lOèı¹÷«Âvu ¾Ü'¥·0‘¦IœªøòC¡‹U¡´òª'lcĞj»é À;¾0dZ†B~ùŠï[^ŒÉÿülH°®ÙG›yt                                  	ÆÙDW.ã£”yn	š§2p>.œ‰×¿Æb7çfZ 	¾Ü'¥·0‘¦IœªøòC¡‹U¡´òª'lcĞj»é 	À;¾0dZ†B~ùŠï[^ŒÉÿülH°®ÙG›yt 	                                 
-4—>U'ï~FhK[Sewo¹z©ãdšz.ÀİS7ò 
-¾Ü'¥·0‘¦IœªøòC¡‹U¡´òª'lcĞj»é 
-À;¾0dZ†B~ùŠï[^ŒÉÿülH°®ÙG›yt 
-                                 $c­Ñm=†ÄEnÏ §Ñ^„¯8ñhu‚®L¾N8 Ä„ ŠpªXíøı ëtzÏÙ®ly|ğ~7ıHÓ¾)  àğK÷ÍÕ¯† <¼{²‹O$‘,©h<ÿŠ˜Ö=Û  –Fu‘b¤øg,–²õLŒ×<.ğÜß§ Ê¯4’ô€9ºó­&¦­ôY¿—0`oC]ã÷­¾±œq\                                  c¦±ªÍÂúP4@ ‰ÅiÿçËÏÛtëj8Ä‡d3ñø‚ "Å|KwF‚×L>ñìbÔ	|®”G¼}©~kMş 6Yø¢@›,7Z#ï‹æ`^Lùç¯ÍÌ‘ÃP—ı1•nx5                                  ,ê¸o¥)<ÚîæØ¬O‡é“Ø,Aìò‰ÕÌÛ
- ©»>Õ”bNë|¶•axÜ”¬x’‹¼SqÖpt-È ª kç3(± 
-i.Ò4…>t<Î}Í¸V:µİ–                                  ‹@îÅeJk†N)4‰Ù1â8ús2¼¢d_ iÃ5À²ÔZ¶öy g6yÑÆ©­Š¢¥è½ékY¥ :~²½â[ÍÅ¤!èŒ§Õ>Zb³ÚyÅäø¨XbÈöÊ                                  É@3ö
-4j4>gõ­2ßÀàì³/z:LV¼%L ¾Ü'¥·0‘¦IœªøòC¡‹U¡´òª'lcĞj»é 54ìlü7¸ìƒ©mtš>Eó~¶Ü-Åî 	¿w¦        
-                          »•|É*òÛ);Ó“³5îñ]ÂûïÄk`Ã\Va2k ¾Ü'¥·0‘¦IœªøòC¡‹U¡´òª'lcĞj»é ¬XQ©E~Ÿ’™Kzvj>)Œdì‰àÒFˆĞ’g “                                  (jœYÇâì^VØ )¨%àŠÀŒââ}ˆÚ†İ(] ¾Ü'¥·0‘¦IœªøòC¡‹U¡´òª'lcĞj»é LL»:”C]xÛ?¦ğì£‰‰˜Ï>zDMczÌQ;                                  À0yÊŠqª¨ÿ¸^ğÙËÊV†èCÏ‹r:®'„9B ¾Ü'¥·0‘¦IœªøòC¡‹U¡´òª'lcĞj»é kt&›óÁë3’”Œ­HÂ;§cÖ¢ôäô¾¬üŠÖ                                  ˆ4|@fàN6³èn^–-Óƒ&_XÁ.EªVXUµæ ­¤Tä$rŠî¿4â+2çŒ„r¡Ö1
-gR“ù|iÇ3ä‡  U6/Ğš´Šı²g:¢Ói,Vg6­ƒ³OÄßDC¢æéY ûÊ@ıË«Î%§$åùšÓ7ÚßÍrGòo»0ÁY {§3€;~~çÛÛHRE L
-â;ŠŠ¾½ÂˆP™Nh¡¬                                  $­ôÕ£!0l•`ÚS>åg„6OğÇ¿ø²oœÙê ™«Å­5Zq÷œeùwÛ¢»uNÈµG§[b~# ¸VeW¹'@èDPW~€±cØJÒMĞ8—£\¶j«çÔ                                  ¯©¥B#ò*W!D0ÿÔ: ÉÁ¯avÕ;ôV” *9$"9±ÍÖ]3—)¢<BÁX+ñzq¾èOÂı3= 7Tá‰Y>­*É
-gašš›¸k-³üeq×Ô_OPÏ                                  z ¸d-8ÑsRQ.Æêø!ÌG‚O‘Ë|VM –¸yI?´R—Š®Ÿ£8>yI¬øÃh²
-¸Î"(ûöÎ L,gZÎS£Â°-
-Úp)‚óY$ÑÈG³ôYé%p9^        	                         
-İ¼¼ XĞˆci8+ºQ¶%OıÌnÕNßÅş¹(ç 
-‹oCBSR¬)î–¦¹ÚÒÎ”Ôs>§›ù¤ü‘ÿ
-ë¶ê 
-
-y%µH£¡ØóñÅMU!1p×	áÈ’AiÄZ 
-Ç‹jÊ9ÜŠ:˜Í7Üº]bŠ3lĞèk´Â
-%¼ÆTŒ 
-+…U¿3)Ğ¡ƒV01àÍ©»-WÆF‹—Dğœ)± 
-ı®ñ!G"‰
-§bİ›Î2,,^pª¥¤h‚/ymğ= 
-µ@8=ÚÜ `kÅ(¡:¼‚J[Ç±™ŞÛ¬î 
- R«(ø#!­É½×Züo§÷fšÍg‚íab®êY 
-!?ÊùÖB$ó³¢Çİ¦æÓ¹ÕÓHÚGÂ›ÿwì†®)w 
-"ÄD#ƒÕ[ŸÒO‰`[ášcİˆ?WàÍ8é» 
-#š,ôkÁo­âLÏ{YÀ%Í}/õ–‚j.>ÓÒËC 
-$O-¨V*«kaç µGÃì™´¹¥ ÷û&Bñ?~ 
-%n6´Ã¬ş	-o©Ëâ`‘%Äè1Â‹yê‡8/ê} 
-&¼]ï6˜Şt&
-šïıˆ³#êØ#V#¬¬C:ôieó 
-'óCQ¹C}à–²]Ÿ<–T2nlºs¨ªöİÈ(ÁLh 
-(˜_•ãšòË-¶ùÃÒn±‡u#Px‚`Â¥54 
-)İ¼¼ XĞˆci8+ºQ¶%OıÌnÕNßÅş¹(ç 
-*‹oCBSR¬)î–¦¹ÚÒÎ”Ôs>§›ù¤ü‘ÿ
-ë¶ê 
-+
-y%µH£¡ØóñÅMU!1p×	áÈ’AiÄZ 
-,`/¦ß™­i Û8Ù˜½3µºı“í|4)y¤Ş7 
--+…U¿3)Ğ¡ƒV01àÍ©»-WÆF‹—Dğœ)± 
-.ı®ñ!G"‰
-§bİ›Î2,,^pª¥¤h‚/ymğ= 
-/µ@8=ÚÜ `kÅ(¡:¼‚J[Ç±™ŞÛ¬î 
-0R«(ø#!­É½×Züo§÷fšÍg‚íab®êY 
-1?ÊùÖB$ó³¢Çİ¦æÓ¹ÕÓHÚGÂ›ÿwì†®)w 
-2ÄD#ƒÕ[ŸÒO‰`[ášcİˆ?WàÍ8é» 
-3Ğec	ù‚pÿ)rŠHôß‰kY9xo
-£iƒ&‚£-Ö 
-4O-¨V*«kaç µGÃì™´¹¥ ÷û&Bñ?~ 
-5n6´Ã¬ş	-o©Ëâ`‘%Äè1Â‹yê‡8/ê} 
-6¼]ï6˜Şt&
-šïıˆ³#êØ#V#¬¬C:ôieó 
-7óCQ¹C}à–²]Ÿ<–T2nlºs¨ªöİÈ(ÁLh 
-8)ÃãÀ×sÊ÷ÆC*…j –Ş¸²€™ÆûöÈçÉv_« ARD2pPrim.Native.Nat.â„•	Prim.UnitRattle-math-contracts%Rattle-math-contracts-'.piece'0_0_0_0?Rattle-math-contracts-'.piece'0_0_0_0.vec-impl-V3-extend-GhostsGRattle-math-contracts-'.piece'0_0_0_0.vec-impl-V3-extend-Ghosts.@abbrev%Rattle-math-contracts-'.piece'0_0_0_12Rattle-math-contracts-'.piece'0_0_0_1.vec-V4-Value<Rattle-math-contracts-'.piece'0_0_0_1.vec-impl-V2-sub-GhostsDRattle-math-contracts-'.piece'0_0_0_1.vec-impl-V2-sub-Ghosts.@abbrev%Rattle-math-contracts-'.piece'0_0_0_22Rattle-math-contracts-'.piece'0_0_0_2.vec-V3-Value%Rattle-math-contracts-'.piece'0_0_0_32Rattle-math-contracts-'.piece'0_0_0_3.vec-V2-Value%Rattle-math-contracts-'.piece'1_0_0_0HRattle-math-contracts-'.piece'1_0_0_0.vec-impl-V3-extend-ensures-keeps_xHRattle-math-contracts-'.piece'1_0_0_0.vec-impl-V3-extend-ensures-keeps_yHRattle-math-contracts-'.piece'1_0_0_0.vec-impl-V3-extend-ensures-keeps_zGRattle-math-contracts-'.piece'1_0_0_0.vec-impl-V3-extend-ensures-sets_w%Rattle-math-contracts-'.piece'1_0_0_1CRattle-math-contracts-'.piece'1_0_0_1.vec-impl-V2-sub-ensures-sub_xCRattle-math-contracts-'.piece'1_0_0_1.vec-impl-V2-sub-ensures-sub_y Rattle-math-crate-needs.piece'388Rattle-math-crate-needs.piece'38.vec-impl-V2-sub-known-0=Rattle-math-crate-needs.piece'38.vec-impl-V2-sub-known-0.args<Rattle-math-crate-needs.piece'38.vec-impl-V2-sub-known-0.sub>Rattle-math-crate-needs.piece'38.vec-impl-V2-sub-known-0.sub-2BRattle-math-crate-needs.piece'38.vec-impl-V2-sub-known-0.this-call;Rattle-math-crate-needs.piece'38.vec-impl-V3-extend-known-0@Rattle-math-crate-needs.piece'38.vec-impl-V3-extend-known-0.argsERattle-math-crate-needs.piece'38.vec-impl-V3-extend-known-0.this-call9Rattle-math-crate-needs.piece'38.vec-impl-V3-lerp-known-0>Rattle-math-crate-needs.piece'38.vec-impl-V3-lerp-known-0.args=Rattle-math-crate-needs.piece'38.vec-impl-V3-lerp-known-0.mul@Rattle-math-crate-needs.piece'38.vec-impl-V3-lerp-known-0.ranges?Rattle-math-crate-needs.piece'38.vec-impl-V3-lerp-known-0.sub-s@Rattle-math-crate-needs.piece'38.vec-impl-V3-lerp-known-0.targetFRattle-math-crate-needs.piece'38.vec-impl-V3-lerp-known-0.target-widthCRattle-math-crate-needs.piece'38.vec-impl-V3-lerp-known-0.this-callDRattle-math-crate-needs.piece'38.vec-impl-V3-lerp-known-0.wide_wordsRattle-math-typesRattle-math-types.vec-V2Rattle-math-types.vec-V2.xRattle-math-types.vec-V2.yRattle-math-types.vec-V3Rattle-math-types.vec-V3.xRattle-math-types.vec-V3.yRattle-math-types.vec-V3.zRattle-math-types.vec-V4Rattle-math-types.vec-V4.wRattle-math-types.vec-V4.xRattle-math-types.vec-V4.yRattle-math-types.vec-V4.zRattleChecker.TermsRattleDescriptions.Calls!RattleDescriptions.Calls.ThisCallRattleGenerated.PreludeRattleGlue.LogicRattleIeee.ArithmeticRattleIeee.Arithmetic.addRattleIeee.Arithmetic.mulRattleIeee.FloatRattleIeee.Float.FloatRattleIeee.Float.Format1RattleIeee.Float.Format RattleIeee.Float.binary32RattleIeee.Float.canonicalizeRattleLanguage.FloatsRattleLanguage.Floats.FloatTyRattleLanguage.Target!RattleLanguage.Target.PointerSizeRattleLanguage.Target.TargetRattleOwnership.Formula.Forms%RattleOwnership.Formula.Forms.TrivialRattleOwnership.ValuesRattleOwnership.Values.or_nanRattleOwnership.Values.plainRattleSpecs.ThisTarget!RattleSpecs.ThisTarget.ThisTargetRattleTyping.Proofs.Citations#RattleTyping.Proofs.Citations.EqualRattleTyping.ScalarsRattleTyping.Scalars.Conversion=RattleTyping.Scalars.Conversion RattleTyping.Scalars.roundingRattleTyping.Scalars.InRangeRattleTyping.Scalars.Partial#RattleTyping.Scalars.Partial.resultRattleTyping.Scalars.Sort5RattleTyping.Scalars.Sort RattleTyping.Scalars.floatsRattleTyping.Scalars.ValueOfRattleTyping.Scalars.converted	pub Equal	pub Floatpub InRangepub ThisTargetpub binary32pub canonicalizepub convertedpub float_addpub float_mulpub float_or_nan
-pub floatspub plain_floatpub rounding!pub vec-impl-V2-sub-ensures-sub_x!pub vec-impl-V2-sub-ensures-sub_ypub vec-impl-V2-sub-known-0&pub vec-impl-V3-extend-ensures-keeps_x&pub vec-impl-V3-extend-ensures-keeps_y&pub vec-impl-V3-extend-ensures-keeps_z%pub vec-impl-V3-extend-ensures-sets_wpub vec-impl-V3-extend-known-0pub vec-impl-V3-lerp-known-0Œ / 
-E<– %›=ş3Ò§D2DgáÕ»ä&Õ­úi7¨ !'rR¿„ç÷ ˜²zòÍ„ğÃkk%%TX·›ÀÍ`"P^  TvY [àJÜÎíÊø¯E‰ÚDâZ‹êØ­~%qsÈ‚[NfH¤3L·‡~­5…N@¯Ü7w@ûÁ‡;a}ÿdât’,¡8ı=2î•ø ×e¸Ù”ù’¯¡u]²v[U]7Ìl~‰h„¨ÊjĞ,àŸ<#Xª­¦$x}ûP`Š…(’£½öY8×¤IJ=~|vß^‘ãÊ’Ó=¹é§ávSˆì”ó	`ƒà4CbÿmÈûºwø TvY [àJÜÎíÊø¯E‰ÚDâZ‹êØ­~%qsÈ‚ ßØÒAô»^ªº4Şéµ]=OÀ5ÅLäşAò|	a}ÿdât’,¡8ı=2î•ø ×e¸Ù”ù’¯¡u]²	v[U]7Ìl~‰h„¨ÊjĞ,àŸ<#Xª­¦$x}ûP`Š…(’£½öY8×¤IJ=~|vß^‘ãÊ’Z%;¡{¾\Ëël’şhØ ˆ×Ñ)™|#i3…6x}ûP`Š…(’£½öY8×¤IJ=~|vß^‘ãÊ’n5ÆM54Y•ş«îÅ¿Xn=¡¶!?–ê`Ä$H"fU *ËËµ©L‹…g·Ì˜¯¦Ò-«rµéŸn¶UêÇÜ™`ùHsÔÄÍZÔŠ«Lj…éC6ioÎšÅ?·Şò¡>Åo                                 óÔqØªKÓßµû„üêv¨ğ»ÖöÅèK6…|5ùHsÔÄÍZÔŠ«Lj…éC6ioÎšÅ?·Şò¡>Åo                                 ¼°5ƒœ0(2¿±‹A¥nÄYUß;ÅS­AùHsÔÄÍZÔŠ«Lj…éC6ioÎšÅ?·Şò¡>Åo                                 À½qË >hşĞï@ÂùUiËÇ_Áã:¤H)l]¹“!¥ùHsÔÄÍZÔŠ«Lj…éC6ioÎšÅ?·Şò¡>Åo                                 Ë¾[Gœ7Vo¥Ù¾ÈP
-¥©ô¼=Ò\²œ“ç»Æ°@ßwl<ã«ÉüÆê!ûØÏÊMâ{ÍˆÄ                                 ×¯w¬«†,øW³…MóõÑ°SjÒy)ÔM©«±“ç»Æ°@ßwl<ã«ÉüÆê!ûØÏÊMâ{ÍˆÄ                                 ÷»©bc¹şi„hèÌYÂ‘‰»n6Û1QÁsãóce-±‘ÙğPÔ¼×úæÃµñ§)!2±uÌ‡9!|ŠÁÃ                                  5´Èrºö“¡&úŒH„ÀæÉ«Šë„¨ã´œNOå"ì ÚïÜ§©‹'¸™*¿bTeoJ—:.;Ò862nõ‹i× æµ·Ì§Ê€„‹K¥?Õg"sœìşÌÅÜù£° Ïye`çå ôd#ˆIĞánæ3Íe‚îÙ¦!<VF nŸH8Ê'(Ê±ˆFÉVÏºhæ&™;X±ÕïW–grEB©ÍäYÚ1jİĞâ9	W"½ò—rØgÿÅ2                                 {k!±Ù1ì-ıaYÉ^!öYŠİ¡Ax±K¤ñ¾O ƒ9/"Ï!Ö:‚Kæ¢Å;ìÑüPÄÙğŸ»²ãi€- hÂäÌÏ¡½â¿cJªh “Œ—”qş—R8¬ª÷Àdá·¸©Ñ‹“›Í¶ëùqŠ•G”ãeE¹Š¡È^§»                                  Æm`Ryik.ìİ¤„ïè¾ˆ/1ºä&J„ !S‡N…ñLó©ˆL_QĞvÆyEš]AÔÊ&¹ôyîM "›¼‘$4+ÑÍàoàŸâÉÁaY]hò5±{i0]ù #ğƒÅ?î†I6K”iªı,W›¸>hô \4
-9š^4 $°íw·†ÀŸqe¬1¨X¸ A"ÑÑ„ç­¦zE#ó¬NT ƒ %q«[gô·ş4È£™Á0?s=’a
-6>OQà¡¯c &¸DÁ•8T¨Ï¯DgX¢wl­–}Â§K <.üSİÌ‚Š '›ˆn›vú¾h·()63dR}Tó',"êSjcu‚®Ú{)¨"º§7› Š$è¿…»ÃñiÛ
-²Ù¾ÅàÒOKÔœÂ) *úït¨B­=ßß£4M”ÿ)7G³ıŠõ°¨òìóª) +ıˆ9_l­N9~¡<ÊÌçœaÑ_‹ˆ7…˜…b´ĞsŠ­•),ó¦8õgQ©¦·ºPİÌ¶§±oÆè™É7Ğ±òg) --èF¦%¾à¸ÑÅ5Yø²Œ»˜®†ûãqjÿ·^;Ü6²) .Í£££k	æ–D_¨x–9¼R˜£µŞ¢ôšFå´) /¸`³¡#DéhiØ°AÓ`—ˆÚq´ØB-qÿ¸¾Hï)0î/¿LxKË=`	~LàZĞšĞ3¾zxA/Esv) 1§ò„¼˜áwh5ô÷ó¾—ÊpK…, 	&¢âÖA×F©\) 2N¬û;D-½:øbÖhEŠw“Ê¬rbïùçå˜÷') 3xIQå@nxáØºyu­F¯ÑšêlÃ•3Pa´5iv<•) 4¡è·ŞkŸ”UÒ}"Ñm¢GyEÇ®8p€GÖ¦u)7¶î—ôINûT•Ëì˜+„6UåIŒµÙ]¹¹7 ;UOü‹ĞŒ^&û&TÅcÅúR8€ “#J¹[,X ¦·l;;ÂM!¢Ãg6n…mO3®&o¡_ydãÜé;;                                ; <6qÍÌ6	`èK(’À$¹aV›‡Ú‘«íVWi­ıéá…;<ÂM!¢Ãg6n…mO3®&o¡_ydãÜé;<                                ; >~•®Uoó=Sî\¡ï‹Ê¥â¿8.¤ò\”ÆB[¾Ì>>wÅF+³Zäı+Ò+Üñæ£EEìê¹ró/wur>>                                >?IşœŠèa<óõñ_aO‘ bÒ˜¦İª@ïFR>?                                > @QÒôvF˜›–À½äUHš:[®6!œqjö4> Aİ´NFÄ	šˆÊ‘­53î¨A/š¡ÏÍÉU¼ƒî9>Aş‹RÂ6Ke¶™fDEnÇ~6Êj,F'J>…6¼÷Øİ‰>A                                >CÑPO&Í6¥‡|–A-Œ€„¹‚T?|.ä‚ÊĞCE
-—òAÍ—³ÁMs¢ÄÑxğ˜UN7£‡¸Eöx{]TEF0BsúË#Æ"nĞ"sA©ñá7Ô8rÍş<æˆg8¡)EHóÕØa€˜%©Ö–’Ş†İéß„¼Â2’8$hZSN€HH§sB¹š_â€…Ã^ãı¡×‰CÕ¤"Dù‡‚IôH Jÿ¿ºœü]r8ˆ¤Š˜açjÑoß:A`'ß{™´ûO×¹èJJ»&D0K^)C%ÏúH}í…ü=4=‚hÎĞÅİJJ                                J Kô?ŒW¿™g[ 7dv†õe»¹nÀÀF@’Ò+áJK»&D0K^)C%ÏúH}í…ü=4=‚hÎĞÅİJK                                J MÛÂ#·DŞ!ƒË³.ó†0m¤(­©-È”jÍ|UëMM×;Üöç-­[vCbÀƒƒXµõ±\TÖ	úx=úæVMM                                M O}p'ÀÚM)ÈµkšE£
-\@r|Ğ8äWÅò2Ö¦sÖOO$unƒ<ıfƒs»—J+[Â4ÖÀÀ-¶-ÔIêR¼OO                                OQ÷<Üv?§Ù=ge+®9øvÉ;
-ìHä×ÀvÑ	˜*QQ                                Q RL7WşXmãákšwÂ™èiÚ·c¾fIe`ü?@µÂQ SúYiÿHÔ\jã¢&¨¾¸Y#ŒMÃH@A_ñL	QS¤¶óû Z¤G×E¼Íi|¾Z!¼ù|±c#’–ÍL	QS                                QTN&`F3¸¼&G»ïÙŞ!ÊÏ‰ÍfN&T¡)Ù¶”/Q U‡†+1£ì&¤ŠUwİğjP4øÕi_	àÉö‡6¨E/(QV¾4‘e¡5Ó0•çÏZ`¼¨{JCt%’6ÕPBÊÁÛ~ŞQV                                Q WóKEê‘Ÿcø¹ÖF…<Êúëµ¡gÁÿù±Ğš§»7 QX^ü†!ñå„1Í€,9[ÁL“;m0W¬FòãË¯½úQX½ïpâç?[Ò³„»¾€œ”M«oùÑÆù#œ3müÎQ Ya€>ØD§¹;÷ï¬îZ
-;A7ÇU’ô@´³’®QY0hM±—6UwëÎ²Ë1¬bF?Ê5JG,úK£OãQY                                Q
-ZsüNˆğ²Å(¿£&é	Ëh°Ö ±{\æKm` 6
-[Õ±é»mÅ<›(Æ †ğú…s¦¦ûáø°îÄnyŠÌ_:
-\B–ı;Qj‹ŞÄ(á™~áVÉöÜDÛÇE¾®ó66
-]º
-]•Ô°œh¼ÛA{ŞÌŒ{¤Œ‘µ€*Ã«Ÿ39
-^³}0PId×ô—öM›§oé¤Ã¿á¨À&Tbİ˜İä6
-_ü‡9`ÀOğ\³aÒ%p2Sa¤Ò;pJál—³ÏĞÓn6
-`p}i…!5X‚ÊæGïX>Æ9,ºœòK~4	¥¥½ç­¾O6
-a¶y—Ó?Ì ÑÚúw«™óÑeq=­ÃT%¨\6
-b¬h,°ÖT>"mS´¸V†Wü¶K˜¶›PÀzbÌ6
-czÒ[Î5¸öÄ^Úh- w¦ıö'ºLOÄ#ÕJ¤µˆiÏ6
-dGÇÌmoƒ\g¦”gN‡ªv€ñmÍÑôÙG©siíA­c06
-eº¼— ñÃÍÍıÏëk¶1Ô¾¿öÏ:!ü†ƒz*&õ6
-f…ål‹×œ ¾yrwØï#ÂS*Ù¥ÿdÃ™¯Å÷7q˜6
-g(Å¹G´×*%£®V™ıAs©4×;î]Sì+J
-hÅ ™Aëô1Gf%~†÷º}Ç9˜ÿc‹ĞóÓCYÌÉ	F
-ibS$ô@3Üâ¬ºt\§€OÍµg®×ÛJ—|¨àÎ³]àË
-j7Ôîp²ş6Ã±üCCœ—n[¡HEê'Eíg¯
-k’>íè£¨ƒËÕj HÙ"?y¶¬º¥âW©‡»òƒÁ³
-lÿ€	@c‘ÏPZ	uúo:Nò§ÙÛ±Udf .´§
-mih‹u…ûq>ª=…Ç`Ü”tpä›à•Ïaı
-n>Gğ"°Ùİl´Åu¨”ÁWNÂo8&2¾ Ê
-oúC|BJ¶,Ì)g•0µ¿Îş¿¿ÔmÀàÚ¾©âŸ

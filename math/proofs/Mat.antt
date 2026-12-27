@@ -1,0 +1,170 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Mat ⦃this_target : ThisTarget⦄ where
+
+from Rattle.math.crate.needs use
+    mat-cell-returns-goal,
+    mat-impl-M4-transform_vec4-returns-clause-value_x-goal,
+    mat-impl-M4-transform_vec4-returns-clause-value_y-goal,
+    mat-impl-M4-transform_vec4-returns-clause-value_z-goal,
+    mat-impl-M4-transform_vec4-returns-clause-value_w-goal
+from Rattle.math.crate.proofs.Floats use adds, entry, kept, muls, own
+from RattleIeee.Arithmetic use add, mul
+from RattleIeee.Bits use of_bits
+from RattleIeee.Float use binary32
+from native.List use get_or
+from RattleGenerated.Prelude use ◌*◌, ◌+◌
+
+pub mat-cell-returns {𝓁} : mat-cell-returns-goal {𝓁}
+mat-cell-returns known =
+    adds (add binary32 (add binary32 (mul binary32 (get_or known.args.a known.args.r (of_bits binary32 0)) (get_or known.args.b (known.args.c * 4) (of_bits binary32 0))) (mul binary32 (get_or known.args.a (4 + known.args.r) (of_bits binary32 0)) (get_or known.args.b ((known.args.c * 4) + 1) (of_bits binary32 0)))) (mul binary32 (get_or known.args.a (8 + known.args.r) (of_bits binary32 0)) (get_or known.args.b ((known.args.c * 4) + 2) (of_bits binary32 0)))) (mul binary32 (get_or known.args.a (12 + known.args.r) (of_bits binary32 0)) (get_or known.args.b ((known.args.c * 4) + 3) (of_bits binary32 0)))
+      (kept known.add-6.range.0
+        (adds (add binary32 (mul binary32 (get_or known.args.a known.args.r (of_bits binary32 0)) (get_or known.args.b (known.args.c * 4) (of_bits binary32 0))) (mul binary32 (get_or known.args.a (4 + known.args.r) (of_bits binary32 0)) (get_or known.args.b ((known.args.c * 4) + 1) (of_bits binary32 0)))) (mul binary32 (get_or known.args.a (8 + known.args.r) (of_bits binary32 0)) (get_or known.args.b ((known.args.c * 4) + 2) (of_bits binary32 0)))
+          (kept known.add-3.range.0
+            (adds (mul binary32 (get_or known.args.a known.args.r (of_bits binary32 0)) (get_or known.args.b (known.args.c * 4) (of_bits binary32 0))) (mul binary32 (get_or known.args.a (4 + known.args.r) (of_bits binary32 0)) (get_or known.args.b ((known.args.c * 4) + 1) (of_bits binary32 0)))
+              (kept known.mul-2.range.0
+                (muls (get_or known.args.a known.args.r (of_bits binary32 0)) (get_or known.args.b (known.args.c * 4) (of_bits binary32 0))
+                  (entry known.args.a known.args.r known.element-a.is known.ranges-a.value.0)
+                  (entry known.args.b (known.args.c * 4) known.element-b.is known.ranges-b.value.0)
+                  known.mul-2.ensures.value))
+              (kept known.mul-4.range.0
+                (muls (get_or known.args.a (4 + known.args.r) (of_bits binary32 0)) (get_or known.args.b ((known.args.c * 4) + 1) (of_bits binary32 0))
+                  (entry known.args.a (4 + known.args.r) known.element-a-2.is known.ranges-a-2.value.0)
+                  (entry known.args.b ((known.args.c * 4) + 1) known.element-b-2.is known.ranges-b-2.value.0)
+                  known.mul-4.ensures.value))
+              known.add-3.ensures.value))
+          (kept known.mul-6.range.0
+            (muls (get_or known.args.a (8 + known.args.r) (of_bits binary32 0)) (get_or known.args.b ((known.args.c * 4) + 2) (of_bits binary32 0))
+              (entry known.args.a (8 + known.args.r) known.element-a-3.is known.ranges-a-3.value.0)
+              (entry known.args.b ((known.args.c * 4) + 2) known.element-b-3.is known.ranges-b-3.value.0)
+              known.mul-6.ensures.value))
+          known.add-6.ensures.value))
+      (kept known.mul-8.range.0
+        (muls (get_or known.args.a (12 + known.args.r) (of_bits binary32 0)) (get_or known.args.b ((known.args.c * 4) + 3) (of_bits binary32 0))
+          (entry known.args.a (12 + known.args.r) known.element-a-4.is known.ranges-a-4.value.0)
+          (entry known.args.b ((known.args.c * 4) + 3) known.element-b-4.is known.ranges-b-4.value.0)
+          known.mul-8.ensures.value))
+      known.add-9.ensures.value
+
+pub mat-impl-M4-transform_vec4-returns-clause-value_x {𝓁} : mat-impl-M4-transform_vec4-returns-clause-value_x-goal {𝓁}
+mat-impl-M4-transform_vec4-returns-clause-value_x known =
+    adds (add binary32 (add binary32 (mul binary32 (get_or known.args.self.m 0 (of_bits binary32 0)) known.args.v.x) (mul binary32 (get_or known.args.self.m 4 (of_bits binary32 0)) known.args.v.y)) (mul binary32 (get_or known.args.self.m 8 (of_bits binary32 0)) known.args.v.z)) (mul binary32 (get_or known.args.self.m 12 (of_bits binary32 0)) known.args.v.w)
+      (kept known.add-2.range.0
+        (adds (add binary32 (mul binary32 (get_or known.args.self.m 0 (of_bits binary32 0)) known.args.v.x) (mul binary32 (get_or known.args.self.m 4 (of_bits binary32 0)) known.args.v.y)) (mul binary32 (get_or known.args.self.m 8 (of_bits binary32 0)) known.args.v.z)
+          (kept known.add.range.0
+            (adds (mul binary32 (get_or known.args.self.m 0 (of_bits binary32 0)) known.args.v.x) (mul binary32 (get_or known.args.self.m 4 (of_bits binary32 0)) known.args.v.y)
+              (kept known.mul.range.0
+                (muls (get_or known.args.self.m 0 (of_bits binary32 0)) known.args.v.x
+                  (entry known.args.self.m 0 known.element-a.is known.ranges-a.value.0)
+                  (own known.ranges.v-x.0)
+                  known.mul.ensures.value))
+              (kept known.mul-2.range.0
+                (muls (get_or known.args.self.m 4 (of_bits binary32 0)) known.args.v.y
+                  (entry known.args.self.m 4 known.element-a-2.is known.ranges-a-2.value.0)
+                  (own known.ranges.v-y.0)
+                  known.mul-2.ensures.value))
+              known.add.ensures.value))
+          (kept known.mul-3.range.0
+            (muls (get_or known.args.self.m 8 (of_bits binary32 0)) known.args.v.z
+              (entry known.args.self.m 8 known.element-a-3.is known.ranges-a-3.value.0)
+              (own known.ranges.v-z.0)
+              known.mul-3.ensures.value))
+          known.add-2.ensures.value))
+      (kept known.mul-4.range.0
+        (muls (get_or known.args.self.m 12 (of_bits binary32 0)) known.args.v.w
+          (entry known.args.self.m 12 known.element-a-4.is known.ranges-a-4.value.0)
+          (own known.ranges.v-w.0)
+          known.mul-4.ensures.value))
+      known.add-3.ensures.value
+
+pub mat-impl-M4-transform_vec4-returns-clause-value_y {𝓁} : mat-impl-M4-transform_vec4-returns-clause-value_y-goal {𝓁}
+mat-impl-M4-transform_vec4-returns-clause-value_y known =
+    adds (add binary32 (add binary32 (mul binary32 (get_or known.args.self.m 1 (of_bits binary32 0)) known.args.v.x) (mul binary32 (get_or known.args.self.m 5 (of_bits binary32 0)) known.args.v.y)) (mul binary32 (get_or known.args.self.m 9 (of_bits binary32 0)) known.args.v.z)) (mul binary32 (get_or known.args.self.m 13 (of_bits binary32 0)) known.args.v.w)
+      (kept known.add-5.range.0
+        (adds (add binary32 (mul binary32 (get_or known.args.self.m 1 (of_bits binary32 0)) known.args.v.x) (mul binary32 (get_or known.args.self.m 5 (of_bits binary32 0)) known.args.v.y)) (mul binary32 (get_or known.args.self.m 9 (of_bits binary32 0)) known.args.v.z)
+          (kept known.add-4.range.0
+            (adds (mul binary32 (get_or known.args.self.m 1 (of_bits binary32 0)) known.args.v.x) (mul binary32 (get_or known.args.self.m 5 (of_bits binary32 0)) known.args.v.y)
+              (kept known.mul-5.range.0
+                (muls (get_or known.args.self.m 1 (of_bits binary32 0)) known.args.v.x
+                  (entry known.args.self.m 1 known.element-a-5.is known.ranges-a-5.value.0)
+                  (own known.ranges.v-x.0)
+                  known.mul-5.ensures.value))
+              (kept known.mul-6.range.0
+                (muls (get_or known.args.self.m 5 (of_bits binary32 0)) known.args.v.y
+                  (entry known.args.self.m 5 known.element-a-6.is known.ranges-a-6.value.0)
+                  (own known.ranges.v-y.0)
+                  known.mul-6.ensures.value))
+              known.add-4.ensures.value))
+          (kept known.mul-7.range.0
+            (muls (get_or known.args.self.m 9 (of_bits binary32 0)) known.args.v.z
+              (entry known.args.self.m 9 known.element-a-7.is known.ranges-a-7.value.0)
+              (own known.ranges.v-z.0)
+              known.mul-7.ensures.value))
+          known.add-5.ensures.value))
+      (kept known.mul-8.range.0
+        (muls (get_or known.args.self.m 13 (of_bits binary32 0)) known.args.v.w
+          (entry known.args.self.m 13 known.element-a-8.is known.ranges-a-8.value.0)
+          (own known.ranges.v-w.0)
+          known.mul-8.ensures.value))
+      known.add-6.ensures.value
+
+pub mat-impl-M4-transform_vec4-returns-clause-value_z {𝓁} : mat-impl-M4-transform_vec4-returns-clause-value_z-goal {𝓁}
+mat-impl-M4-transform_vec4-returns-clause-value_z known =
+    adds (add binary32 (add binary32 (mul binary32 (get_or known.args.self.m 2 (of_bits binary32 0)) known.args.v.x) (mul binary32 (get_or known.args.self.m 6 (of_bits binary32 0)) known.args.v.y)) (mul binary32 (get_or known.args.self.m 10 (of_bits binary32 0)) known.args.v.z)) (mul binary32 (get_or known.args.self.m 14 (of_bits binary32 0)) known.args.v.w)
+      (kept known.add-8.range.0
+        (adds (add binary32 (mul binary32 (get_or known.args.self.m 2 (of_bits binary32 0)) known.args.v.x) (mul binary32 (get_or known.args.self.m 6 (of_bits binary32 0)) known.args.v.y)) (mul binary32 (get_or known.args.self.m 10 (of_bits binary32 0)) known.args.v.z)
+          (kept known.add-7.range.0
+            (adds (mul binary32 (get_or known.args.self.m 2 (of_bits binary32 0)) known.args.v.x) (mul binary32 (get_or known.args.self.m 6 (of_bits binary32 0)) known.args.v.y)
+              (kept known.mul-9.range.0
+                (muls (get_or known.args.self.m 2 (of_bits binary32 0)) known.args.v.x
+                  (entry known.args.self.m 2 known.element-a-9.is known.ranges-a-9.value.0)
+                  (own known.ranges.v-x.0)
+                  known.mul-9.ensures.value))
+              (kept known.mul-10.range.0
+                (muls (get_or known.args.self.m 6 (of_bits binary32 0)) known.args.v.y
+                  (entry known.args.self.m 6 known.element-a-10.is known.ranges-a-10.value.0)
+                  (own known.ranges.v-y.0)
+                  known.mul-10.ensures.value))
+              known.add-7.ensures.value))
+          (kept known.mul-11.range.0
+            (muls (get_or known.args.self.m 10 (of_bits binary32 0)) known.args.v.z
+              (entry known.args.self.m 10 known.element-a-11.is known.ranges-a-11.value.0)
+              (own known.ranges.v-z.0)
+              known.mul-11.ensures.value))
+          known.add-8.ensures.value))
+      (kept known.mul-12.range.0
+        (muls (get_or known.args.self.m 14 (of_bits binary32 0)) known.args.v.w
+          (entry known.args.self.m 14 known.element-a-12.is known.ranges-a-12.value.0)
+          (own known.ranges.v-w.0)
+          known.mul-12.ensures.value))
+      known.add-9.ensures.value
+
+pub mat-impl-M4-transform_vec4-returns-clause-value_w {𝓁} : mat-impl-M4-transform_vec4-returns-clause-value_w-goal {𝓁}
+mat-impl-M4-transform_vec4-returns-clause-value_w known =
+    adds (add binary32 (add binary32 (mul binary32 (get_or known.args.self.m 3 (of_bits binary32 0)) known.args.v.x) (mul binary32 (get_or known.args.self.m 7 (of_bits binary32 0)) known.args.v.y)) (mul binary32 (get_or known.args.self.m 11 (of_bits binary32 0)) known.args.v.z)) (mul binary32 (get_or known.args.self.m 15 (of_bits binary32 0)) known.args.v.w)
+      (kept known.add-11.range.0
+        (adds (add binary32 (mul binary32 (get_or known.args.self.m 3 (of_bits binary32 0)) known.args.v.x) (mul binary32 (get_or known.args.self.m 7 (of_bits binary32 0)) known.args.v.y)) (mul binary32 (get_or known.args.self.m 11 (of_bits binary32 0)) known.args.v.z)
+          (kept known.add-10.range.0
+            (adds (mul binary32 (get_or known.args.self.m 3 (of_bits binary32 0)) known.args.v.x) (mul binary32 (get_or known.args.self.m 7 (of_bits binary32 0)) known.args.v.y)
+              (kept known.mul-13.range.0
+                (muls (get_or known.args.self.m 3 (of_bits binary32 0)) known.args.v.x
+                  (entry known.args.self.m 3 known.element-a-13.is known.ranges-a-13.value.0)
+                  (own known.ranges.v-x.0)
+                  known.mul-13.ensures.value))
+              (kept known.mul-14.range.0
+                (muls (get_or known.args.self.m 7 (of_bits binary32 0)) known.args.v.y
+                  (entry known.args.self.m 7 known.element-a-14.is known.ranges-a-14.value.0)
+                  (own known.ranges.v-y.0)
+                  known.mul-14.ensures.value))
+              known.add-10.ensures.value))
+          (kept known.mul-15.range.0
+            (muls (get_or known.args.self.m 11 (of_bits binary32 0)) known.args.v.z
+              (entry known.args.self.m 11 known.element-a-15.is known.ranges-a-15.value.0)
+              (own known.ranges.v-z.0)
+              known.mul-15.ensures.value))
+          known.add-11.ensures.value))
+      (kept known.mul-16.range.0
+        (muls (get_or known.args.self.m 15 (of_bits binary32 0)) known.args.v.w
+          (entry known.args.self.m 15 known.element-a-16.is known.ranges-a-16.value.0)
+          (own known.ranges.v-w.0)
+          known.mul-16.ensures.value))
+      known.add-12.ensures.value
