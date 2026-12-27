@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Statements (S6.2 to S6.4).
+
+use super::super::ast::{fail, Ast, ExprId, Pos, Stmt, StmtId, StmtKind, Storage, VarDecl};
+use super::super::ir;
+use super::super::ir::{Loop, Scalar, Section, Type, VarKind};
+use super::super::Diag;
+use super::{expr, global, quoted, scope, ty_of, types, variable, Access, State, What, START};
+
+fn get(ast: &Ast, id: StmtId) -> Result<&Stmt, Diag> {
+    match ast.stmts.get(id) {
+        Some(s) => Ok(s),
+        None => fail(START, "broken syntax tree".to_string()),
+    }
+}
+
+pub fn add_block(st: &mut State, body: Vec<ir::Stmt>) -> ir::BlockId {
+    st.ir.blocks.push(body);
+    st.ir.blocks.len() - 1
+}
+
+/// Checks a statement whose names go to the scope that is already open, also those of a block.
+pub fn body(ast: &Ast, st: &mut State, id: StmtId) -> Result<ir::BlockId, Diag> {
+    let mut out = Vec::new();
+    match &get(ast, id)?.kind {
+        StmtKind::Block(all) => {
+            for s in all {
+                stmt(ast, st, *s, &mut out)?;
+            }
+        }
+        _ => stmt(ast, st, id, &mut out)?,
+    }
+    Ok(add_block(st, out))
+}
+
+/// Checks a statement in a scope of its own.
+fn scoped(ast: &Ast, st: &mut State, id: StmtId) -> Result<ir::BlockId, Diag> {
+    let outer = scope::enter(st);
+    let block = body(ast, st, id)?;
+    scope::leave(st, outer);
+    Ok(block)
+}
+
+fn stmt(ast: &Ast, st: &mut State, id: StmtId, out: &mut Vec<ir::Stmt>) -> Result<(), Diag> {
+    let s = get(ast, id)?;
+    match &s.kind {
+        StmtKind::Empty => {}
+        StmtKind::Block(_) => {
+            let b = scoped(ast, st, id)?;
+            out.push(ir::Stmt::Block(b));
+        }
+        StmtKind::Group(all) => {
+            for s in all {
+                stmt(ast, st, *s, out)?;
+            }
+        }
+        StmtKind::Var(d) => variables(ast, st, d, out)?,
+        StmtKind::Struct(i) => types::declare_struct(ast, st, *i)?,
+        StmtKind::Expr(e) => {
+            let v = expr::expr(ast, st, *e)?;
+            if ty_of(st, v) == Type::Sampler {
+                return fail(s.at, "this line does nothing. Read a sampler with `texture(name, uv)`".to_string());
+            }
+            out.push(ir::Stmt::Expr(v));
+        }
+        StmtKind::If(c, yes, no) => {
+            let c = expr::condition(ast, st, *c, "the condition of `if`")?;
+            let yes = scoped(ast, st, *yes)?;
+            let no = match no {
+                Some(no) => Some(scoped(ast, st, *no)?),
+                None => None,
+            };
+            out.push(ir::Stmt::If(c, yes, no));
+        }
+        StmtKind::For(_, _, _, _) | StmtKind::While(_, _) | StmtKind::Do(_, _) => looped(ast, st, s, out)?,
+        StmtKind::Switch(on, all) => switch(ast, st, *on, all, out)?,
+        StmtKind::Case(_) | StmtKind::Default => {
+            let msg = "`case` and `default` must stand directly inside the `{ }` of a `switch`";
+            return fail(s.at, msg.to_string());
+        }
+        StmtKind::Break => {
+            if st.loops == 0 && st.switches == 0 {
+                return fail(s.at, "`break` works only inside a loop or a `switch`".to_string());
+            }
+            out.push(ir::Stmt::Break);
+        }
+        StmtKind::Continue => {
+            if st.loops == 0 {
+                return fail(s.at, "`continue` works only inside a loop".to_string());
+            }
+            out.push(ir::Stmt::Continue);
+        }
+        StmtKind::Return(e) => returned(ast, st, s.at, *e, out)?,
+        StmtKind::Discard => out.push(ir::Stmt::Discard),
+    }
+    Ok(())
+}
+
+fn variables(ast: &Ast, st: &mut State, d: &VarDecl, out: &mut Vec<ir::Stmt>) -> Result<(), Diag> {
+    for v in &d.names {
+        let word = match d.storage {
+            Storage::Plain | Storage::Const => "",
+            Storage::Uniform => "uniform",
+            Storage::In => "in",
+            Storage::Out => "out",
+        };
+        if !word.is_empty() {
+            let msg = format!("`{}` variables such as `{}` must be declared at the top, outside of functions", word, v.name);
+            return fail(v.at, msg);
+        }
+        let (ty, init) = global::declared(ast, st, v, d.storage)?;
+        let access = if d.storage == Storage::Const { Access::Const } else { Access::Free };
+        let var = variable(st, v.name.as_str(), ty, VarKind::Local, access);
+        if let (Storage::Const, Some(init)) = (d.storage, init) {
+            global::keep_constant(st, var, init);
+        }
+        scope::declare(st, v.at, v.name.as_str(), What::Var(var))?;
+        out.push(ir::Stmt::Start(var, init));
+    }
+    Ok(())
+}
+
+fn loop_body(ast: &Ast, st: &mut State, id: StmtId) -> Result<ir::BlockId, Diag> {
+    st.loops += 1;
+    let b = scoped(ast, st, id)?;
+    st.loops -= 1;
+    Ok(b)
+}
+
+fn looped(ast: &Ast, st: &mut State, s: &Stmt, out: &mut Vec<ir::Stmt>) -> Result<(), Diag> {
+    match &s.kind {
+        StmtKind::For(first, cond, step, inside) => {
+            // The body shares the scope of the first statement (S6.3).
+            let outer = scope::enter(st);
+            let mut all = Vec::new();
+            stmt(ast, st, *first, &mut all)?;
+            let cond = match cond {
+                Some(c) => Some(expr::condition(ast, st, *c, "the condition of `for`")?),
+                None => None,
+            };
+            let step = match step {
+                Some(e) => Some(expr::expr(ast, st, *e)?),
+                None => None,
+            };
+            st.loops += 1;
+            let body = body(ast, st, *inside)?;
+            st.loops -= 1;
+            scope::leave(st, outer);
+            all.push(ir::Stmt::Loop(Loop { cond, step, body, is_do: false, is_capped: cond.is_none() }));
+            let b = add_block(st, all);
+            out.push(ir::Stmt::Block(b));
+        }
+        StmtKind::While(c, inside) => {
+            let cond = Some(expr::condition(ast, st, *c, "the condition of `while`")?);
+            let body = loop_body(ast, st, *inside)?;
+            out.push(ir::Stmt::Loop(Loop { cond, step: None, body, is_do: false, is_capped: true }));
+        }
+        StmtKind::Do(inside, c) => {
+            let body = loop_body(ast, st, *inside)?;
+            let cond = Some(expr::condition(ast, st, *c, "the condition of `while`")?);
+            out.push(ir::Stmt::Loop(Loop { cond, step: None, body, is_do: true, is_capped: true }));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The labels of a `switch` so far, in buckets.
+struct Labels {
+    heads: Vec<usize>,
+    /// Bits, and the older label of the same bucket.
+    all: Vec<(u32, usize)>,
+}
+
+impl Labels {
+    /// Adds a label. Is it new?
+    fn add(&mut self, bits: u32) -> bool {
+        let h = (bits % 256) as usize;
+        let mut i = self.heads[h];
+        while i < self.all.len() {
+            if self.all[i].0 == bits {
+                return false;
+            }
+            i = self.all[i].1;
+        }
+        self.all.push((bits, self.heads[h]));
+        self.heads[h] = self.all.len() - 1;
+        true
+    }
+}
+
+fn whole(st: &State, at: Pos, v: ir::ExprId, who: &str) -> Result<(), Diag> {
+    let ty = ty_of(st, v);
+    if ty == Type::Scalar(Scalar::Int) || ty == Type::Scalar(Scalar::Uint) {
+        return Ok(());
+    }
+    let hint = if ty == Type::Scalar(Scalar::Float) { ". Write `int(..)` around it" } else { "" };
+    fail(at, format!("{} must be a whole number (`int`), but this is {}{}", who, quoted(st, ty), hint))
+}
+
+fn case_label(ast: &Ast, st: &mut State, e: ExprId) -> Result<u32, Diag> {
+    let at = expr::start(ast, e);
+    let v = expr::value(ast, st, e)?;
+    whole(st, at, v, "the value of `case`")?;
+    match expr::constant_bits(st, v) {
+        Some(bits) => Ok(bits),
+        None => {
+            let msg = "the value of `case` must be known when the shader is compiled: use a number, a `#define` or a `const int`";
+            fail(at, msg.to_string())
+        }
+    }
+}
+
+fn switch(ast: &Ast, st: &mut State, on: ExprId, all: &Vec<StmtId>, out: &mut Vec<ir::Stmt>) -> Result<(), Diag> {
+    let v = expr::value(ast, st, on)?;
+    whole(st, expr::start(ast, on), v, "the value of `switch`")?;
+    let outer = scope::enter(st);
+    st.switches += 1;
+    let mut seen = Labels { heads: vec![scope::END; 256], all: Vec::new() };
+    let mut has_default = false;
+    let mut sections: Vec<Section> = Vec::new();
+    let mut labels: Vec<u32> = Vec::new();
+    let mut is_default = false;
+    // `None` before the first label.
+    let mut open: Option<Vec<ir::Stmt>> = None;
+    let mut last = START;
+    for id in all {
+        let s = get(ast, *id)?;
+        let is_label = match &s.kind {
+            StmtKind::Case(_) | StmtKind::Default => true,
+            _ => false,
+        };
+        if !is_label {
+            match &mut open {
+                Some(part) => stmt(ast, st, *id, part)?,
+                None => return fail(s.at, "a `switch` must start with a `case` or `default`".to_string()),
+            }
+            last = START;
+            continue;
+        }
+        if last == START {
+            if let Some(part) = open {
+                let body = add_block(st, part);
+                sections.push(Section { labels, is_default, body });
+            }
+            labels = Vec::new();
+            is_default = false;
+        }
+        open = Some(Vec::new());
+        last = s.at;
+        if let StmtKind::Case(e) = &s.kind {
+            let bits = case_label(ast, st, *e)?;
+            if !seen.add(bits) {
+                return fail(s.at, format!("this `switch` already has a `case {}`", bits as i32));
+            }
+            labels.push(bits);
+        } else {
+            if has_default {
+                return fail(s.at, "this `switch` already has a `default`".to_string());
+            }
+            has_default = true;
+            is_default = true;
+        }
+    }
+    if last != START {
+        return fail(last, "the last label of a `switch` needs a statement after it, such as `break;`".to_string());
+    }
+    if let Some(part) = open {
+        let body = add_block(st, part);
+        sections.push(Section { labels, is_default, body });
+    }
+    st.switches -= 1;
+    scope::leave(st, outer);
+    out.push(ir::Stmt::Switch(v, sections));
+    Ok(())
+}
+
+fn returned(ast: &Ast, st: &mut State, at: Pos, e: Option<ExprId>, out: &mut Vec<ir::Stmt>) -> Result<(), Diag> {
+    let ret = st.ret;
+    let name = st.funcs[st.current].name.clone();
+    match e {
+        None => {
+            if ret != Type::Void {
+                let msg = format!("`{}` must return a value: write `return` and then a {}", name, quoted(st, ret));
+                return fail(at, msg);
+            }
+            out.push(ir::Stmt::Return(None));
+        }
+        Some(e) => {
+            if ret == Type::Void {
+                let v = expr::expr(ast, st, e)?;
+                let hint = match ty_of(st, v) {
+                    Type::Void | Type::Sampler => String::new(),
+                    ty if name.as_str() != "main" => {
+                        format!(", or declare it as `{} {}(..)`", st.ir.types.spell(ty), name)
+                    }
+                    _ => String::new(),
+                };
+                return fail(at, format!("`{}` is `void`, so it can't return a value. Write `return;`{}", name, hint));
+            }
+            let v = expr::value(ast, st, e)?;
+            let who = format!("what `{}` returns", name);
+            let v = types::fit(st, expr::start(ast, e), v, ret, who.as_str())?;
+            out.push(ir::Stmt::Return(Some(v)));
+        }
+    }
+    Ok(())
+}

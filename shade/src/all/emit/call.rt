@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Calls of the shader's own functions and of the library's.
+
+use super::super::asm::*;
+use super::super::ir::{Builtin, ExprId, Scalar, Type, VarKind};
+use super::super::Diag;
+use super::{broken, State};
+
+const VEC2: Type = Type::Vector(Scalar::Float, 2);
+const VEC4: Type = Type::Vector(Scalar::Float, 4);
+const IVEC2: Type = Type::Vector(Scalar::Int, 2);
+
+impl State<'_> {
+    /// What an `out` or `inout` parameter points to is a copy, which is stored back after the call, from left to right.
+    pub fn call(&mut self, f: usize, args: &[ExprId]) -> Result<Id, Diag> {
+        let ir = self.ir;
+        if f >= ir.funcs.len() || f >= self.funcs.len() || ir.funcs[f].params.len() != args.len() {
+            return broken();
+        }
+        let func = &ir.funcs[f];
+        let mut words = vec![self.funcs[f]];
+        let mut backs = Vec::new();
+        for i in 0..args.len() {
+            let var = &ir.vars[func.params[i]];
+            let word = match var.kind {
+                VarKind::SamplerRef => self.sampler_pointer(args[i])?,
+                VarKind::Ref => {
+                    let place = self.place(args[i])?;
+                    let copy = self.temporary(var.ty);
+                    let v = self.load(&place);
+                    self.asm.stmt(OP_STORE, &[copy, v]);
+                    backs.push((place, copy, var.ty));
+                    copy
+                }
+                _ => self.expr(args[i])?,
+            };
+            words.push(word);
+        }
+        let ret = self.ty(func.ret);
+        let result = self.asm.op(OP_FUNCTION_CALL, ret, &words);
+        for (place, copy, ty) in &backs {
+            let ty = self.ty(*ty);
+            let v = self.asm.op(OP_LOAD, ty, &[*copy]);
+            self.store(place, v);
+        }
+        Ok(result)
+    }
+
+    pub fn builtin(&mut self, op: Builtin, ty: Type, args: &[ExprId]) -> Result<Id, Diag> {
+        if args.is_empty() {
+            return broken();
+        }
+        match op {
+            Builtin::Sample | Builtin::SampleOffset | Builtin::Fetch | Builtin::Size => return self.texture(op, args),
+            Builtin::Modf | Builtin::Frexp => return self.split(op, ty, args),
+            _ => {}
+        }
+        let mut v = Vec::new();
+        for a in args {
+            v.push(self.expr(*a)?);
+        }
+        let to = self.ty(ty);
+        match op {
+            Builtin::Ext(n) => Ok(self.asm.ext(n, to, &v)),
+            Builtin::Core(OP_F_MUL) if v.len() == 2 => Ok(self.each_column(OP_F_MUL, ty, v[0], v[1])),
+            Builtin::Core(code) => Ok(self.asm.op(code, to, &v)),
+            Builtin::Bits => Ok(self.asm.op(OP_BITCAST, to, &v)),
+            Builtin::SameBool => Ok(self.asm.op(OP_LOGICAL_EQUAL, to, &v)),
+            Builtin::DifferBool => Ok(self.asm.op(OP_LOGICAL_NOT_EQUAL, to, &v)),
+            Builtin::Mod if v.len() == 2 => {
+                let ratio = self.asm.op(OP_F_DIV, to, &v);
+                let turns = self.asm.ext(GL_FLOOR, to, &[ratio]);
+                let back = self.asm.op(OP_F_MUL, to, &[v[1], turns]);
+                Ok(self.asm.op(OP_F_SUB, to, &[v[0], back]))
+            }
+            Builtin::Pick if v.len() == 3 => Ok(self.asm.op(OP_SELECT, to, &[v[2], v[1], v[0]])),
+            Builtin::SmoothStep if v.len() == 3 => Ok(self.smooth_step(ty, v[0], v[1], v[2])),
+            _ => broken(),
+        }
+    }
+
+    /// Hermite step. GLSL.std.450's own is undefined if the edges are equal or in falling order.
+    fn smooth_step(&mut self, ty: Type, e0: Id, e1: Id, x: Id) -> Id {
+        let to = self.ty(ty);
+        let past = self.asm.op(OP_F_SUB, to, &[x, e0]);
+        let span = self.asm.op(OP_F_SUB, to, &[e1, e0]);
+        let ratio = self.asm.op(OP_F_DIV, to, &[past, span]);
+        let t = self.clamped(ty, ratio, 0.0, 1.0);
+        let two = self.filled(ty, 2.0f32.to_bits());
+        let three = self.filled(ty, 3.0f32.to_bits());
+        let twice = self.asm.op(OP_F_MUL, to, &[two, t]);
+        let rest = self.asm.op(OP_F_SUB, to, &[three, twice]);
+        let square = self.asm.op(OP_F_MUL, to, &[t, t]);
+        self.asm.op(OP_F_MUL, to, &[square, rest])
+    }
+
+    /// `modf` and `frexp`, whose second result goes to a place.
+    fn split(&mut self, op: Builtin, ty: Type, args: &[ExprId]) -> Result<Id, Diag> {
+        if args.len() != 2 {
+            return broken();
+        }
+        let x = self.expr(args[0])?;
+        let place = self.place(args[1])?;
+        let to = self.ty(ty);
+        if op == Builtin::Modf {
+            let whole = self.asm.ext(GL_TRUNC, to, &[x]);
+            self.store(&place, whole);
+            return Ok(self.asm.op(OP_F_SUB, to, &[x, whole]));
+        }
+        let power = self.ty(self.ir.exprs[args[1]].ty);
+        let pair = self.asm.decl(OP_TYPE_STRUCT, &[to, power]);
+        let both = self.asm.ext(GL_FREXP_STRUCT, pair, &[x]);
+        let exponent = self.asm.op(OP_COMPOSITE_EXTRACT, power, &[both, 1]);
+        self.store(&place, exponent);
+        Ok(self.asm.op(OP_COMPOSITE_EXTRACT, to, &[both, 0]))
+    }
+
+    // Textures
+
+    fn texture(&mut self, op: Builtin, args: &[ExprId]) -> Result<Id, Diag> {
+        let pointer = self.sampler_pointer(args[0])?;
+        let mut v = Vec::new();
+        for i in 1..args.len() {
+            v.push(self.expr(args[i])?);
+        }
+        let ty = self.sampled_ty();
+        let sampled = self.asm.op(OP_LOAD, ty, &[pointer]);
+        let vec4 = self.ty(VEC4);
+        match op {
+            Builtin::Size => {
+                let image = self.image(sampled);
+                Ok(self.image_size(image))
+            }
+            Builtin::Fetch if !v.is_empty() => {
+                let image = self.image(sampled);
+                let pair = self.ty(IVEC2);
+                let mut at = v[0];
+                if v.len() > 1 {
+                    at = self.asm.op(OP_I_ADD, pair, &[at, v[1]]);
+                }
+                let size = self.image_size(image);
+                let ones = self.filled(IVEC2, 1);
+                let zeros = self.filled(IVEC2, 0);
+                let last = self.asm.op(OP_I_SUB, pair, &[size, ones]);
+                let at = self.asm.ext(GL_SCLAMP, pair, &[at, zeros, last]);
+                let level = self.asm.i32c(0);
+                Ok(self.asm.op(OP_IMAGE_FETCH, vec4, &[image, at, IMG_LOD, level]))
+            }
+            Builtin::Sample | Builtin::SampleOffset if !v.is_empty() => {
+                let mut at = v[0];
+                if v.len() > 1 {
+                    let image = self.image(sampled);
+                    let size = self.image_size(image);
+                    let vec2 = self.ty(VEC2);
+                    let size = self.asm.op(OP_CONVERT_S_TO_F, vec2, &[size]);
+                    let texels = self.asm.op(OP_CONVERT_S_TO_F, vec2, &[v[1]]);
+                    let offset = self.asm.op(OP_F_DIV, vec2, &[texels, size]);
+                    at = self.asm.op(OP_F_ADD, vec2, &[at, offset]);
+                }
+                let level = self.asm.f32c(0.0);
+                Ok(self.asm.op(OP_IMAGE_SAMPLE_EXPLICIT_LOD, vec4, &[sampled, at, IMG_LOD, level]))
+            }
+            _ => broken(),
+        }
+    }
+
+    fn image(&mut self, sampled: Id) -> Id {
+        let ty = self.image_ty();
+        self.asm.op(OP_IMAGE, ty, &[sampled])
+    }
+
+    fn image_size(&mut self, image: Id) -> Id {
+        self.asm.capability(CAP_IMAGE_QUERY);
+        let pair = self.ty(IVEC2);
+        let level = self.asm.i32c(0);
+        self.asm.op(OP_IMAGE_QUERY_SIZE_LOD, pair, &[image, level])
+    }
+}

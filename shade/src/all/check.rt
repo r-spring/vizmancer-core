@@ -1,719 +1,212 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Finds the type of every expression and refuses programs whose names or types break the rules of `LANG.md`.
-//! The parser has already refused misplaced jumps, repeated components, type names as names, and what is over a limit.
+//! Turns the syntax tree into the checked form of `ir.rt`: resolves names and overloads, finds every type, writes out
+//! the implicit conversions, and refuses what breaks GLSL's rules with advice on what to change.
+//! "S" in the comments is a section of the GLSL 4.60 specification.
 
-use super::ast::{fail, Ast, BinOp, Block, BlockId, Expr, ExprId, ExprKind, Func, Kind, ParamDecl, Pos, Stmt, StmtKind};
-use super::builtin;
-use super::builtin::{as_float, count_msg, float_of, spell, width};
+mod call;
+mod expr;
+mod global;
+mod habits;
+mod make;
+mod ops;
+mod order;
+mod place;
+mod scope;
+mod stmt;
+mod types;
+mod uniform;
+
+use super::ast::{fail, Ast, Item, Pass, Pos, Storage};
+use super::ir;
+use super::ir::{Ir, Type, Types, VarId, VarKind};
 use super::Diag;
 
-/// Kinds by `ExprId` and `BlockId`, before widening.
-#[derive(Debug)]
-pub struct Types {
-    pub exprs: Vec<Kind>,
-    pub blocks: Vec<Kind>,
+/// Why a variable can't be assigned to, if it can't.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Access {
+    Free,
+    Const,
+    ConstParam,
+    Uniform,
+    Input,
+    Host,
+    Sampler,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VarInfo {
+    access: Access,
+    /// Is it a `const` whose value is a constant expression?
+    constant: bool,
+}
+
+/// One overload.
+struct FnInfo {
+    name: String,
+    at: Pos,
+    ret: Type,
+    params: Vec<(Type, Pass)>,
+    /// Its parameters' variables and body, once it is defined.
+    vars: Vec<VarId>,
+    body: Option<ir::BlockId>,
+    /// Each function that it calls once, with a place where it does.
+    calls: Vec<(usize, Pos)>,
+    /// The last caller that was recorded, so that it is recorded once.
+    caller: usize,
 }
 
 /// What a name stands for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum What {
-    Input,
-    /// Index in `Ast::funcs`.
-    Func(usize),
-    /// A value that never changes.
-    Fixed(Kind),
-    Var(Kind),
+    Var(VarId),
+    /// Overloads: index in `State::groups`.
+    Funcs(usize),
+    /// Index in `Types::structs`.
+    Struct(usize),
 }
 
-#[derive(Debug)]
 struct Entry {
     name: String,
-    at: Pos,
     what: What,
-    /// The older entry of the same bucket, or `END`.
+    /// The older entry of the same bucket, or `scope::END`.
     older: usize,
 }
 
-pub const BUCKETS: usize = 1024;
-const END: usize = usize::MAX;
-
-/// `names` is a stack. `heads` leads to the newest entry of each bucket, so inner names are found first.
 struct State {
+    ir: Ir,
+    /// By `VarId`, as `consts`.
+    info: Vec<VarInfo>,
+    consts: Vec<Option<Vec<u32>>>,
+    /// Number of components of each struct.
+    struct_sizes: Vec<u32>,
+    /// A stack of names. `heads` leads to the newest entry of each bucket, so inner names are found first.
     names: Vec<Entry>,
     heads: Vec<usize>,
     /// First entry of the innermost scope.
     scope: usize,
-    exprs: Vec<Kind>,
-    blocks: Vec<Kind>,
-    /// Functions before this one can be called.
-    ready: usize,
-    /// Return type of the function being checked, `None` in `out`.
-    ret: Kind,
+    /// Variables of the current function whose scope has ended, for messages.
+    ended: Vec<String>,
+    funcs: Vec<FnInfo>,
+    groups: Vec<Vec<usize>>,
+    /// The function being checked. Index `0` stands for the initializers of globals.
+    current: usize,
+    ret: Type,
+    loops: u32,
+    switches: u32,
+    color: VarId,
+    uv: VarId,
+    /// Names of the declared input and output.
+    input: Option<String>,
+    output: Option<String>,
+    /// Was `gl_FragColor` or `gl_FragData` used?
+    uses_frag_color: bool,
 }
 
-pub fn check(ast: &Ast) -> Result<Types, Diag> {
-    let mut st = State {
+const START: Pos = Pos { line: 1, col: 1 };
+
+/// Checks a whole shader. Reports the first error.
+pub fn check(ast: &Ast) -> Result<Ir, Diag> {
+    let mut st = new_state();
+    scope::add_host_names(&mut st);
+    for item in &ast.items {
+        match item {
+            Item::Var(d) => match d.storage {
+                Storage::Uniform => uniform::uniform(ast, &mut st, d)?,
+                Storage::In => uniform::input(ast, &mut st, d)?,
+                Storage::Out => uniform::output(ast, &mut st, d)?,
+                _ => global::variables(ast, &mut st, d)?,
+            },
+            Item::Struct(i) => types::declare_struct(ast, &mut st, *i)?,
+            Item::Func(i) => match ast.funcs.get(*i) {
+                Some(f) => global::function(ast, &mut st, f)?,
+                None => return fail(START, "broken syntax tree".to_string()),
+            },
+        }
+    }
+    order::finish(ast, st)
+}
+
+fn new_state() -> State {
+    let ir = Ir {
+        types: Types::new(),
+        vars: Vec::new(),
+        exprs: Vec::new(),
+        blocks: Vec::new(),
+        funcs: Vec::new(),
+        globals: Vec::new(),
+        main: 0,
+        params: Vec::new(),
+        inputs: Vec::new(),
+    };
+    let globals = FnInfo {
+        name: String::new(),
+        at: START,
+        ret: Type::Void,
+        params: Vec::new(),
+        vars: Vec::new(),
+        body: None,
+        calls: Vec::new(),
+        caller: scope::END,
+    };
+    State {
+        ir,
+        info: Vec::new(),
+        consts: Vec::new(),
+        struct_sizes: Vec::new(),
         names: Vec::new(),
-        heads: vec![END; BUCKETS],
+        heads: vec![scope::END; scope::BUCKETS],
         scope: 0,
-        exprs: vec![Kind::None; ast.exprs.len()],
-        blocks: vec![Kind::None; ast.blocks.len()],
-        ready: 0,
-        ret: Kind::None,
+        ended: Vec::new(),
+        funcs: vec![globals],
+        groups: Vec::new(),
+        current: 0,
+        ret: Type::Void,
+        loops: 0,
+        switches: 0,
+        color: 0,
+        uv: 0,
+        input: None,
+        output: None,
+        uses_frag_color: false,
+    }
+}
+
+/// Adds an expression.
+fn node(st: &mut State, ty: Type, kind: ir::Kind) -> ir::ExprId {
+    st.ir.exprs.push(ir::Expr { ty, kind });
+    st.ir.exprs.len() - 1
+}
+
+/// The type of an expression.
+fn ty_of(st: &State, id: ir::ExprId) -> Type {
+    match st.ir.exprs.get(id) {
+        Some(e) => e.ty,
+        None => Type::Void,
+    }
+}
+
+/// Adds a variable that no name leads to yet.
+fn variable(st: &mut State, name: &str, ty: Type, kind: VarKind, access: Access) -> VarId {
+    st.ir.vars.push(ir::Var { name: name.to_string(), ty, kind });
+    st.info.push(VarInfo { access, constant: false });
+    st.consts.push(None);
+    st.ir.vars.len() - 1
+}
+
+/// A new local variable for the checker's own use, and an expression that reads it.
+fn temporary(st: &mut State, ty: Type) -> VarId {
+    variable(st, "", ty, VarKind::Local, Access::Free)
+}
+
+fn read(st: &mut State, var: VarId) -> ir::ExprId {
+    let ty = match st.ir.vars.get(var) {
+        Some(v) => v.ty,
+        None => Type::Void,
     };
-    top_names(ast, &mut st)?;
-    for p in &ast.params {
-        param(p)?;
-    }
-    for i in 0..ast.funcs.len() {
-        st.ready = i;
-        func(ast, &mut st, &ast.funcs[i])?;
-    }
-    out(ast, &mut st)?;
-    Ok(Types { exprs: st.exprs, blocks: st.blocks })
+    node(st, ty, ir::Kind::Var(var))
 }
 
-/// Is a value of `from` accepted where `to` is wanted?
-pub fn widens(from: Kind, to: Kind) -> bool {
-    from == to || (from == Kind::I1 && to == Kind::F1)
-}
-
-/// The kind that both operands are converted to, and the kind of the result.
-pub fn bin_types(op: BinOp, a: Kind, b: Kind) -> Option<(Kind, Kind)> {
-    let ints = a == Kind::I1 && b == Kind::I1;
-    let bools = a == Kind::B1 && b == Kind::B1;
-    match op {
-        BinOp::And | BinOp::Or => {
-            if bools {
-                Some((Kind::B1, Kind::B1))
-            } else {
-                None
-            }
-        }
-        BinOp::IntDiv => {
-            if ints {
-                Some((Kind::I1, Kind::I1))
-            } else {
-                None
-            }
-        }
-        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod => {
-            if ints {
-                return Some((Kind::I1, Kind::I1));
-            }
-            let k = wider(a, b)?;
-            Some((k, k))
-        }
-        BinOp::Div => {
-            let k = wider(a, b)?;
-            Some((k, k))
-        }
-        BinOp::Eq | BinOp::Ne => {
-            if bools {
-                return Some((Kind::B1, Kind::B1));
-            }
-            compared(a, b)
-        }
-        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => compared(a, b),
-    }
-}
-
-fn compared(a: Kind, b: Kind) -> Option<(Kind, Kind)> {
-    if a == Kind::I1 && b == Kind::I1 {
-        return Some((Kind::I1, Kind::B1));
-    }
-    if wider(a, b)? == Kind::F1 {
-        Some((Kind::F1, Kind::B1))
-    } else {
-        None
-    }
-}
-
-/// The float type of both, where `f1` goes with every vector.
-fn wider(a: Kind, b: Kind) -> Option<Kind> {
-    let x = as_float(a)?;
-    let y = as_float(b)?;
-    if x == y || y == Kind::F1 {
-        Some(x)
-    } else if x == Kind::F1 {
-        Some(y)
-    } else {
-        None
-    }
-}
-
-fn op_text(op: BinOp) -> &'static str {
-    match op {
-        BinOp::Add => "+",
-        BinOp::Sub => "-",
-        BinOp::Mul => "*",
-        BinOp::Div => "/",
-        BinOp::IntDiv => "//",
-        BinOp::Mod => "%",
-        BinOp::Eq => "==",
-        BinOp::Ne => "!=",
-        BinOp::Lt => "<",
-        BinOp::Le => "<=",
-        BinOp::Gt => ">",
-        BinOp::Ge => ">=",
-        BinOp::And => "and",
-        BinOp::Or => "or",
-    }
-}
-
-fn before(a: Pos, b: Pos) -> bool {
-    a.line < b.line || (a.line == b.line && a.col < b.col)
-}
-
-// Names
-
-pub fn bucket(name: &str) -> usize {
-    let mut h: usize = 0;
-    for b in name.as_bytes() {
-        h = h.wrapping_mul(31).wrapping_add(*b as usize);
-    }
-    h % BUCKETS
-}
-
-/// Index of the newest entry called `name`.
-fn find(st: &State, name: &str) -> Option<usize> {
-    let mut i = st.heads[bucket(name)];
-    while i < st.names.len() {
-        if st.names[i].name.as_str() == name {
-            return Some(i);
-        }
-        i = st.names[i].older;
-    }
-    None
-}
-
-fn lookup(st: &State, name: &str) -> Option<What> {
-    let i = find(st, name)?;
-    Some(st.names[i].what)
-}
-
-/// Adds a name to the innermost scope.
-fn declare(st: &mut State, at: Pos, name: &str, what: What) -> Result<(), Diag> {
-    if let Some(i) = find(st, name) {
-        if i >= st.scope {
-            let first = st.names[i].at;
-            let later = if before(at, first) { first } else { at };
-            return fail(later, format!("`{}` is already defined", name));
-        }
-    }
-    let b = bucket(name);
-    let older = st.heads[b];
-    st.heads[b] = st.names.len();
-    st.names.push(Entry { name: name.to_string(), at, what, older });
-    Ok(())
-}
-
-/// Opens a scope and gives back what `leave` needs to close it.
-fn enter(st: &mut State) -> usize {
-    let outer = st.scope;
-    st.scope = st.names.len();
-    outer
-}
-
-fn leave(st: &mut State, outer: usize) {
-    while st.names.len() > st.scope {
-        if let Some(e) = st.names.pop() {
-            let b = bucket(e.name.as_str());
-            st.heads[b] = e.older;
-        }
-    }
-    st.scope = outer;
-}
-
-fn top_names(ast: &Ast, st: &mut State) -> Result<(), Diag> {
-    for x in &ast.inputs {
-        top_name(st, x.at, x.name.as_str(), What::Input)?;
-    }
-    for p in &ast.params {
-        top_name(st, p.at, p.name.as_str(), What::Fixed(p.ty))?;
-    }
-    for i in 0..ast.funcs.len() {
-        let f = &ast.funcs[i];
-        top_name(st, f.at, f.name.as_str(), What::Func(i))?;
-    }
-    Ok(())
-}
-
-fn top_name(st: &mut State, at: Pos, name: &str, what: What) -> Result<(), Diag> {
-    if builtin::is_builtin(name) || builtin::global(name).is_some() {
-        return fail(at, format!("`{}` is a built-in name", name));
-    }
-    declare(st, at, name, what)
-}
-
-// Top level
-
-fn param(p: &ParamDecl) -> Result<(), Diag> {
-    let name = p.name.as_str();
-    if p.ty == Kind::B1 {
-        if p.range.is_some() {
-            return fail(p.at, format!("`{}` is b1 and can't have a range", name));
-        }
-        if !p.def.is_empty() && !p.def_is_bool {
-            return fail(p.at, format!("the default of `{}` must be true or false", name));
-        }
-        return Ok(());
-    }
-    if p.def_is_bool {
-        return fail(p.at, format!("the default of `{}` must be {}, got b1", name, spell(p.ty)));
-    }
-    if p.ty == Kind::I1 && !p.all_int {
-        return fail(p.at, format!("`{}` is i1, so its default and range must be whole numbers", name));
-    }
-    let n = width(p.ty);
-    if p.def.len() > 1 && p.def.len() != n {
-        let msg = format!("the default of `{}` has {} numbers, but {} holds {}", name, p.def.len(), spell(p.ty), n);
-        return fail(p.at, msg);
-    }
-    param_range(p)
-}
-
-fn param_range(p: &ParamDecl) -> Result<(), Diag> {
-    let (lo, hi) = match p.range {
-        Some(r) => r,
-        None => return Ok(()),
-    };
-    let name = p.name.as_str();
-    if !(lo <= hi) {
-        return fail(p.at, format!("the range of `{}` is empty: {}..{}", name, lo, hi));
-    }
-    if p.def.is_empty() && !(lo <= 0.0 && 0.0 <= hi) {
-        let msg = format!("`{}` needs a default, because 0 is outside its range {}..{}", name, lo, hi);
-        return fail(p.at, msg);
-    }
-    for d in &p.def {
-        if !(lo <= *d && *d <= hi) {
-            return fail(p.at, format!("the default of `{}`, {}, is outside its range {}..{}", name, *d, lo, hi));
-        }
-    }
-    Ok(())
-}
-
-fn func(ast: &Ast, st: &mut State, f: &Func) -> Result<(), Diag> {
-    let outer = enter(st);
-    for p in &f.params {
-        declare(st, p.0, p.1.as_str(), What::Fixed(p.2))?;
-    }
-    st.ret = f.ret;
-    let got = block(ast, st, f.body, true)?;
-    leave(st, outer);
-    if got == Kind::Never || widens(got, f.ret) {
-        return Ok(());
-    }
-    let at = value_at(ast, f.body, got)?;
-    if got == Kind::None {
-        return fail(at, format!("`{}` must end with a value of type {}", f.name, spell(f.ret)));
-    }
-    fail(at, format!("`{}` must give {}, got {}", f.name, spell(f.ret), spell(got)))
-}
-
-fn out(ast: &Ast, st: &mut State) -> Result<(), Diag> {
-    let end = get_block(ast, ast.out)?.end;
-    st.ready = 0;
-    for f in &ast.funcs {
-        if before(f.at, end) {
-            st.ready += 1;
-        }
-    }
-    st.ret = Kind::None;
-    let got = block(ast, st, ast.out, true)?;
-    if got == Kind::F4 || got == Kind::F3 {
-        return Ok(());
-    }
-    let at = value_at(ast, ast.out, got)?;
-    if width(got) == 0 {
-        return fail(at, "`out` must end with a value of type f4 or f3".to_string());
-    }
-    fail(at, format!("`out` must give f4 or f3, got {}", spell(got)))
-}
-
-// Blocks and statements
-
-fn get_block(ast: &Ast, id: BlockId) -> Result<&Block, Diag> {
-    match ast.blocks.get(id) {
-        Some(b) => Ok(b),
-        None => fail(Pos { line: 1, col: 1 }, "broken syntax tree".to_string()),
-    }
-}
-
-/// Where to report a block's value: its last expression, or the closing brace if there is no value.
-fn value_at(ast: &Ast, id: BlockId, kind: Kind) -> Result<Pos, Diag> {
-    let b = get_block(ast, id)?;
-    if width(kind) > 0 {
-        if let Some(s) = b.stmts.last() {
-            if let StmtKind::Expr(e) = &s.kind {
-                return Ok(get_expr(ast, *e)?.at);
-            }
-        }
-    }
-    Ok(b.end)
-}
-
-/// Checks a block in a scope of its own. `used` tells whether something takes its value.
-fn block(ast: &Ast, st: &mut State, id: BlockId, used: bool) -> Result<Kind, Diag> {
-    let b = get_block(ast, id)?;
-    let outer = enter(st);
-    let mut kind = Kind::None;
-    let n = b.stmts.len();
-    for i in 0..n {
-        let s = &b.stmts[i];
-        kind = stmt(ast, st, s, used && i + 1 == n)?;
-    }
-    leave(st, outer);
-    if id < st.blocks.len() {
-        st.blocks[id] = kind;
-    }
-    Ok(kind)
-}
-
-fn stmt(ast: &Ast, st: &mut State, s: &Stmt, used: bool) -> Result<Kind, Diag> {
-    match &s.kind {
-        StmtKind::Bind(is_var, name, ty, e) => {
-            bind(ast, st, s.at, *is_var, name.as_str(), *ty, *e)?;
-            Ok(Kind::None)
-        }
-        StmtKind::Assign(name, comps, op, e) => {
-            assign(ast, st, s.at, name.as_str(), comps, *op, *e)?;
-            Ok(Kind::None)
-        }
-        StmtKind::For(name, a, b, body) => {
-            for_loop(ast, st, s.at, name.as_str(), *a, *b, *body)?;
-            Ok(Kind::None)
-        }
-        StmtKind::While(cond, body) => {
-            want(ast, st, *cond, Kind::B1, "the condition of `while`")?;
-            block(ast, st, *body, false)?;
-            Ok(Kind::None)
-        }
-        StmtKind::Break | StmtKind::Continue => Ok(Kind::Never),
-        StmtKind::Return(e) => {
-            let ret = st.ret;
-            want(ast, st, *e, ret, "`return`")?;
-            Ok(Kind::Never)
-        }
-        StmtKind::Expr(e) => {
-            let kind = expr(ast, st, *e, used)?;
-            if !used && width(kind) > 0 {
-                return fail(get_expr(ast, *e)?.at, format!("unused value of type {}", spell(kind)));
-            }
-            Ok(kind)
-        }
-    }
-}
-
-fn bind(ast: &Ast, st: &mut State, at: Pos, is_var: bool, name: &str, ty: Option<Kind>, e: ExprId) -> Result<(), Diag> {
-    let kind = match ty {
-        Some(t) => {
-            want(ast, st, e, t, &format!("`{}`", name))?;
-            t
-        }
-        None => value(ast, st, e)?,
-    };
-    let what = if is_var { What::Var(kind) } else { What::Fixed(kind) };
-    declare(st, at, name, what)
-}
-
-/// The type of the variable `name`.
-fn target(st: &State, at: Pos, name: &str) -> Result<Kind, Diag> {
-    match lookup(st, name) {
-        Some(What::Var(k)) => Ok(k),
-        Some(_) => fail(at, format!("`{}` can't be changed, because it is not a `var`", name)),
-        None => {
-            if builtin::global(name).is_some() || builtin::is_builtin(name) {
-                return fail(at, format!("`{}` is built in and can't be changed", name));
-            }
-            fail(at, format!("unknown name `{}`", name))
-        }
-    }
-}
-
-fn assign(
-    ast: &Ast,
-    st: &mut State,
-    at: Pos,
-    name: &str,
-    comps: &[u32],
-    op: Option<BinOp>,
-    e: ExprId,
-) -> Result<(), Diag> {
-    let mut to = target(st, at, name)?;
-    if !comps.is_empty() {
-        to = swizzle(at, to, comps)?;
-    }
-    let got = value(ast, st, e)?;
-    let from = match op {
-        None => got,
-        Some(op) => match bin_types(op, to, got) {
-            Some((_, r)) => r,
-            None => return fail(get_expr(ast, e)?.at, no_op(op, to, got)),
-        },
-    };
-    if widens(from, to) {
-        return Ok(());
-    }
-    let whole = if comps.is_empty() { "" } else { "this part of " };
-    fail(get_expr(ast, e)?.at, format!("{}`{}` is {}, it can't take {}", whole, name, spell(to), spell(from)))
-}
-
-fn for_loop(
-    ast: &Ast,
-    st: &mut State,
-    at: Pos,
-    name: &str,
-    a: ExprId,
-    b: ExprId,
-    body: BlockId,
-) -> Result<(), Diag> {
-    want(ast, st, a, Kind::I1, "the start of `for`")?;
-    want(ast, st, b, Kind::I1, "the end of `for`")?;
-    let outer = enter(st);
-    declare(st, at, name, What::Fixed(Kind::I1))?;
-    block(ast, st, body, false)?;
-    leave(st, outer);
-    Ok(())
-}
-
-// Expressions
-
-fn get_expr(ast: &Ast, id: ExprId) -> Result<&Expr, Diag> {
-    match ast.exprs.get(id) {
-        Some(e) => Ok(e),
-        None => fail(Pos { line: 1, col: 1 }, "broken syntax tree".to_string()),
-    }
-}
-
-/// Checks an expression that must give a value.
-fn value(ast: &Ast, st: &mut State, id: ExprId) -> Result<Kind, Diag> {
-    let kind = expr(ast, st, id, true)?;
-    if width(kind) > 0 {
-        return Ok(kind);
-    }
-    let e = get_expr(ast, id)?;
-    if let ExprKind::If(_, _, None) = &e.kind {
-        return fail(e.at, "this `if` needs an `else` to give a value".to_string());
-    }
-    fail(e.at, "this `if` gives no value".to_string())
-}
-
-/// Checks an expression that must fit `to`. `who` names the place that takes it.
-fn want(ast: &Ast, st: &mut State, id: ExprId, to: Kind, who: &str) -> Result<(), Diag> {
-    let got = value(ast, st, id)?;
-    if widens(got, to) {
-        return Ok(());
-    }
-    fail(get_expr(ast, id)?.at, format!("{} must be {}, got {}", who, spell(to), spell(got)))
-}
-
-/// Finds and records the kind of an expression. Only an `if` can lack a value.
-fn expr(ast: &Ast, st: &mut State, id: ExprId, used: bool) -> Result<Kind, Diag> {
-    let e = get_expr(ast, id)?;
-    let kind = match &e.kind {
-        ExprKind::Int(_) => Kind::I1,
-        ExprKind::Float(_) => Kind::F1,
-        ExprKind::Bool(_) => Kind::B1,
-        ExprKind::Name(name) => name_kind(st, e.at, name.as_str())?,
-        ExprKind::Call(name, args) => call(ast, st, e.at, name.as_str(), args)?,
-        ExprKind::Swizzle(x, comps) => {
-            let from = value(ast, st, *x)?;
-            swizzle(e.at, from, comps)?
-        }
-        ExprKind::Neg(x) => {
-            let k = value(ast, st, *x)?;
-            if as_float(k).is_none() {
-                return fail(e.at, format!("`-` can't take {}", spell(k)));
-            }
-            k
-        }
-        ExprKind::Not(x) => {
-            let k = value(ast, st, *x)?;
-            if k != Kind::B1 {
-                return fail(e.at, format!("`not` takes b1, got {}", spell(k)));
-            }
-            k
-        }
-        ExprKind::Bin(op, a, b) => {
-            let x = value(ast, st, *a)?;
-            let y = value(ast, st, *b)?;
-            match bin_types(*op, x, y) {
-                Some((_, r)) => r,
-                None => return fail(e.at, no_op(*op, x, y)),
-            }
-        }
-        ExprKind::If(cond, yes, no) => {
-            want(ast, st, *cond, Kind::B1, "the condition of `if`")?;
-            if_kind(ast, st, e.at, *yes, *no, used)?
-        }
-    };
-    if id < st.exprs.len() {
-        st.exprs[id] = kind;
-    }
-    Ok(kind)
-}
-
-fn no_op(op: BinOp, a: Kind, b: Kind) -> String {
-    format!("`{}` can't take {} and {}", op_text(op), spell(a), spell(b))
-}
-
-fn if_kind(ast: &Ast, st: &mut State, at: Pos, yes: BlockId, no: Option<BlockId>, used: bool) -> Result<Kind, Diag> {
-    let a = block(ast, st, yes, used)?;
-    let no = match no {
-        Some(no) => no,
-        None => {
-            if width(a) > 0 {
-                return fail(at, "this `if` needs an `else` to give a value".to_string());
-            }
-            return Ok(Kind::None);
-        }
-    };
-    let b = block(ast, st, no, used)?;
-    if a == b || b == Kind::Never || widens(b, a) {
-        return Ok(a);
-    }
-    if a == Kind::Never || widens(a, b) {
-        return Ok(b);
-    }
-    if a == Kind::None || b == Kind::None {
-        let bare = if a == Kind::None { yes } else { no };
-        let msg = format!("this arm of `if` gives no value, the other gives {}", spell(if a == Kind::None { b } else { a }));
-        return fail(value_at(ast, bare, Kind::None)?, msg);
-    }
-    let msg = format!("the arms of `if` must have one type, got {} and {}", spell(a), spell(b));
-    fail(value_at(ast, no, b)?, msg)
-}
-
-fn name_kind(st: &State, at: Pos, name: &str) -> Result<Kind, Diag> {
-    match lookup(st, name) {
-        Some(What::Fixed(k)) | Some(What::Var(k)) => Ok(k),
-        Some(What::Input) => {
-            let msg = format!("input `{}` can only be used as {}(uv), texel({}, x, y) or size({})", name, name, name, name);
-            fail(at, msg)
-        }
-        Some(What::Func(_)) => fail(at, format!("`{}` is a function, call it with ( )", name)),
-        None => {
-            if let Some(k) = builtin::global(name) {
-                return Ok(k);
-            }
-            if builtin::is_builtin(name) {
-                return fail(at, format!("`{}` is a function, call it with ( )", name));
-            }
-            fail(at, format!("unknown name `{}`", name))
-        }
-    }
-}
-
-/// The kind of the components `comps` of a value of type `from`.
-fn swizzle(at: Pos, from: Kind, comps: &[u32]) -> Result<Kind, Diag> {
-    let n = width(from);
-    if n < 2 {
-        return fail(at, format!("{} has no components to pick", spell(from)));
-    }
-    for c in comps {
-        if *c as usize >= n {
-            let letter = match *c {
-                2 => "z (b)",
-                _ => "w (a)",
-            };
-            return fail(at, format!("{} has no component {}", spell(from), letter));
-        }
-    }
-    match float_of(comps.len()) {
-        Some(k) => Ok(k),
-        None => fail(at, "pick 1 to 4 components".to_string()),
-    }
-}
-
-// Calls
-
-fn call(ast: &Ast, st: &mut State, at: Pos, name: &str, args: &[ExprId]) -> Result<Kind, Diag> {
-    match lookup(st, name) {
-        Some(What::Input) => {
-            need_count(at, name, 1, args)?;
-            want(ast, st, args[0], Kind::F2, &format!("the position in `{}`", name))?;
-            Ok(Kind::F4)
-        }
-        Some(What::Func(i)) => call_func(ast, st, at, i, args),
-        Some(_) => fail(at, format!("`{}` is a value, not a function", name)),
-        None => match name {
-            "texel" => texel(ast, st, at, args),
-            "size" => {
-                need_count(at, name, 1, args)?;
-                input_arg(ast, st, name, args[0])?;
-                Ok(Kind::F2)
-            }
-            _ => call_builtin(ast, st, at, name, args),
-        },
-    }
-}
-
-fn need_count(at: Pos, name: &str, n: usize, args: &[ExprId]) -> Result<(), Diag> {
-    if args.len() == n {
-        return Ok(());
-    }
-    fail(at, count_msg(name, n, args.len()))
-}
-
-/// Checks that an argument is the bare name of an input.
-fn input_arg(ast: &Ast, st: &State, func: &str, id: ExprId) -> Result<(), Diag> {
-    let e = get_expr(ast, id)?;
-    if let ExprKind::Name(name) = &e.kind {
-        match lookup(st, name.as_str()) {
-            Some(What::Input) => return Ok(()),
-            Some(_) => return fail(e.at, format!("`{}` takes an input, and `{}` is not one", func, name)),
-            None => {
-                if builtin::global(name.as_str()).is_none() && !builtin::is_builtin(name.as_str()) {
-                    return fail(e.at, format!("unknown input `{}`", name));
-                }
-            }
-        }
-    }
-    fail(e.at, format!("`{}` takes the name of an input", func))
-}
-
-fn texel(ast: &Ast, st: &mut State, at: Pos, args: &[ExprId]) -> Result<Kind, Diag> {
-    need_count(at, "texel", 3, args)?;
-    input_arg(ast, st, "texel", args[0])?;
-    want(ast, st, args[1], Kind::I1, "x in `texel`")?;
-    want(ast, st, args[2], Kind::I1, "y in `texel`")?;
-    Ok(Kind::F4)
-}
-
-fn call_func(ast: &Ast, st: &mut State, at: Pos, i: usize, args: &[ExprId]) -> Result<Kind, Diag> {
-    let f = match ast.funcs.get(i) {
-        Some(f) => f,
-        None => return fail(at, "broken syntax tree".to_string()),
-    };
-    if i == st.ready && st.ret != Kind::None {
-        return fail(at, format!("`{}` can't call itself, recursion is not allowed", f.name));
-    }
-    if i >= st.ready {
-        return fail(at, format!("`{}` is defined further down, move it above this use", f.name));
-    }
-    need_count(at, f.name.as_str(), f.params.len(), args)?;
-    for k in 0..args.len() {
-        let p = &f.params[k];
-        want(ast, st, args[k], p.2, &format!("`{}` of `{}`", p.1, f.name))?;
-    }
-    Ok(f.ret)
-}
-
-fn call_builtin(ast: &Ast, st: &mut State, at: Pos, name: &str, args: &[ExprId]) -> Result<Kind, Diag> {
-    if !builtin::is_builtin(name) {
-        if builtin::global(name).is_some() {
-            return fail(at, format!("`{}` is a value, not a function", name));
-        }
-        return fail(at, format!("unknown function `{}`", name));
-    }
-    let mut kinds: Vec<Kind> = Vec::new();
-    for a in args {
-        kinds.push(value(ast, st, *a)?);
-    }
-    match builtin::resolve(name, &kinds) {
-        Ok(s) => Ok(s.ret),
-        Err(msg) => fail(at, msg),
-    }
+/// A type in backticks, for messages.
+fn quoted(st: &State, ty: Type) -> String {
+    format!("`{}`", st.ir.types.spell(ty))
 }

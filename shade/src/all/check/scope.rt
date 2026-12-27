@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Names and scopes (S4.2.2). The outermost scope holds the host's values and `gl_` variables, and the next one is
+//! the shader's global scope.
+
+use super::super::ast::{fail, Pos};
+use super::super::ir::{Scalar, Type, VarId, VarKind};
+use super::super::Diag;
+use super::{variable, Access, Entry, State, What};
+
+pub const BUCKETS: usize = 1024;
+pub const END: usize = usize::MAX;
+
+fn bucket(name: &str) -> usize {
+    let mut h: usize = 0;
+    for b in name.as_bytes() {
+        h = h.wrapping_mul(31).wrapping_add(*b as usize);
+    }
+    h % BUCKETS
+}
+
+/// Index of the newest entry called `name`.
+fn find(st: &State, name: &str) -> Option<usize> {
+    let mut i = st.heads[bucket(name)];
+    while i < st.names.len() {
+        if st.names[i].name.as_str() == name {
+            return Some(i);
+        }
+        i = st.names[i].older;
+    }
+    None
+}
+
+pub fn lookup(st: &State, name: &str) -> Option<What> {
+    let i = find(st, name)?;
+    Some(st.names[i].what)
+}
+
+/// What `name` stands for if it is declared in the innermost scope.
+pub fn lookup_here(st: &State, name: &str) -> Option<What> {
+    let i = find(st, name)?;
+    if i >= st.scope {
+        Some(st.names[i].what)
+    } else {
+        None
+    }
+}
+
+fn add(st: &mut State, name: &str, what: What) {
+    let b = bucket(name);
+    let older = st.heads[b];
+    st.heads[b] = st.names.len();
+    st.names.push(Entry { name: name.to_string(), what, older });
+}
+
+/// Adds a name to the innermost scope.
+pub fn declare(st: &mut State, at: Pos, name: &str, what: What) -> Result<(), Diag> {
+    if name.starts_with("gl_") {
+        return fail(at, format!("`{}` can't be declared, because names that start with `gl_` belong to GLSL", name));
+    }
+    match lookup_here(st, name) {
+        None => {}
+        Some(What::Funcs(_)) => {
+            return fail(at, format!("`{}` is already the name of a function here. Give one of them another name", name));
+        }
+        Some(What::Struct(_)) => {
+            return fail(at, format!("`{}` is already the name of a struct here. Give one of them another name", name));
+        }
+        Some(What::Var(_)) => {
+            let msg = format!("`{}` is already declared in this scope. Rename it, or drop the type to assign to the first one", name);
+            return fail(at, msg);
+        }
+    }
+    add(st, name, what);
+    Ok(())
+}
+
+/// Opens a scope and gives back what `leave` needs to close it.
+pub fn enter(st: &mut State) -> usize {
+    let outer = st.scope;
+    st.scope = st.names.len();
+    outer
+}
+
+pub fn leave(st: &mut State, outer: usize) {
+    while st.names.len() > st.scope {
+        if let Some(e) = st.names.pop() {
+            let b = bucket(e.name.as_str());
+            st.heads[b] = e.older;
+            if let What::Var(_) = e.what {
+                st.ended.push(e.name);
+            }
+        }
+    }
+    st.scope = outer;
+}
+
+fn host(st: &mut State, name: &str, ty: Type, kind: VarKind, access: Access) -> VarId {
+    let var = variable(st, name, ty, kind, access);
+    add(st, name, What::Var(var));
+    var
+}
+
+/// Fills the outermost scope and opens the global one.
+pub fn add_host_names(st: &mut State) {
+    let float = Type::Scalar(Scalar::Float);
+    let vec2 = Type::Vector(Scalar::Float, 2);
+    let vec4 = Type::Vector(Scalar::Float, 4);
+    host(st, "time", float, VarKind::Time, Access::Host);
+    host(st, "dt", float, VarKind::Dt, Access::Host);
+    host(st, "frame", Type::Scalar(Scalar::Int), VarKind::Frame, Access::Host);
+    host(st, "res", vec2, VarKind::Res, Access::Host);
+    st.uv = host(st, "uv", vec2, VarKind::Uv, Access::Host);
+    host(st, "gl_FragCoord", vec4, VarKind::FragCoord, Access::Input);
+    st.color = host(st, "gl_FragColor", vec4, VarKind::Color, Access::Free);
+    enter(st);
+}
+
+/// How many values `add_host_names` adds first that are the host's.
+const HOST_VALUES: usize = 5;
+
+/// The host's value called `name`, whether or not the shader hides it.
+pub fn host_value(st: &State, name: &str) -> Option<VarId> {
+    for i in 0..HOST_VALUES {
+        if i < st.ir.vars.len() && st.ir.vars[i].name.as_str() == name {
+            return Some(i);
+        }
+    }
+    None
+}

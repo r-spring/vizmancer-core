@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use super::ast::Kind;
+use super::ir::Scalar;
 
 pub type Id = u32;
 
@@ -19,6 +19,7 @@ pub const OP_TYPE_BOOL: u32 = 20;
 pub const OP_TYPE_INT: u32 = 21;
 pub const OP_TYPE_FLOAT: u32 = 22;
 pub const OP_TYPE_VECTOR: u32 = 23;
+pub const OP_TYPE_MATRIX: u32 = 24;
 pub const OP_TYPE_IMAGE: u32 = 25;
 pub const OP_TYPE_SAMPLER: u32 = 26;
 pub const OP_TYPE_SAMPLED_IMAGE: u32 = 27;
@@ -42,6 +43,10 @@ pub const OP_STORE: u32 = 62;
 pub const OP_ACCESS_CHAIN: u32 = 65;
 pub const OP_DECORATE: u32 = 71;
 pub const OP_MEMBER_DECORATE: u32 = 72;
+pub const OP_MATRIX_TIMES_SCALAR: u32 = 143;
+pub const OP_VECTOR_TIMES_MATRIX: u32 = 144;
+pub const OP_MATRIX_TIMES_VECTOR: u32 = 145;
+pub const OP_MATRIX_TIMES_MATRIX: u32 = 146;
 pub const OP_VECTOR_SHUFFLE: u32 = 79;
 pub const OP_COMPOSITE_CONSTRUCT: u32 = 80;
 pub const OP_COMPOSITE_EXTRACT: u32 = 81;
@@ -117,6 +122,7 @@ pub const OP_FWIDTH: u32 = 209;
 pub const OP_PHI: u32 = 245;
 pub const OP_LOOP_MERGE: u32 = 246;
 pub const OP_SELECTION_MERGE: u32 = 247;
+pub const OP_SWITCH: u32 = 251;
 pub const OP_LABEL: u32 = 248;
 pub const OP_BRANCH: u32 = 249;
 pub const OP_BRANCH_CONDITIONAL: u32 = 250;
@@ -212,6 +218,7 @@ pub const GL_CROSS: u32 = 68;
 pub const GL_NORMALIZE: u32 = 69;
 pub const GL_REFLECT: u32 = 71;
 pub const GL_REFRACT: u32 = 72;
+pub const GL_FREXP_STRUCT: u32 = 52;
 pub const GL_NMIN: u32 = 79;
 pub const GL_NMAX: u32 = 80;
 pub const GL_NCLAMP: u32 = 81;
@@ -263,6 +270,8 @@ pub struct Asm {
     body: Vec<u32>,
     /// `op` then the operands without the result id, to the result id.
     dedup: BTreeMap<Vec<u32>, Id>,
+    /// Ids of constants, ascending.
+    constants: Vec<Id>,
     next: Id,
     glsl: Id,
 }
@@ -278,6 +287,7 @@ impl Asm {
             locals: Vec::new(),
             body: Vec::new(),
             dedup: BTreeMap::new(),
+            constants: Vec::new(),
             next: 1,
             glsl: 0,
         };
@@ -352,6 +362,7 @@ impl Asm {
             return *found;
         }
         let r = self.id();
+        self.constants.push(r);
         let mut w = Vec::new();
         w.push(ty);
         w.push(r);
@@ -361,30 +372,30 @@ impl Asm {
         r
     }
 
-    fn ty_float(&mut self) -> Id {
-        self.decl(OP_TYPE_FLOAT, &[32])
-    }
-
-    fn ty_vec(&mut self, n: u32) -> Id {
-        let f = self.ty_float();
-        self.decl(OP_TYPE_VECTOR, &[f, n])
-    }
-
-    /// The type of a language kind; `None` and `Never` are void.
-    pub fn ty(&mut self, k: Kind) -> Id {
-        match k {
-            Kind::F1 => self.ty_float(),
-            Kind::F2 => self.ty_vec(2),
-            Kind::F3 => self.ty_vec(3),
-            Kind::F4 => self.ty_vec(4),
-            Kind::I1 => self.decl(OP_TYPE_INT, &[32, 1]),
-            Kind::B1 => self.decl(OP_TYPE_BOOL, &[]),
-            Kind::None | Kind::Never => self.decl(OP_TYPE_VOID, &[]),
+    pub fn scalar(&mut self, s: Scalar) -> Id {
+        match s {
+            Scalar::Bool => self.decl(OP_TYPE_BOOL, &[]),
+            Scalar::Int => self.decl(OP_TYPE_INT, &[32, 1]),
+            Scalar::Uint => self.decl(OP_TYPE_INT, &[32, 0]),
+            Scalar::Float => self.decl(OP_TYPE_FLOAT, &[32]),
         }
     }
 
-    pub fn ty_uint(&mut self) -> Id {
-        self.decl(OP_TYPE_INT, &[32, 0])
+    pub fn vector(&mut self, s: Scalar, n: u32) -> Id {
+        let one = self.scalar(s);
+        if n == 1 {
+            return one;
+        }
+        self.decl(OP_TYPE_VECTOR, &[one, n])
+    }
+
+    pub fn matrix(&mut self, columns: u32, rows: u32) -> Id {
+        let column = self.vector(Scalar::Float, rows);
+        self.decl(OP_TYPE_MATRIX, &[column, columns])
+    }
+
+    pub fn void(&mut self) -> Id {
+        self.decl(OP_TYPE_VOID, &[])
     }
 
     pub fn ty_ptr(&mut self, storage: u32, ty: Id) -> Id {
@@ -392,24 +403,54 @@ impl Asm {
     }
 
     pub fn f32c(&mut self, v: f32) -> Id {
-        let t = self.ty(Kind::F1);
+        let t = self.scalar(Scalar::Float);
         self.constant(OP_CONSTANT, t, &[v.to_bits()])
     }
 
     pub fn i32c(&mut self, v: i32) -> Id {
-        let t = self.ty(Kind::I1);
+        let t = self.scalar(Scalar::Int);
         self.constant(OP_CONSTANT, t, &[v as u32])
     }
 
     pub fn u32c(&mut self, v: u32) -> Id {
-        let t = self.ty_uint();
+        let t = self.scalar(Scalar::Uint);
         self.constant(OP_CONSTANT, t, &[v])
     }
 
     pub fn boolc(&mut self, v: bool) -> Id {
-        let t = self.ty(Kind::B1);
+        let t = self.scalar(Scalar::Bool);
         let op = if v { OP_CONSTANT_TRUE } else { OP_CONSTANT_FALSE };
         self.constant(op, t, &[])
+    }
+
+    /// The value of `ty` whose every part is 0.
+    pub fn null(&mut self, ty: Id) -> Id {
+        self.constant(OP_CONSTANT_NULL, ty, &[])
+    }
+
+    /// Is `id` a constant? Their ids only grow, so this is a binary search.
+    pub fn is_constant(&self, id: Id) -> bool {
+        let mut lo = 0;
+        let mut hi = self.constants.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.constants[mid] == id {
+                return true;
+            }
+            if self.constants[mid] < id {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        false
+    }
+
+    /// A module-scope variable that starts as the constant `value`.
+    pub fn global_with(&mut self, ptr_ty: Id, storage: u32, value: Id) -> Id {
+        let r = self.id();
+        put(&mut self.globals, OP_VARIABLE, &[ptr_ty, r, storage, value]);
+        r
     }
 
     /// A module-scope variable.

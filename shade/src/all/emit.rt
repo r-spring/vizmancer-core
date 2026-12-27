@@ -1,188 +1,176 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Turns a checked syntax tree into a fragment shader. The interface with the host is in `INTERFACES.md`.
+//! Turns a checked shader into SPIR-V. The interface with the host is in `INTERFACES.md`.
+
+mod call;
+mod expr;
+mod ops;
+mod place;
+mod stmt;
 
 use super::asm::*;
-use super::ast::{fail, Ast, BinOp, BlockId, Expr, ExprId, ExprKind, Func, Kind, ParamDecl, Pos, Stmt, StmtKind};
-use super::builtin;
-use super::builtin::{float_of, width, Op};
-use super::check::{bin_types, bucket, Types, BUCKETS};
+use super::ast::{fail, Pos};
+use super::ir::{Func, Ir, ParamInfo, Scalar, Type, VarId, VarKind};
 use super::{Diag, Module, Param, Ty};
 
-/// Vulkan has to accept this many ids, by SPIR-V's universal limits.
+/// SPIR-V's universal limit, which Vulkan has to accept.
 const MAX_IDS: u32 = 4_194_303;
-const MAX_TURNS: i32 = 65536;
-const END: usize = usize::MAX;
-
-/// What a name stands for.
-#[derive(Clone, Copy, Debug)]
-enum Slot {
-    Value(Id, Kind),
-    /// A pointer to a variable of this kind.
-    Var(Id, Kind),
-    Param(usize),
-    Input(usize),
-    Func(usize),
-}
-
-#[derive(Debug)]
-struct Entry {
-    name: String,
-    slot: Slot,
-    older: usize,
-}
 
 /// `open` tells whether the current basic block still needs its last instruction.
 struct State<'a> {
-    ast: &'a Ast,
-    types: &'a Types,
+    ir: &'a Ir,
     asm: Asm,
-    names: Vec<Entry>,
-    heads: Vec<usize>,
-    open: bool,
-    /// Labels that `break` and `continue` go to, for each loop around.
-    loops: Vec<(Id, Id)>,
-    ret: Kind,
+    /// Where each variable is, or 0 before its first use.
+    pointers: Vec<Id>,
+    structs: Vec<Id>,
     funcs: Vec<Id>,
-    inputs: Vec<Id>,
+    open: bool,
+    /// Where `break` and `continue` go, for each loop and `switch` around.
+    exits: Vec<(Id, Id)>,
+    ret: Type,
     uv: Id,
     color: Id,
+    /// 0 if unused.
+    frag_coord: Id,
     push: Id,
     ubo: Id,
+    samplers: Vec<Id>,
 }
 
-pub fn emit(ast: &Ast, types: &Types) -> Result<Module, Diag> {
-    let (params, ubo_len) = layout(&ast.params);
+pub fn emit(ir: &Ir) -> Result<Module, Diag> {
+    let (params, ubo_len) = layout(&ir.params);
     let mut st = State {
-        ast,
-        types,
+        ir,
         asm: Asm::new(),
-        names: Vec::new(),
-        heads: vec![END; BUCKETS],
-        open: false,
-        loops: Vec::new(),
-        ret: Kind::None,
+        pointers: vec![0; ir.vars.len()],
+        structs: Vec::new(),
         funcs: Vec::new(),
-        inputs: Vec::new(),
+        open: false,
+        exits: Vec::new(),
+        ret: Type::Void,
         uv: 0,
         color: 0,
+        frag_coord: 0,
         push: 0,
         ubo: 0,
+        samplers: Vec::new(),
     };
+    st.struct_types();
     st.interface();
     st.uniforms(&params);
-    st.samplers();
-    st.top_names();
-    for f in &ast.funcs {
-        st.func(f)?;
+    st.inputs();
+    for _ in &ir.funcs {
+        let id = st.asm.id();
+        st.funcs.push(id);
+    }
+    for i in 0..ir.funcs.len() {
+        st.func(i, &ir.funcs[i])?;
     }
     let main = st.main()?;
-    let (uv, color) = (st.uv, st.color);
-    let fs = st.asm.finish(MODEL_FRAGMENT, main, &[uv, color]);
+    let mut used = vec![st.uv, st.color];
+    if st.frag_coord != 0 {
+        used.push(st.frag_coord);
+    }
+    let fs = st.asm.finish(MODEL_FRAGMENT, main, &used);
     if fs.len() > 3 && fs[3] > MAX_IDS {
-        return fail(Pos { line: 1, col: 1 }, "the program is too large".to_string());
+        return fail(Pos { line: 1, col: 1 }, "this shader is too large".to_string());
     }
-    let mut inputs = Vec::new();
-    for x in &ast.inputs {
-        inputs.push(x.name.clone());
-    }
-    Ok(Module { fs, params, inputs, ubo_len })
+    Ok(Module { fs, params, inputs: ir.inputs.clone(), ubo_len })
 }
 
-// Parameters
-
-fn param_ty(kind: Kind) -> Ty {
-    match kind {
-        Kind::F2 => Ty::F2,
-        Kind::F3 => Ty::F3,
-        Kind::F4 => Ty::F4,
-        Kind::I1 => Ty::I1,
-        Kind::B1 => Ty::B1,
-        _ => Ty::F1,
-    }
-}
-
-fn param_kind(ty: Ty) -> Kind {
-    match ty {
-        Ty::F1 => Kind::F1,
-        Ty::F2 => Kind::F2,
-        Ty::F3 => Kind::F3,
-        Ty::F4 => Kind::F4,
-        Ty::I1 => Kind::I1,
-        Ty::B1 => Kind::B1,
-    }
+/// For what the checker rules out.
+fn broken<T>() -> Result<T, Diag> {
+    fail(Pos { line: 1, col: 1 }, "compiler error: unchecked shader".to_string())
 }
 
 /// Places the parameters by std140, and gives the buffer's length.
-fn layout(decls: &[ParamDecl]) -> (Vec<Param>, u32) {
+fn layout(infos: &[ParamInfo]) -> (Vec<Param>, u32) {
     let mut params = Vec::new();
     let mut end: u32 = 0;
-    for d in decls {
-        let (align, size): (u32, u32) = match d.ty {
-            Kind::F2 => (8, 8),
-            Kind::F3 => (16, 12),
-            Kind::F4 => (16, 16),
-            _ => (4, 4),
+    for p in infos {
+        let (ty, align, size): (Ty, u32, u32) = match p.ty {
+            Type::Vector(_, 2) => (Ty::F2, 8, 8),
+            Type::Vector(_, 3) => (Ty::F3, 16, 12),
+            Type::Vector(_, _) => (Ty::F4, 16, 16),
+            Type::Scalar(Scalar::Int) => (Ty::I1, 4, 4),
+            Type::Scalar(Scalar::Bool) => (Ty::B1, 4, 4),
+            _ => (Ty::F1, 4, 4),
         };
         let off = (end + align - 1) / align * align;
         end = off + size;
-        params.push(param(d, off));
+        params.push(Param { name: p.name.clone(), ty, off, def: p.def, min: p.min, max: p.max });
     }
     (params, (end + 15) / 16 * 16)
 }
 
-fn param(d: &ParamDecl, off: u32) -> Param {
-    let mut def = [0.0f32; 4];
-    let n = width(d.ty);
-    let mut lo: f32 = 0.0;
-    let mut hi: f32 = 1.0;
-    for i in 0..4 {
-        if i >= n || d.def.is_empty() {
-            continue;
-        }
-        let v = if d.def.len() == 1 {
-            d.def[0]
-        } else if i < d.def.len() {
-            d.def[i]
-        } else {
-            0.0
-        };
-        def[i] = v;
-        if v < lo {
-            lo = v;
-        }
-        if v > hi {
-            hi = v;
-        }
-    }
-    if let Some((a, b)) = d.range {
-        lo = a;
-        hi = b;
-    }
-    Param { name: d.name.clone(), ty: param_ty(d.ty), off, def, min: lo, max: hi }
-}
-
-fn broken<T>() -> Result<T, Diag> {
-    fail(Pos { line: 1, col: 1 }, "compiler error: unchecked syntax tree".to_string())
-}
-
-// Module-level declarations
-
 impl State<'_> {
+    // Types
+
+    /// Structs name only earlier ones.
+    fn struct_types(&mut self) {
+        let ir = self.ir;
+        for s in &ir.types.structs {
+            let mut members = Vec::new();
+            for f in &s.fields {
+                members.push(self.ty(f.1));
+            }
+            let id = self.asm.decl_new(OP_TYPE_STRUCT, &members);
+            self.structs.push(id);
+        }
+    }
+
+    fn ty(&mut self, ty: Type) -> Id {
+        match ty {
+            Type::Void => self.asm.void(),
+            Type::Scalar(s) => self.asm.scalar(s),
+            Type::Vector(s, n) => self.asm.vector(s, n),
+            Type::Matrix(c, r) => self.asm.matrix(c, r),
+            Type::Sampler => self.sampled_ty(),
+            Type::Array(i) => {
+                if i >= self.ir.types.arrays.len() {
+                    return 0;
+                }
+                let (elem, len) = self.ir.types.arrays[i];
+                let elem = self.ty(elem);
+                let len = self.asm.u32c(len);
+                self.asm.decl(OP_TYPE_ARRAY, &[elem, len])
+            }
+            Type::Struct(i) => {
+                if i < self.structs.len() {
+                    self.structs[i]
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    fn image_ty(&mut self) -> Id {
+        let float = self.asm.scalar(Scalar::Float);
+        self.asm.decl(OP_TYPE_IMAGE, &[float, DIM_2D, 0, 0, 0, 1, FORMAT_UNKNOWN])
+    }
+
+    fn sampled_ty(&mut self) -> Id {
+        let image = self.image_ty();
+        self.asm.decl(OP_TYPE_SAMPLED_IMAGE, &[image])
+    }
+
+    // Interface
+
     fn variable(&mut self, storage: u32, ty: Id) -> Id {
         let ptr = self.asm.ty_ptr(storage, ty);
         self.asm.global(ptr, storage)
     }
 
     fn interface(&mut self) {
-        let f1 = self.asm.ty(Kind::F1);
-        let f2 = self.asm.ty(Kind::F2);
-        let f4 = self.asm.ty(Kind::F4);
-        let i1 = self.asm.ty(Kind::I1);
-        self.uv = self.variable(SC_INPUT, f2);
+        let float = self.asm.scalar(Scalar::Float);
+        let vec2 = self.asm.vector(Scalar::Float, 2);
+        let vec4 = self.asm.vector(Scalar::Float, 4);
+        let int = self.asm.scalar(Scalar::Int);
+        self.uv = self.variable(SC_INPUT, vec2);
         self.asm.decorate(self.uv, DECO_LOCATION, &[0]);
-        self.color = self.variable(SC_OUTPUT, f4);
+        self.color = self.variable(SC_OUTPUT, vec4);
         self.asm.decorate(self.color, DECO_LOCATION, &[0]);
-        let block = self.asm.decl_new(OP_TYPE_STRUCT, &[f1, f1, i1, i1, f2, f2]);
+        let block = self.asm.decl_new(OP_TYPE_STRUCT, &[float, float, int, int, vec2, vec2]);
         self.asm.decorate(block, DECO_BLOCK, &[]);
         let offs: [u32; 6] = [0, 4, 8, 12, 16, 24];
         for i in 0..6usize {
@@ -191,21 +179,13 @@ impl State<'_> {
         self.push = self.variable(SC_PUSH_CONSTANT, block);
     }
 
-    /// The type that stands for a parameter in the uniform buffer, where a `b1` is a number.
-    fn stored_ty(&mut self, ty: Ty) -> Id {
-        if ty == Ty::B1 {
-            self.asm.ty_uint()
-        } else {
-            self.asm.ty(param_kind(ty))
-        }
-    }
-
     fn uniforms(&mut self, params: &[Param]) {
         if params.is_empty() {
             return;
         }
+        let ir = self.ir;
         let mut members = Vec::new();
-        for p in params {
+        for p in &ir.params {
             members.push(self.stored_ty(p.ty));
         }
         let block = self.asm.decl_new(OP_TYPE_STRUCT, &members);
@@ -218,830 +198,135 @@ impl State<'_> {
         self.asm.decorate(self.ubo, DECO_BINDING, &[0]);
     }
 
-    fn image_ty(&mut self) -> Id {
-        let f1 = self.asm.ty(Kind::F1);
-        self.asm.decl(OP_TYPE_IMAGE, &[f1, DIM_2D, 0, 0, 0, 1, FORMAT_UNKNOWN])
+    /// The type that stands for a parameter in the uniform buffer, where a `bool` is a number.
+    fn stored_ty(&mut self, ty: Type) -> Id {
+        if ty == Type::Scalar(Scalar::Bool) {
+            self.asm.scalar(Scalar::Uint)
+        } else {
+            self.ty(ty)
+        }
     }
 
-    fn sampled_ty(&mut self) -> Id {
-        let image = self.image_ty();
-        self.asm.decl(OP_TYPE_SAMPLED_IMAGE, &[image])
-    }
-
-    fn samplers(&mut self) {
-        for i in 0..self.ast.inputs.len() {
+    fn inputs(&mut self) {
+        for i in 0..self.ir.inputs.len() {
             let ty = self.sampled_ty();
             let v = self.variable(SC_UNIFORM_CONSTANT, ty);
             self.asm.decorate(v, DECO_DESCRIPTOR_SET, &[0]);
             self.asm.decorate(v, DECO_BINDING, &[i as u32 + 1]);
-            self.inputs.push(v);
+            self.samplers.push(v);
         }
-    }
-
-    // Names
-
-    fn top_names(&mut self) {
-        let ast = self.ast;
-        for i in 0..ast.inputs.len() {
-            self.declare(ast.inputs[i].name.as_str(), Slot::Input(i));
-        }
-        for i in 0..ast.params.len() {
-            self.declare(ast.params[i].name.as_str(), Slot::Param(i));
-        }
-        for i in 0..ast.funcs.len() {
-            let id = self.asm.id();
-            self.funcs.push(id);
-            self.declare(ast.funcs[i].name.as_str(), Slot::Func(i));
-        }
-    }
-
-    fn declare(&mut self, name: &str, slot: Slot) {
-        let b = bucket(name);
-        let older = self.heads[b];
-        self.heads[b] = self.names.len();
-        self.names.push(Entry { name: name.to_string(), slot, older });
-    }
-
-    /// Forgets every name after the first `n`.
-    fn leave(&mut self, n: usize) {
-        while self.names.len() > n {
-            if let Some(e) = self.names.pop() {
-                let b = bucket(e.name.as_str());
-                self.heads[b] = e.older;
-            }
-        }
-    }
-
-    fn lookup(&self, name: &str) -> Option<Slot> {
-        let mut i = self.heads[bucket(name)];
-        while i < self.names.len() {
-            if self.names[i].name.as_str() == name {
-                return Some(self.names[i].slot);
-            }
-            i = self.names[i].older;
-        }
-        None
     }
 
     // Functions
 
-    fn func(&mut self, f: &Func) -> Result<(), Diag> {
-        let id = match self.lookup(f.name.as_str()) {
-            Some(Slot::Func(i)) if i < self.funcs.len() => self.funcs[i],
-            _ => return broken(),
-        };
-        let ret = self.asm.ty(f.ret);
-        let mut kinds = Vec::new();
-        for p in &f.params {
-            kinds.push(self.asm.ty(p.2));
+    fn func(&mut self, index: usize, f: &Func) -> Result<(), Diag> {
+        let ret = self.ty(f.ret);
+        let mut types = Vec::new();
+        for v in &f.params {
+            let var = &self.ir.vars[*v];
+            let ty = self.ty(var.ty);
+            types.push(match var.kind {
+                VarKind::Ref => self.asm.ty_ptr(SC_FUNCTION, ty),
+                VarKind::SamplerRef => self.asm.ty_ptr(SC_UNIFORM_CONSTANT, ty),
+                _ => ty,
+            });
         }
-        let values = self.asm.begin_func(id, ret, &kinds);
+        let values = self.asm.begin_func(self.funcs[index], ret, &types);
         self.open = true;
         self.ret = f.ret;
-        let depth = self.names.len();
         for i in 0..f.params.len() {
-            if i < values.len() {
-                self.declare(f.params[i].1.as_str(), Slot::Value(values[i], f.params[i].2));
-            }
-        }
-        let v = self.block(f.body, f.ret)?;
-        if self.open {
-            if self.block_kind(f.body) == Kind::Never {
-                self.asm.stmt(OP_UNREACHABLE, &[]);
+            let v = f.params[i];
+            if self.ir.vars[v].kind == VarKind::In {
+                let p = self.pointer(v)?;
+                self.asm.stmt(OP_STORE, &[p, values[i]]);
             } else {
-                self.asm.stmt(OP_RETURN_VALUE, &[v]);
+                self.pointers[v] = values[i];
             }
         }
-        self.leave(depth);
-        self.asm.end_func();
+        self.block(f.body)?;
+        self.end_func();
         Ok(())
+    }
+
+    /// Returns 0 where the code runs off the end.
+    fn end_func(&mut self) {
+        if self.open {
+            if self.ret == Type::Void {
+                self.asm.stmt(OP_RETURN, &[]);
+            } else {
+                let ty = self.ty(self.ret);
+                let zero = self.asm.null(ty);
+                self.asm.stmt(OP_RETURN_VALUE, &[zero]);
+            }
+        }
+        self.open = false;
+        self.asm.end_func();
     }
 
     fn main(&mut self) -> Result<Id, Diag> {
+        let ir = self.ir;
         let id = self.asm.id();
-        let void = self.asm.ty(Kind::None);
+        let void = self.asm.void();
         self.asm.begin_func(id, void, &[]);
         self.open = true;
-        let kind = self.block_kind(self.ast.out);
-        let mut v = self.block(self.ast.out, kind)?;
-        if kind == Kind::F3 {
-            let f4 = self.asm.ty(Kind::F4);
-            let one = self.asm.f32c(1.0);
-            v = self.asm.op(OP_COMPOSITE_CONSTRUCT, f4, &[v, one]);
+        self.ret = Type::Void;
+        let vec4 = self.asm.vector(Scalar::Float, 4);
+        let zero = self.asm.null(vec4);
+        self.asm.stmt(OP_STORE, &[self.color, zero]);
+        for (v, e) in &ir.globals {
+            let value = self.expr(*e)?;
+            let p = self.pointer(*v)?;
+            self.asm.stmt(OP_STORE, &[p, value]);
         }
-        self.asm.stmt(OP_STORE, &[self.color, v]);
-        self.asm.stmt(OP_RETURN, &[]);
-        self.asm.end_func();
+        self.block(ir.main)?;
+        self.end_func();
         Ok(id)
     }
 
-    // Blocks
-
-    fn block_kind(&self, id: BlockId) -> Kind {
-        match self.types.blocks.get(id) {
-            Some(k) => *k,
-            None => Kind::None,
+    /// The variable `v`, which is made on its first use. Parameters and the push constants have no pointer of their own.
+    fn pointer(&mut self, v: VarId) -> Result<Id, Diag> {
+        if v >= self.pointers.len() {
+            return broken();
         }
-    }
-
-    fn kind(&self, id: ExprId) -> Kind {
-        match self.types.exprs.get(id) {
-            Some(k) => *k,
-            None => Kind::None,
+        if self.pointers[v] != 0 {
+            return Ok(self.pointers[v]);
         }
-    }
-
-    fn get_expr(&self, id: ExprId) -> Result<&Expr, Diag> {
-        match self.ast.exprs.get(id) {
-            Some(e) => Ok(e),
-            None => broken(),
-        }
-    }
-
-    fn label(&mut self, id: Id) {
-        self.asm.stmt(OP_LABEL, &[id]);
-        self.open = true;
-    }
-
-    /// Ends the current basic block, unless a jump has.
-    fn go(&mut self, to: Id) {
-        if self.open {
-            self.asm.stmt(OP_BRANCH, &[to]);
-            self.open = false;
-        }
-    }
-
-    /// Runs a block and gives its value as `to`, or 0 if it has none.
-    fn block(&mut self, id: BlockId, to: Kind) -> Result<Id, Diag> {
-        let ast = self.ast;
-        let b = match ast.blocks.get(id) {
-            Some(b) => b,
-            None => return broken(),
+        let var = &self.ir.vars[v];
+        let p = match var.kind {
+            VarKind::Local | VarKind::In => {
+                let ty = self.ty(var.ty);
+                let ptr = self.asm.ty_ptr(SC_FUNCTION, ty);
+                self.asm.local(ptr)
+            }
+            VarKind::Global => {
+                let ty = self.ty(var.ty);
+                let ptr = self.asm.ty_ptr(SC_PRIVATE, ty);
+                let zero = self.asm.null(ty);
+                self.asm.global_with(ptr, SC_PRIVATE, zero)
+            }
+            VarKind::Input(i) if i < self.samplers.len() => self.samplers[i],
+            VarKind::Uv => self.uv,
+            VarKind::Color => self.color,
+            VarKind::FragCoord => self.coord(),
+            _ => return broken(),
         };
-        let depth = self.names.len();
-        let mut v = 0;
-        for i in 0..b.stmts.len() {
-            let s = &b.stmts[i];
-            if let StmtKind::Expr(e) = &s.kind {
-                if width(self.kind(*e)) > 0 {
-                    v = self.value(*e, to)?;
-                } else {
-                    self.expr(*e)?;
-                }
-            } else {
-                self.stmt(s)?;
-            }
-        }
-        self.leave(depth);
-        Ok(v)
+        self.pointers[v] = p;
+        Ok(p)
     }
 
-    fn stmt(&mut self, s: &Stmt) -> Result<(), Diag> {
-        match &s.kind {
-            StmtKind::Bind(is_var, name, ty, e) => {
-                let kind = match ty {
-                    Some(k) => *k,
-                    None => self.kind(*e),
-                };
-                let v = self.value(*e, kind)?;
-                if *is_var {
-                    let p = self.local(kind);
-                    self.asm.stmt(OP_STORE, &[p, v]);
-                    self.declare(name.as_str(), Slot::Var(p, kind));
-                } else {
-                    self.declare(name.as_str(), Slot::Value(v, kind));
-                }
-            }
-            StmtKind::Assign(name, comps, op, e) => self.assign(name.as_str(), comps, *op, *e)?,
-            StmtKind::For(name, a, b, body) => self.for_loop(name.as_str(), *a, *b, *body)?,
-            StmtKind::While(cond, body) => self.while_loop(*cond, *body)?,
-            StmtKind::Break => match self.loops.last() {
-                Some(l) => self.go(l.0),
-                None => return broken(),
-            },
-            StmtKind::Continue => match self.loops.last() {
-                Some(l) => self.go(l.1),
-                None => return broken(),
-            },
-            StmtKind::Return(e) => {
-                let v = self.value(*e, self.ret)?;
-                self.asm.stmt(OP_RETURN_VALUE, &[v]);
-                self.open = false;
-            }
-            StmtKind::Expr(e) => {
-                self.expr(*e)?;
-            }
+    fn coord(&mut self) -> Id {
+        if self.frag_coord == 0 {
+            let vec4 = self.asm.vector(Scalar::Float, 4);
+            self.frag_coord = self.variable(SC_INPUT, vec4);
+            self.asm.decorate(self.frag_coord, DECO_BUILT_IN, &[BUILTIN_FRAG_COORD]);
         }
-        Ok(())
+        self.frag_coord
     }
 
-    fn local(&mut self, kind: Kind) -> Id {
-        let ty = self.asm.ty(kind);
+    /// A new function variable.
+    fn temporary(&mut self, ty: Type) -> Id {
+        let ty = self.ty(ty);
         let ptr = self.asm.ty_ptr(SC_FUNCTION, ty);
         self.asm.local(ptr)
-    }
-
-    fn load(&mut self, ptr: Id, kind: Kind) -> Id {
-        let ty = self.asm.ty(kind);
-        self.asm.op(OP_LOAD, ty, &[ptr])
-    }
-
-    fn assign(&mut self, name: &str, comps: &[u32], op: Option<BinOp>, e: ExprId) -> Result<(), Diag> {
-        let (ptr, whole) = match self.lookup(name) {
-            Some(Slot::Var(p, k)) => (p, k),
-            _ => return broken(),
-        };
-        let to = if comps.is_empty() {
-            whole
-        } else {
-            match float_of(comps.len()) {
-                Some(k) => k,
-                None => return broken(),
-            }
-        };
-        let v = match op {
-            None => self.value(e, to)?,
-            Some(op) => {
-                let old = self.load(ptr, whole);
-                let old = self.pick(old, to, comps);
-                let (at, ret) = match bin_types(op, to, self.kind(e)) {
-                    Some(t) => t,
-                    None => return broken(),
-                };
-                let x = self.convert(old, to, at);
-                let y = self.value(e, at)?;
-                let r = self.binary(op, at, x, y);
-                self.convert(r, ret, to)
-            }
-        };
-        if comps.is_empty() {
-            self.asm.stmt(OP_STORE, &[ptr, v]);
-            return Ok(());
-        }
-        let old = self.load(ptr, whole);
-        let new = self.replace(old, whole, v, comps);
-        self.asm.stmt(OP_STORE, &[ptr, new]);
-        Ok(())
-    }
-
-    /// The components `comps` of a vector, or all of it if there are none.
-    fn pick(&mut self, v: Id, to: Kind, comps: &[u32]) -> Id {
-        if comps.is_empty() {
-            return v;
-        }
-        let ty = self.asm.ty(to);
-        if comps.len() == 1 {
-            return self.asm.op(OP_COMPOSITE_EXTRACT, ty, &[v, comps[0]]);
-        }
-        let mut args = vec![v, v];
-        args.extend_from_slice(comps);
-        self.asm.op(OP_VECTOR_SHUFFLE, ty, &args)
-    }
-
-    /// `old` with `new` at the components `comps`.
-    fn replace(&mut self, old: Id, whole: Kind, new: Id, comps: &[u32]) -> Id {
-        let ty = self.asm.ty(whole);
-        if comps.len() == 1 {
-            return self.asm.op(OP_COMPOSITE_INSERT, ty, &[new, old, comps[0]]);
-        }
-        let n = width(whole) as u32;
-        let mut args = vec![old, new];
-        for i in 0..n {
-            let mut from = i;
-            for k in 0..comps.len() {
-                if comps[k] == i {
-                    from = n + k as u32;
-                }
-            }
-            args.push(from);
-        }
-        self.asm.op(OP_VECTOR_SHUFFLE, ty, &args)
-    }
-
-    // Loops
-
-    /// Opens a loop: the labels of its test, body, `continue` part and what follows it, and its first label.
-    fn loop_head(&mut self) -> (Id, Id, Id) {
-        let head = self.asm.id();
-        let test = self.asm.id();
-        let next = self.asm.id();
-        let done = self.asm.id();
-        self.go(head);
-        self.label(head);
-        self.asm.stmt(OP_LOOP_MERGE, &[done, next, LOOP_CTL_NONE]);
-        self.go(test);
-        self.label(test);
-        (head, next, done)
-    }
-
-    /// From the test: runs the body if `ok`, then adds 1 to the counter and starts over.
-    fn loop_rest(&mut self, ok: Id, count: Id, name: &str, body: BlockId, labels: (Id, Id, Id)) -> Result<(), Diag> {
-        let (head, next, done) = labels;
-        let start = self.asm.id();
-        self.asm.stmt(OP_BRANCH_CONDITIONAL, &[ok, start, done]);
-        self.label(start);
-        let depth = self.names.len();
-        if !name.is_empty() {
-            let i = self.load(count, Kind::I1);
-            self.declare(name, Slot::Value(i, Kind::I1));
-        }
-        self.loops.push((done, next));
-        self.block(body, Kind::None)?;
-        self.loops.pop();
-        self.leave(depth);
-        self.go(next);
-        self.label(next);
-        let old = self.load(count, Kind::I1);
-        let one = self.asm.i32c(1);
-        let i1 = self.asm.ty(Kind::I1);
-        let new = self.asm.op(OP_I_ADD, i1, &[old, one]);
-        self.asm.stmt(OP_STORE, &[count, new]);
-        self.go(head);
-        self.label(done);
-        Ok(())
-    }
-
-    fn for_loop(&mut self, name: &str, a: ExprId, b: ExprId, body: BlockId) -> Result<(), Diag> {
-        let first = self.value(a, Kind::I1)?;
-        let end = self.value(b, Kind::I1)?;
-        let count = self.local(Kind::I1);
-        self.asm.stmt(OP_STORE, &[count, first]);
-        let labels = self.loop_head();
-        let i = self.load(count, Kind::I1);
-        let b1 = self.asm.ty(Kind::B1);
-        let ok = self.asm.op(OP_S_LESS_THAN, b1, &[i, end]);
-        self.loop_rest(ok, count, name, body, labels)
-    }
-
-    fn while_loop(&mut self, cond: ExprId, body: BlockId) -> Result<(), Diag> {
-        let count = self.local(Kind::I1);
-        let zero = self.asm.i32c(0);
-        self.asm.stmt(OP_STORE, &[count, zero]);
-        let labels = self.loop_head();
-        let c = self.value(cond, Kind::B1)?;
-        let i = self.load(count, Kind::I1);
-        let most = self.asm.i32c(MAX_TURNS);
-        let b1 = self.asm.ty(Kind::B1);
-        let few = self.asm.op(OP_S_LESS_THAN, b1, &[i, most]);
-        let ok = self.asm.op(OP_LOGICAL_AND, b1, &[c, few]);
-        self.loop_rest(ok, count, "", body, labels)
-    }
-
-    // Expressions
-
-    /// Computes an expression as a `to`, which the checker has found that it fits.
-    fn value(&mut self, id: ExprId, to: Kind) -> Result<Id, Diag> {
-        let known = match &self.get_expr(id)?.kind {
-            ExprKind::Int(v) => Some(*v),
-            _ => None,
-        };
-        if let Some(v) = known {
-            if to != Kind::I1 {
-                let x = self.asm.f32c(v as f32);
-                return Ok(self.convert(x, Kind::F1, to));
-            }
-        }
-        let v = self.expr(id)?;
-        Ok(self.convert(v, self.kind(id), to))
-    }
-
-    fn convert(&mut self, v: Id, from: Kind, to: Kind) -> Id {
-        if from == to || width(from) != 1 || width(to) == 0 {
-            return v;
-        }
-        let mut x = v;
-        if from == Kind::I1 {
-            let f1 = self.asm.ty(Kind::F1);
-            x = self.asm.op(OP_CONVERT_S_TO_F, f1, &[v]);
-        }
-        self.splat(x, to)
-    }
-
-    /// An `f1` in every component of `to`.
-    fn splat(&mut self, x: Id, to: Kind) -> Id {
-        let n = width(to);
-        if n < 2 {
-            return x;
-        }
-        let ty = self.asm.ty(to);
-        self.asm.op(OP_COMPOSITE_CONSTRUCT, ty, &vec![x; n])
-    }
-
-    /// Computes an expression as its own kind. An `if` with no value gives 0.
-    fn expr(&mut self, id: ExprId) -> Result<Id, Diag> {
-        let ast = self.ast;
-        let e = match ast.exprs.get(id) {
-            Some(e) => e,
-            None => return broken(),
-        };
-        let kind = self.kind(id);
-        match &e.kind {
-            ExprKind::Int(v) => Ok(self.asm.i32c(*v)),
-            ExprKind::Float(v) => Ok(self.asm.f32c(*v)),
-            ExprKind::Bool(v) => Ok(self.asm.boolc(*v)),
-            ExprKind::Name(name) => self.name(name.as_str()),
-            ExprKind::Call(name, args) => self.call(name.as_str(), args),
-            ExprKind::Swizzle(x, comps) => {
-                let v = self.expr(*x)?;
-                Ok(self.pick(v, kind, comps))
-            }
-            ExprKind::Neg(x) => {
-                let v = self.expr(*x)?;
-                let ty = self.asm.ty(kind);
-                let op = if kind == Kind::I1 { OP_S_NEGATE } else { OP_F_NEGATE };
-                Ok(self.asm.op(op, ty, &[v]))
-            }
-            ExprKind::Not(x) => {
-                let v = self.expr(*x)?;
-                let b1 = self.asm.ty(Kind::B1);
-                Ok(self.asm.op(OP_LOGICAL_NOT, b1, &[v]))
-            }
-            ExprKind::Bin(op, a, b) => {
-                let at = match bin_types(*op, self.kind(*a), self.kind(*b)) {
-                    Some(t) => t.0,
-                    None => return broken(),
-                };
-                let x = self.value(*a, at)?;
-                let y = self.value(*b, at)?;
-                Ok(self.binary(*op, at, x, y))
-            }
-            ExprKind::If(cond, yes, no) => self.if_else(kind, *cond, *yes, *no),
-        }
-    }
-
-    fn if_else(&mut self, kind: Kind, cond: ExprId, yes: BlockId, no: Option<BlockId>) -> Result<Id, Diag> {
-        let c = self.value(cond, Kind::B1)?;
-        let has_value = width(kind) > 0;
-        let slot = if has_value { self.local(kind) } else { 0 };
-        let first = self.asm.id();
-        let done = self.asm.id();
-        let second = if no.is_some() { self.asm.id() } else { done };
-        self.asm.stmt(OP_SELECTION_MERGE, &[done, SEL_CTL_NONE]);
-        self.asm.stmt(OP_BRANCH_CONDITIONAL, &[c, first, second]);
-        self.arm(first, yes, kind, slot, done)?;
-        if let Some(no) = no {
-            self.arm(second, no, kind, slot, done)?;
-        }
-        self.label(done);
-        if has_value {
-            Ok(self.load(slot, kind))
-        } else {
-            Ok(0)
-        }
-    }
-
-    fn arm(&mut self, at: Id, body: BlockId, kind: Kind, slot: Id, done: Id) -> Result<(), Diag> {
-        self.label(at);
-        let v = self.block(body, kind)?;
-        if self.open && slot != 0 && width(self.block_kind(body)) > 0 {
-            self.asm.stmt(OP_STORE, &[slot, v]);
-        }
-        self.go(done);
-        Ok(())
-    }
-
-    // Names as values
-
-    fn name(&mut self, name: &str) -> Result<Id, Diag> {
-        match self.lookup(name) {
-            Some(Slot::Value(v, _)) => Ok(v),
-            Some(Slot::Var(p, k)) => Ok(self.load(p, k)),
-            Some(Slot::Param(i)) => self.param(i),
-            Some(_) => broken(),
-            None => self.global(name),
-        }
-    }
-
-    fn param(&mut self, i: usize) -> Result<Id, Diag> {
-        let kind = match self.ast.params.get(i) {
-            Some(p) => p.ty,
-            None => return broken(),
-        };
-        let ty = self.stored_ty(param_ty(kind));
-        let v = self.member(self.ubo, SC_UNIFORM, i as u32, ty);
-        if kind != Kind::B1 {
-            return Ok(v);
-        }
-        let b1 = self.asm.ty(Kind::B1);
-        let zero = self.asm.u32c(0);
-        Ok(self.asm.op(OP_I_NOT_EQUAL, b1, &[v, zero]))
-    }
-
-    /// Loads member `i` of a block.
-    fn member(&mut self, block: Id, storage: u32, i: u32, ty: Id) -> Id {
-        let ptr = self.asm.ty_ptr(storage, ty);
-        let index = self.asm.u32c(i);
-        let p = self.asm.op(OP_ACCESS_CHAIN, ptr, &[block, index]);
-        self.asm.op(OP_LOAD, ty, &[p])
-    }
-
-    fn global(&mut self, name: &str) -> Result<Id, Diag> {
-        let (i, kind) = match name {
-            "uv" => return Ok(self.load(self.uv, Kind::F2)),
-            "pi" => return Ok(self.asm.f32c(3.1415927)),
-            "tau" => return Ok(self.asm.f32c(6.2831855)),
-            "time" => (0, Kind::F1),
-            "dt" => (1, Kind::F1),
-            "frame" => (2, Kind::I1),
-            "res" => (4, Kind::F2),
-            _ => return broken(),
-        };
-        let ty = self.asm.ty(kind);
-        Ok(self.member(self.push, SC_PUSH_CONSTANT, i, ty))
-    }
-
-    // Operators
-
-    /// `x op y`, where both are of kind `at`.
-    fn binary(&mut self, op: BinOp, at: Kind, x: Id, y: Id) -> Id {
-        if at == Kind::I1 {
-            if op == BinOp::IntDiv {
-                return self.floor_div(x, y).0;
-            }
-            if op == BinOp::Mod {
-                return self.floor_div(x, y).1;
-            }
-        }
-        let (code, to_bool) = opcode(op, at);
-        let ty = self.asm.ty(if to_bool { Kind::B1 } else { at });
-        self.asm.op(code, ty, &[x, y])
-    }
-
-    /// Quotient and remainder, rounded down. SPIR-V leaves a divisor of 0 and the one overflow undefined,
-    /// so neither reaches the division: 0 becomes 1, and dividing by -1 is a negation.
-    fn floor_div(&mut self, a: Id, b: Id) -> (Id, Id) {
-        let i1 = self.asm.ty(Kind::I1);
-        let b1 = self.asm.ty(Kind::B1);
-        let zero = self.asm.i32c(0);
-        let one = self.asm.i32c(1);
-        let minus = self.asm.i32c(-1);
-        let is_zero = self.asm.op(OP_I_EQUAL, b1, &[b, zero]);
-        let d = self.asm.op(OP_SELECT, i1, &[is_zero, one, b]);
-        let is_minus = self.asm.op(OP_I_EQUAL, b1, &[d, minus]);
-        let safe = self.asm.op(OP_SELECT, i1, &[is_minus, one, d]);
-        let divided = self.asm.op(OP_S_DIV, i1, &[a, safe]);
-        let negated = self.asm.op(OP_S_NEGATE, i1, &[a]);
-        let q = self.asm.op(OP_SELECT, i1, &[is_minus, negated, divided]);
-        let back = self.asm.op(OP_I_MUL, i1, &[q, d]);
-        let r = self.asm.op(OP_I_SUB, i1, &[a, back]);
-        // The quotient was rounded towards 0, which is up if the remainder's sign isn't the divisor's.
-        let inexact = self.asm.op(OP_I_NOT_EQUAL, b1, &[r, zero]);
-        let mixed = self.asm.op(OP_BITWISE_XOR, i1, &[r, d]);
-        let differs = self.asm.op(OP_S_LESS_THAN, b1, &[mixed, zero]);
-        let up = self.asm.op(OP_LOGICAL_AND, b1, &[inexact, differs]);
-        let less = self.asm.op(OP_SELECT, i1, &[up, one, zero]);
-        let more = self.asm.op(OP_SELECT, i1, &[up, d, zero]);
-        let quotient = self.asm.op(OP_I_SUB, i1, &[q, less]);
-        let remainder = self.asm.op(OP_I_ADD, i1, &[r, more]);
-        (quotient, remainder)
-    }
-
-    // Calls
-
-    fn call(&mut self, name: &str, args: &[ExprId]) -> Result<Id, Diag> {
-        match self.lookup(name) {
-            Some(Slot::Input(i)) => self.sample(i, args),
-            Some(Slot::Func(i)) => self.call_func(i, args),
-            Some(_) => broken(),
-            None => match name {
-                "texel" => self.texel(args),
-                "size" => self.size(args),
-                _ => self.call_builtin(name, args),
-            },
-        }
-    }
-
-    fn call_func(&mut self, i: usize, args: &[ExprId]) -> Result<Id, Diag> {
-        let ast = self.ast;
-        let f = match ast.funcs.get(i) {
-            Some(f) => f,
-            None => return broken(),
-        };
-        if i >= self.funcs.len() || args.len() != f.params.len() {
-            return broken();
-        }
-        let mut words = vec![self.funcs[i]];
-        for k in 0..args.len() {
-            words.push(self.value(args[k], f.params[k].2)?);
-        }
-        let ty = self.asm.ty(f.ret);
-        Ok(self.asm.op(OP_FUNCTION_CALL, ty, &words))
-    }
-
-    fn sampler(&mut self, i: usize) -> Result<Id, Diag> {
-        if i >= self.inputs.len() {
-            return broken();
-        }
-        let ty = self.sampled_ty();
-        Ok(self.asm.op(OP_LOAD, ty, &[self.inputs[i]]))
-    }
-
-    fn sample(&mut self, i: usize, args: &[ExprId]) -> Result<Id, Diag> {
-        if args.len() != 1 {
-            return broken();
-        }
-        let at = self.value(args[0], Kind::F2)?;
-        let image = self.sampler(i)?;
-        let f4 = self.asm.ty(Kind::F4);
-        let lod = self.asm.f32c(0.0);
-        Ok(self.asm.op(OP_IMAGE_SAMPLE_EXPLICIT_LOD, f4, &[image, at, IMG_LOD, lod]))
-    }
-
-    /// The image that an argument names, and its size as whole numbers.
-    fn image(&mut self, id: ExprId) -> Result<(Id, Id, Id), Diag> {
-        let slot = match &self.get_expr(id)?.kind {
-            ExprKind::Name(name) => self.lookup(name.as_str()),
-            _ => None,
-        };
-        let i = match slot {
-            Some(Slot::Input(i)) => i,
-            _ => return broken(),
-        };
-        let sampled = self.sampler(i)?;
-        let ty = self.image_ty();
-        let image = self.asm.op(OP_IMAGE, ty, &[sampled]);
-        self.asm.capability(CAP_IMAGE_QUERY);
-        let i1 = self.asm.ty(Kind::I1);
-        let pair = self.asm.decl(OP_TYPE_VECTOR, &[i1, 2]);
-        let zero = self.asm.i32c(0);
-        let size = self.asm.op(OP_IMAGE_QUERY_SIZE_LOD, pair, &[image, zero]);
-        Ok((image, size, pair))
-    }
-
-    fn size(&mut self, args: &[ExprId]) -> Result<Id, Diag> {
-        if args.len() != 1 {
-            return broken();
-        }
-        let (_, size, _) = self.image(args[0])?;
-        let f2 = self.asm.ty(Kind::F2);
-        Ok(self.asm.op(OP_CONVERT_S_TO_F, f2, &[size]))
-    }
-
-    fn texel(&mut self, args: &[ExprId]) -> Result<Id, Diag> {
-        if args.len() != 3 {
-            return broken();
-        }
-        let x = self.value(args[1], Kind::I1)?;
-        let y = self.value(args[2], Kind::I1)?;
-        let (image, size, pair) = self.image(args[0])?;
-        let zero = self.asm.i32c(0);
-        let one = self.asm.i32c(1);
-        let zeros = self.asm.constant(OP_CONSTANT_COMPOSITE, pair, &[zero, zero]);
-        let ones = self.asm.constant(OP_CONSTANT_COMPOSITE, pair, &[one, one]);
-        let last = self.asm.op(OP_I_SUB, pair, &[size, ones]);
-        let at = self.asm.op(OP_COMPOSITE_CONSTRUCT, pair, &[x, y]);
-        let at = self.asm.ext(GL_SCLAMP, pair, &[at, zeros, last]);
-        let f4 = self.asm.ty(Kind::F4);
-        Ok(self.asm.op(OP_IMAGE_FETCH, f4, &[image, at, IMG_LOD, zero]))
-    }
-
-    fn call_builtin(&mut self, name: &str, args: &[ExprId]) -> Result<Id, Diag> {
-        let mut kinds = Vec::new();
-        for a in args {
-            kinds.push(self.kind(*a));
-        }
-        let sig = match builtin::resolve(name, &kinds) {
-            Ok(s) => s,
-            Err(_) => return broken(),
-        };
-        if sig.params.len() != args.len() || args.is_empty() {
-            return broken();
-        }
-        let mut v = Vec::new();
-        for i in 0..args.len() {
-            v.push(self.value(args[i], sig.params[i])?);
-        }
-        self.apply(sig.op, sig.params[0], sig.ret, &v)
-    }
-
-    /// Carries out a builtin. `from` is the kind of its first argument.
-    fn apply(&mut self, op: Op, from: Kind, ret: Kind, v: &[Id]) -> Result<Id, Diag> {
-        let ty = self.asm.ty(ret);
-        match op {
-            Op::Ext(GL_SMOOTH_STEP) if v.len() == 3 => Ok(self.smooth_step(ret, v[0], v[1], v[2])),
-            Op::Ext(n) => Ok(self.asm.ext(n, ty, v)),
-            Op::DxDy(code) => Ok(self.asm.op(code, ty, v)),
-            Op::Dot => {
-                let code = if from == Kind::F1 { OP_F_MUL } else { OP_DOT };
-                Ok(self.asm.op(code, ty, v))
-            }
-            Op::Sat => Ok(self.sat(ret, v[0])),
-            Op::Rot if v.len() == 2 => Ok(self.rot(v[0], v[1])),
-            Op::Rot => broken(),
-            Op::Luma => {
-                let r = self.asm.f32c(0.2126);
-                let g = self.asm.f32c(0.7152);
-                let b = self.asm.f32c(0.0722);
-                let f3 = self.asm.ty(Kind::F3);
-                let weights = self.asm.constant(OP_CONSTANT_COMPOSITE, f3, &[r, g, b]);
-                Ok(self.asm.op(OP_DOT, ty, &[v[0], weights]))
-            }
-            Op::Ctor => Ok(self.asm.op(OP_COMPOSITE_CONSTRUCT, ty, v)),
-            Op::Splat => Ok(self.splat(v[0], ret)),
-            Op::ToF1 => Ok(self.to_f1(from, v[0])),
-            Op::ToI1 => Ok(self.to_i1(from, v[0])),
-            Op::ToB1 => Ok(self.to_b1(from, v[0])),
-            Op::Same => Ok(v[0]),
-        }
-    }
-
-    fn sat(&mut self, kind: Kind, x: Id) -> Id {
-        let ty = self.asm.ty(kind);
-        let zero = self.asm.f32c(0.0);
-        let one = self.asm.f32c(1.0);
-        let lo = self.splat(zero, kind);
-        let hi = self.splat(one, kind);
-        self.asm.ext(GL_NCLAMP, ty, &[x, lo, hi])
-    }
-
-    /// Hermite step. GLSL.std.450's own is undefined if the edges are equal or in falling order.
-    fn smooth_step(&mut self, kind: Kind, e0: Id, e1: Id, x: Id) -> Id {
-        let ty = self.asm.ty(kind);
-        let past = self.asm.op(OP_F_SUB, ty, &[x, e0]);
-        let span = self.asm.op(OP_F_SUB, ty, &[e1, e0]);
-        let ratio = self.asm.op(OP_F_DIV, ty, &[past, span]);
-        let t = self.sat(kind, ratio);
-        let two = self.asm.f32c(2.0);
-        let three = self.asm.f32c(3.0);
-        let two = self.splat(two, kind);
-        let three = self.splat(three, kind);
-        let twice = self.asm.op(OP_F_MUL, ty, &[two, t]);
-        let rest = self.asm.op(OP_F_SUB, ty, &[three, twice]);
-        let square = self.asm.op(OP_F_MUL, ty, &[t, t]);
-        self.asm.op(OP_F_MUL, ty, &[square, rest])
-    }
-
-    fn rot(&mut self, v: Id, angle: Id) -> Id {
-        let f1 = self.asm.ty(Kind::F1);
-        let f2 = self.asm.ty(Kind::F2);
-        let c = self.asm.ext(GL_COS, f1, &[angle]);
-        let s = self.asm.ext(GL_SIN, f1, &[angle]);
-        let x = self.asm.op(OP_COMPOSITE_EXTRACT, f1, &[v, 0]);
-        let y = self.asm.op(OP_COMPOSITE_EXTRACT, f1, &[v, 1]);
-        let xc = self.asm.op(OP_F_MUL, f1, &[x, c]);
-        let ys = self.asm.op(OP_F_MUL, f1, &[y, s]);
-        let xs = self.asm.op(OP_F_MUL, f1, &[x, s]);
-        let yc = self.asm.op(OP_F_MUL, f1, &[y, c]);
-        let a = self.asm.op(OP_F_SUB, f1, &[xc, ys]);
-        let b = self.asm.op(OP_F_ADD, f1, &[xs, yc]);
-        self.asm.op(OP_COMPOSITE_CONSTRUCT, f2, &[a, b])
-    }
-
-    fn to_f1(&mut self, from: Kind, x: Id) -> Id {
-        if from != Kind::B1 {
-            return self.convert(x, from, Kind::F1);
-        }
-        let f1 = self.asm.ty(Kind::F1);
-        let one = self.asm.f32c(1.0);
-        let zero = self.asm.f32c(0.0);
-        self.asm.op(OP_SELECT, f1, &[x, one, zero])
-    }
-
-    /// Rounds towards 0. What is out of range goes to the nearest `f1` that fits, since the conversion alone is undefined.
-    fn to_i1(&mut self, from: Kind, x: Id) -> Id {
-        let i1 = self.asm.ty(Kind::I1);
-        if from == Kind::B1 {
-            let one = self.asm.i32c(1);
-            let zero = self.asm.i32c(0);
-            return self.asm.op(OP_SELECT, i1, &[x, one, zero]);
-        }
-        let f1 = self.asm.ty(Kind::F1);
-        let lo = self.asm.f32c(-2147483648.0);
-        let hi = self.asm.f32c(2147483520.0);
-        let fits = self.asm.ext(GL_NCLAMP, f1, &[x, lo, hi]);
-        self.asm.op(OP_CONVERT_F_TO_S, i1, &[fits])
-    }
-
-    fn to_b1(&mut self, from: Kind, x: Id) -> Id {
-        let b1 = self.asm.ty(Kind::B1);
-        if from == Kind::I1 {
-            let zero = self.asm.i32c(0);
-            return self.asm.op(OP_I_NOT_EQUAL, b1, &[x, zero]);
-        }
-        let zero = self.asm.f32c(0.0);
-        self.asm.op(OP_F_UNORD_NOT_EQUAL, b1, &[x, zero])
-    }
-}
-
-/// The instruction for `op` on two values of kind `at`, and whether it gives a `b1`.
-fn opcode(op: BinOp, at: Kind) -> (u32, bool) {
-    let is_int = at == Kind::I1;
-    match op {
-        BinOp::Add => (if is_int { OP_I_ADD } else { OP_F_ADD }, false),
-        BinOp::Sub => (if is_int { OP_I_SUB } else { OP_F_SUB }, false),
-        BinOp::Mul => (if is_int { OP_I_MUL } else { OP_F_MUL }, false),
-        BinOp::Div => (OP_F_DIV, false),
-        BinOp::IntDiv => (OP_S_DIV, false),
-        BinOp::Mod => (OP_F_MOD, false),
-        BinOp::Eq if at == Kind::B1 => (OP_LOGICAL_EQUAL, true),
-        BinOp::Ne if at == Kind::B1 => (OP_LOGICAL_NOT_EQUAL, true),
-        BinOp::Eq => (if is_int { OP_I_EQUAL } else { OP_F_ORD_EQUAL }, true),
-        BinOp::Ne => (if is_int { OP_I_NOT_EQUAL } else { OP_F_UNORD_NOT_EQUAL }, true),
-        BinOp::Lt => (if is_int { OP_S_LESS_THAN } else { OP_F_ORD_LESS_THAN }, true),
-        BinOp::Le => (if is_int { OP_S_LESS_THAN_EQUAL } else { OP_F_ORD_LESS_THAN_EQUAL }, true),
-        BinOp::Gt => (if is_int { OP_S_GREATER_THAN } else { OP_F_ORD_GREATER_THAN }, true),
-        BinOp::Ge => (if is_int { OP_S_GREATER_THAN_EQUAL } else { OP_F_ORD_GREATER_THAN_EQUAL }, true),
-        BinOp::And => (OP_LOGICAL_AND, true),
-        BinOp::Or => (OP_LOGICAL_OR, true),
     }
 }

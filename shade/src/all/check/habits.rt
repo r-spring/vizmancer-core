@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Advice about names that don't exist: what GLSL calls the thing, or a name that looks alike.
+
+use super::super::ast::{Ast, Item};
+use super::super::builtin;
+use super::{scope, State, What};
+
+/// Functions of other shading languages.
+fn function_habit(name: &str) -> Option<&'static str> {
+    let text = match name {
+        "lerp" => "GLSL calls it `mix(a, b, t)`",
+        "saturate" => "Use `clamp(x, 0.0, 1.0)`",
+        "frac" => "GLSL calls it `fract(x)`",
+        "fmod" => "GLSL calls it `mod(x, y)`",
+        "tex2D" | "tex2Dbias" => "GLSL calls it `texture(image, uv)`",
+        "tex2Dlod" => "GLSL calls it `textureLod(image, uv, level)`",
+        "tex2Dproj" => "GLSL calls it `textureProj(image, p)`",
+        "atan2" => "GLSL calls it `atan(y, x)`",
+        "ddx" => "GLSL calls it `dFdx(x)`",
+        "ddy" => "GLSL calls it `dFdy(x)`",
+        "mul" => "Use `*`, as in `matrix * vector`",
+        "rsqrt" | "rsq" => "GLSL calls it `inversesqrt(x)`",
+        "rcp" => "Use `1.0 / x`",
+        "log10" => "Use `log(x) / log(10.0)`",
+        "clip" => "Use `if (x < 0.0) discard;`",
+        "sincos" => "Use `sin(x)` and `cos(x)`",
+        "mad" => "Use `a * b + c`",
+        "asfloat" => "Use `intBitsToFloat(x)` or `uintBitsToFloat(x)`",
+        "asint" => "GLSL calls it `floatBitsToInt(x)`",
+        "asuint" => "GLSL calls it `floatBitsToUint(x)`",
+        "countbits" => "GLSL calls it `bitCount(x)`",
+        "reversebits" => "GLSL calls it `bitfieldReverse(x)`",
+        "fabs" => "GLSL calls it `abs(x)`",
+        "fmin" => "GLSL calls it `min(x, y)`",
+        "fmax" => "GLSL calls it `max(x, y)`",
+        "powf" => "GLSL calls it `pow(x, y)`",
+        "sqr" | "square" => "Use `x * x`",
+        "print" | "printf" => "A shader can't print. Show the value as a color",
+        "random" | "rand" | "noise" => "GLSL has none, so write one or paste it above its first use",
+        "textureCube" | "texture1D" | "texture3D" | "texture2DRect" | "shadow2D" => {
+            "Only `sampler2D` images are supported. Use `texture(image, uv)`"
+        }
+        "texture2DLodEXT" | "texture2DGradEXT" => "Use `textureLod(image, uv, level)`",
+        "ftransform" => "It belongs to vertex shaders, and this is a fragment shader",
+        _ => return None,
+    };
+    Some(text)
+}
+
+/// The type that GLSL has for one such as `float3`, `half4` or `float3x3`.
+fn type_habit(name: &str) -> Option<String> {
+    let kinds = [("float", ""), ("half", ""), ("fixed", ""), ("int", "i"), ("uint", "u"), ("bool", "b")];
+    for (word, letter) in kinds {
+        let rest = match name.strip_prefix(word) {
+            Some(rest) => rest,
+            None => continue,
+        };
+        match rest {
+            "2" | "3" | "4" => return Some(format!("{}vec{}", letter, rest)),
+            "" => {
+                if word == "half" || word == "fixed" {
+                    return Some("float".to_string());
+                }
+            }
+            "2x2" | "3x3" | "4x4" => {
+                if letter.is_empty() {
+                    // Both numbers are one digit.
+                    let size = if rest == "2x2" { "2" } else if rest == "3x3" { "3" } else { "4" };
+                    return Some(format!("mat{}", size));
+                }
+            }
+            "1" => return Some(if word == "half" || word == "fixed" { "float".to_string() } else { word.to_string() }),
+            _ => {}
+        }
+    }
+    match name {
+        "vec1" | "real" | "scalar" => Some("float".to_string()),
+        "vector" => Some("vec4".to_string()),
+        "matrix" => Some("mat4".to_string()),
+        "boolean" => Some("bool".to_string()),
+        "integer" | "short" | "long" => Some("int".to_string()),
+        "unsigned" => Some("uint".to_string()),
+        "Texture2D" | "sampler" | "texture2D" | "samplerExternalOES" => Some("sampler2D".to_string()),
+        _ => None,
+    }
+}
+
+/// Types of GLSL that are not supported.
+fn refused_type(name: &str) -> Option<String> {
+    if name == "double" {
+        return Some("`double` is not supported. Use `float`".to_string());
+    }
+    if name.starts_with("dvec") || name.starts_with("dmat") {
+        return Some(format!("`{}` is not supported. Use the same type without the `d`", name));
+    }
+    if name.starts_with("sampler") || name.starts_with("isampler") || name.starts_with("usampler") {
+        return Some(format!("`{}` is not supported. Images come in as `uniform sampler2D name;`", name));
+    }
+    if name.starts_with("image") || name.starts_with("iimage") || name.starts_with("uimage") || name == "atomic_uint" {
+        return Some(format!("`{}` is not supported. A shader reads images as `uniform sampler2D name;`", name));
+    }
+    None
+}
+
+pub fn unknown_type(ast: &Ast, st: &State, name: &str) -> String {
+    if let Some(t) = type_habit(name) {
+        return format!("unknown type `{}`. GLSL calls it `{}`", name, t);
+    }
+    if let Some(text) = refused_type(name) {
+        return text;
+    }
+    if comes_later(ast, name) {
+        return format!("the type `{}` is declared further down. Move its `struct` above this line", name);
+    }
+    let mut near = Near::new(name);
+    for word in type_names() {
+        near.offer(word);
+    }
+    for e in &st.names {
+        if let What::Struct(_) = e.what {
+            near.offer(e.name.as_str());
+        }
+    }
+    near.message(format!("unknown type `{}`", name), "Declare it above with `struct`")
+}
+
+pub fn unknown_function(ast: &Ast, st: &State, name: &str) -> String {
+    let intro = format!("unknown function `{}`", name);
+    if let Some(text) = function_habit(name) {
+        // One that the shader has further down is the one that is meant.
+        if !comes_later(ast, name) {
+            return format!("{}. {}", intro, text);
+        }
+    }
+    if let Some(t) = type_habit(name) {
+        return format!("{}. GLSL calls this type `{}`", intro, t);
+    }
+    if let Some(text) = refused_type(name) {
+        return text;
+    }
+    if comes_later(ast, name) {
+        return format!("`{}` is defined further down. Move it above this function, or declare it first", name);
+    }
+    let mut near = Near::new(name);
+    for word in library_names() {
+        near.offer(word);
+    }
+    for word in type_names() {
+        near.offer(word);
+    }
+    for e in &st.names {
+        match e.what {
+            What::Funcs(_) | What::Struct(_) => near.offer(e.name.as_str()),
+            What::Var(_) => {}
+        }
+    }
+    near.message(intro, "Define it above this line")
+}
+
+pub fn unknown_name(ast: &Ast, st: &State, name: &str) -> String {
+    let intro = format!("unknown name `{}`", name);
+    if name == "gl_FragData" {
+        return "`gl_FragData` needs an index: write to `gl_FragData[0]`".to_string();
+    }
+    if name.starts_with("gl_") {
+        return gl_name(name);
+    }
+    if builtin::is_builtin(name) {
+        return format!("`{}` is a function. Call it with `{}(..)`", name, name);
+    }
+    if comes_later(ast, name) {
+        return format!("`{}` is declared further down. Move its declaration above this line", name);
+    }
+    for e in &st.ended {
+        if e.as_str() == name {
+            let msg = "exists only inside the `{ }` or the loop that declares it. Declare it before that";
+            return format!("`{}` {}", name, msg);
+        }
+    }
+    match name {
+        "PI" | "M_PI" | "pi" => return format!("{}. Add `#define {} 3.14159265` at the top", intro, name),
+        "TAU" | "TWO_PI" | "PI2" | "tau" => return format!("{}. Add `#define {} 6.28318531` at the top", intro, name),
+        "NULL" | "null" | "nil" => return format!("{}. GLSL has no such value", intro),
+        "True" | "TRUE" | "yes" => return format!("{}. GLSL writes `true`", intro),
+        "False" | "FALSE" | "no" => return format!("{}. GLSL writes `false`", intro),
+        _ => {}
+    }
+    let mut near = Near::new(name);
+    for e in &st.names {
+        if let What::Var(_) = e.what {
+            near.offer(e.name.as_str());
+        }
+    }
+    if near.best.is_some() {
+        return near.message(intro, "");
+    }
+    let low = lower(name.as_bytes());
+    if holds(&low, b"time") {
+        return format!("{}. The host gives the seconds as `time`", intro);
+    }
+    if holds(&low, b"resolution") || holds(&low, b"screensize") {
+        return format!("{}. The host gives the size in pixels as `res`", intro);
+    }
+    if holds(&low, b"frame") {
+        return format!("{}. The host gives the number of the frame as `frame`", intro);
+    }
+    if holds(&low, b"texcoord") || holds(&low, b"mouse") {
+        let ty = if holds(&low, b"mouse") { "uniform" } else { "in" };
+        return format!("{}. Declare it at the top: `{} vec2 {};`", intro, ty, name);
+    }
+    format!("{}. Declare it first, for example `float {} = 0.0;`", intro, name)
+}
+
+fn gl_name(name: &str) -> String {
+    match name {
+        "gl_FragDepth" => "`gl_FragDepth` is not supported, because images have no depth. Remove the line".to_string(),
+        "gl_FrontFacing" | "gl_PointCoord" | "gl_PrimitiveID" | "gl_SampleID" => {
+            format!("`{}` is not supported, because the shader covers the whole image. For the position use `uv`", name)
+        }
+        "gl_TexCoord" => "`gl_TexCoord` is not supported. Use `uv`, which goes from 0 to 1".to_string(),
+        "gl_Position" | "gl_Vertex" | "gl_MultiTexCoord0" | "gl_ModelViewProjectionMatrix" => {
+            format!("`{}` belongs to vertex shaders, and this is a fragment shader", name)
+        }
+        _ => format!("`{}` is not supported. There are `gl_FragCoord` and `gl_FragColor`", name),
+    }
+}
+
+/// Does the shader declare it at the top level at all? It is asked only for names that are not known yet.
+fn comes_later(ast: &Ast, name: &str) -> bool {
+    for item in &ast.items {
+        match item {
+            Item::Var(d) => {
+                for v in &d.names {
+                    if v.name.as_str() == name {
+                        return true;
+                    }
+                }
+            }
+            Item::Struct(i) => {
+                if let Some(s) = ast.structs.get(*i) {
+                    if s.name.as_str() == name {
+                        return true;
+                    }
+                }
+            }
+            Item::Func(i) => {
+                if let Some(f) = ast.funcs.get(*i) {
+                    if f.name.as_str() == name {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn type_names() -> Vec<&'static str> {
+    vec![
+        "float", "int", "uint", "bool", "vec2", "vec3", "vec4", "ivec2", "ivec3", "ivec4", "uvec2", "uvec3", "uvec4",
+        "bvec2", "bvec3", "bvec4", "mat2", "mat3", "mat4", "sampler2D", "void",
+    ]
+}
+
+fn library_names() -> Vec<&'static str> {
+    vec![
+        "radians", "degrees", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh",
+        "atanh", "pow", "exp", "log", "exp2", "log2", "sqrt", "inversesqrt", "abs", "sign", "floor", "trunc", "round",
+        "roundEven", "ceil", "fract", "mod", "min", "max", "clamp", "mix", "step", "smoothstep", "isnan", "isinf",
+        "fma", "modf", "ldexp", "frexp", "floatBitsToInt", "floatBitsToUint", "intBitsToFloat", "uintBitsToFloat",
+        "length", "distance", "dot", "cross", "normalize", "faceforward", "reflect", "refract", "matrixCompMult",
+        "outerProduct", "transpose", "determinant", "inverse", "lessThan", "lessThanEqual", "greaterThan",
+        "greaterThanEqual", "equal", "notEqual", "any", "all", "not", "bitCount", "bitfieldReverse",
+        "bitfieldExtract", "bitfieldInsert", "findLSB", "findMSB", "dFdx", "dFdy", "fwidth", "texture", "textureLod",
+        "textureGrad", "textureOffset", "texelFetch", "textureSize", "textureProj", "texture2D",
+    ]
+}
+
+/// Longest name that is compared.
+const MAX_NAME: usize = 40;
+
+/// Finds the offered name that takes the fewest edits.
+struct Near {
+    name: Vec<u8>,
+    best: Option<String>,
+    edits: usize,
+}
+
+impl Near {
+    fn new(name: &str) -> Near {
+        let bytes = name.as_bytes();
+        let edits = if bytes.len() < 3 { 1 } else if bytes.len() < 7 { 2 } else { 3 };
+        // A name is near if it takes fewer edits than this.
+        Near { name: lower(bytes), best: None, edits: edits + 1 }
+    }
+
+    fn offer(&mut self, other: &str) {
+        let b = lower(other.as_bytes());
+        if self.name.len() > MAX_NAME || b.len() > MAX_NAME || b.is_empty() {
+            return;
+        }
+        let n = distance(&self.name, &b);
+        // Replacing most of a short name is no resemblance.
+        if n < self.edits && 2 * n < self.name.len() + 1 && 2 * n < b.len() + 1 {
+            self.edits = n;
+            self.best = Some(other.to_string());
+        }
+    }
+
+    fn message(&self, intro: String, otherwise: &str) -> String {
+        match &self.best {
+            Some(name) => format!("{}. Did you mean `{}`?", intro, name),
+            None => format!("{}. {}", intro, otherwise),
+        }
+    }
+}
+
+fn lower(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for b in text {
+        out.push(if *b >= b'A' && *b <= b'Z' { *b + 32 } else { *b });
+    }
+    out
+}
+
+fn holds(text: &Vec<u8>, word: &[u8]) -> bool {
+    let mut start = 0;
+    while start + word.len() <= text.len() {
+        let mut same = true;
+        for i in 0..word.len() {
+            same = same && text[start + i] == word[i];
+        }
+        if same {
+            return true;
+        }
+        start += 1;
+    }
+    false
+}
+
+/// How many letters to add, remove or change, where swapping two neighbors is one change.
+fn distance(a: &Vec<u8>, b: &Vec<u8>) -> usize {
+    let mut before: Vec<usize> = Vec::new();
+    let mut row: Vec<usize> = Vec::new();
+    for j in 0..b.len() + 1 {
+        row.push(j);
+        before.push(j);
+    }
+    for i in 1..a.len() + 1 {
+        let mut next: Vec<usize> = vec![i];
+        for j in 1..b.len() + 1 {
+            let change = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            let mut n = row[j - 1] + change;
+            if row[j] + 1 < n {
+                n = row[j] + 1;
+            }
+            if next[j - 1] + 1 < n {
+                n = next[j - 1] + 1;
+            }
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] && before[j - 2] + 1 < n {
+                n = before[j - 2] + 1;
+            }
+            next.push(n);
+        }
+        before = row;
+        row = next;
+    }
+    row[b.len()]
+}
+
+/// Advice for a shader without `main`.
+pub fn no_main(st: &State) -> String {
+    if let Some(What::Funcs(_)) = scope::lookup(st, "mainImage") {
+        let color = match &st.output {
+            Some(name) => name.as_str(),
+            None => "gl_FragColor",
+        };
+        let call = format!("void main() {{ mainImage({}, gl_FragCoord.xy); }}", color);
+        return format!("this shader has `mainImage` but no `void main()`. Add at the end: `{}`", call);
+    }
+    let out = match &st.output {
+        Some(name) => format!("Add `void main() {{ {} = vec4(1.0); }}`", name),
+        None => "Add `out vec4 color;` and `void main() { color = vec4(1.0); }`".to_string(),
+    };
+    format!("this shader has no `void main()`, where it starts. {}", out)
+}

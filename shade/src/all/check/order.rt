@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Puts callees before callers, and refuses recursion, calls of functions without a body and a missing `main`.
+
+use super::super::ast::{fail, Ast};
+use super::super::ir::{Func, Ir, Kind};
+use super::super::Diag;
+use super::{habits, scope, State, What};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mark {
+    New,
+    /// On the path that is being followed.
+    Open,
+    Done,
+}
+
+struct Walk {
+    marks: Vec<Mark>,
+    /// Functions in order, callees first.
+    order: Vec<usize>,
+}
+
+pub fn finish(ast: &Ast, st: State) -> Result<Ir, Diag> {
+    let main = match find_main(&st) {
+        Some(main) => main,
+        None => return fail(ast.end, habits::no_main(&st)),
+    };
+    let mut walk = Walk { marks: vec![Mark::New; st.funcs.len()], order: Vec::new() };
+    // First what runs, which is `main` and the initializers of globals.
+    visit(&st, &mut walk, 0)?;
+    visit(&st, &mut walk, main)?;
+    let used = walk.order.len();
+    for f in 1..st.funcs.len() {
+        visit(&st, &mut walk, f)?;
+    }
+    Ok(assemble(st, &walk.order, used, main))
+}
+
+fn find_main(st: &State) -> Option<usize> {
+    let group = match scope::lookup(st, "main") {
+        Some(What::Funcs(g)) => g,
+        _ => return None,
+    };
+    let f = st.groups.get(group)?.get(0)?;
+    if st.funcs[*f].body.is_some() {
+        Some(*f)
+    } else {
+        None
+    }
+}
+
+/// Adds `from` and all that it calls. It keeps its path in a list, since that can be long.
+fn visit(st: &State, walk: &mut Walk, from: usize) -> Result<(), Diag> {
+    if walk.marks[from] != Mark::New {
+        return Ok(());
+    }
+    walk.marks[from] = Mark::Open;
+    // Functions on the way, each with the number of its calls that were followed.
+    let mut path: Vec<(usize, usize)> = vec![(from, 0)];
+    while let Some((f, next)) = path.pop() {
+        if next >= st.funcs[f].calls.len() {
+            walk.marks[f] = Mark::Done;
+            walk.order.push(f);
+            continue;
+        }
+        path.push((f, next + 1));
+        let (to, at) = st.funcs[f].calls[next];
+        if st.funcs[to].body.is_none() {
+            let msg = format!("`{}` is declared, but nothing defines what it does. Add its body in `{{ }}`", st.funcs[to].name);
+            return fail(at, msg);
+        }
+        match walk.marks[to] {
+            Mark::New => {
+                walk.marks[to] = Mark::Open;
+                path.push((to, 0));
+            }
+            Mark::Open => return fail(at, cycle(st, &path, to)),
+            Mark::Done => {}
+        }
+    }
+    Ok(())
+}
+
+/// Names the functions that call each other, from `to` to the end of the path.
+fn cycle(st: &State, path: &Vec<(usize, usize)>, to: usize) -> String {
+    let mut text = String::new();
+    let mut inside = false;
+    let mut count = 0;
+    for p in path {
+        inside = inside || p.0 == to;
+        if !inside {
+            continue;
+        }
+        count += 1;
+        if count <= 8 {
+            text.push_str(format!("`{}` calls ", st.funcs[p.0].name).as_str());
+        } else if count == 9 {
+            text.push_str("others that call ");
+        }
+    }
+    let first = st.funcs[to].name.as_str();
+    if count == 1 {
+        return format!("`{}` calls itself, but shaders can't do that. Use a loop", first);
+    }
+    format!("these functions call each other in a circle, but shaders can't do that: {}`{}`. Use a loop", text, first)
+}
+
+/// Builds the function list from the first `used` of `order`, and turns calls into indices in it.
+fn assemble(st: State, order: &Vec<usize>, used: usize, main: usize) -> Ir {
+    let mut index: Vec<usize> = vec![0; st.funcs.len()];
+    let mut funcs = Vec::new();
+    let mut main_body = 0;
+    for i in 0..used {
+        let f = &st.funcs[order[i]];
+        let body = match f.body {
+            Some(body) => body,
+            None => continue,
+        };
+        if order[i] == main {
+            main_body = body;
+            continue;
+        }
+        index[order[i]] = funcs.len();
+        funcs.push(Func { name: f.name.clone(), ret: f.ret, params: f.vars.clone(), body });
+    }
+    let mut ir = st.ir;
+    for e in &mut ir.exprs {
+        if let Kind::Call(f, _) = &mut e.kind {
+            // Those in functions that are dropped lead nowhere, and nothing reaches them.
+            *f = index[*f];
+        }
+    }
+    ir.funcs = funcs;
+    ir.main = main_body;
+    ir
+}
