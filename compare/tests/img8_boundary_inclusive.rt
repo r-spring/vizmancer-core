@@ -1,0 +1,18 @@
+#![dialect(Rust)]
+// compare test: img8_boundary_inclusive. exit 0 = pass, else number of the failed check (100 = unexpected Err).
+
+use compare::{img8, Tol, Report};
+
+fn main() -> u8 {
+    let a = [10u8, 10, 10, 10];
+    let b = [10u8, 8, 10, 10];
+    let two = Tol { abs: 2.0, frac_bad: 0.0 };
+    match img8(&a, &b, 1, 1, two) {
+        Ok(r) => {
+            if !r.ok { return 1; }
+            if r.bad != 0 { return 2; }
+            0
+        }
+        Err(_) => 100,
+    }
+}

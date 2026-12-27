@@ -1,0 +1,24 @@
+#![dialect(Rust)]
+// compare test: img8_bad_tolerance. exit 0 = pass, else number of the failed check (100 = unexpected Err).
+
+use compare::{img8, Tol, Fail};
+
+fn main() -> u8 {
+    let a = [0u8, 0, 0, 0];
+    let neg = Tol { abs: -1.0, frac_bad: 0.0 };
+    let big = Tol { abs: 0.0, frac_bad: 1.5 };
+    let nan = Tol { abs: f32::NAN, frac_bad: 0.0 };
+    match img8(&a, &a, 1, 1, neg) {
+        Ok(_) => return 1,
+        Err(e) => { if e.code != 2 { return 2; } }
+    }
+    match img8(&a, &a, 1, 1, big) {
+        Ok(_) => return 3,
+        Err(e) => { if e.code != 2 { return 4; } }
+    }
+    match img8(&a, &a, 1, 1, nan) {
+        Ok(_) => return 5,
+        Err(e) => { if e.code != 2 { return 6; } }
+    }
+    0
+}

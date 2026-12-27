@@ -1,0 +1,21 @@
+#![dialect(Rust)]
+// compare test: pcm_nan_is_bad. exit 0 = pass, else number of the failed check (100 = unexpected Err).
+
+use compare::{pcm, Tol, Report};
+
+fn main() -> u8 {
+    let a = [0.0f32, f32::NAN];
+    let b = [0.0f32, 0.0];
+    let two = Tol { abs: 2.0, frac_bad: 0.0 };
+    match pcm(&a, &b, 1, two) {
+        Ok(r) => {
+            if r.ok { return 1; }
+            if r.bad != 1 { return 2; }
+            match r.first_bad { Some(i) => { if i != 1 { return 3; } } None => return 4 }
+            if r.max_diff != f32::INFINITY { return 5; }
+            if r.mean_diff != f32::INFINITY { return 6; }
+            0
+        }
+        Err(_) => 100,
+    }
+}
