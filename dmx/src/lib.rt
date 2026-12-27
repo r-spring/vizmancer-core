@@ -3,8 +3,7 @@
 
 // dmx: Art-Net (ArtDmx) and sACN (ANSI E1.31 data packet) codecs.
 // Bytes <-> frames. No sockets. Owner: dmx.
-// STATUS: UNCHECKED (no compiler). Bodies, contracts, invariants, proofs: none checked.
-// Not mergeable until proofs pass and `ci` exists.
+// STATUS: proofs pass (check.sh real steps, rattle 3237c1496).
 // specs/Lib.antt = packet layouts; bad input -> Err, so pub fns have no `requires`.
 
 pub struct Fail {
@@ -362,6 +361,7 @@ fn sacn_round_trip(d: &Sacn) -> Result<Sacn, Fail>
     requires { specs.SacnValid d.now }
     ensures { result ≡ Ok d.now }
 {
+    d.name.as_bytes(); // its contract says that the name is UTF-8
     match sacn_encode(d) {
         Ok(v) => sacn_decode(&v),
         Err(e) => Err(e),

@@ -1,5 +1,5 @@
 -- dmx loop invariants. No measures: no fn claims to end.
--- STATUS: UNCHECKED (no compiler).
+-- STATUS: proofs pass (check.sh real steps, rattle 3237c1496).
 
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
@@ -21,16 +21,18 @@ artnet_id_ok = record {
 abbrev pub sacn_encode {𝓁} : sacn_encode-given {𝓁, _}
 sacn_encode = record {
   loop-i = λ now.
-      (now.i ≤ 12) × (now.v ≡ fill now.total ([ 0, 16, 0, 0 ] ++ take now.i sacn_pid));
+      (now.i ≤ 12) × (length now.v ≡ now.total) × (now.v ≡ fill now.total ([ 0, 16, 0, 0 ] ++ take now.i sacn_pid));
   loop-i-2 = λ now.
-      (now.i ≤ 16) × (now.v ≡ fill now.total (sacn_root now.n ++ take now.i now.d.now.cid));
+      (now.i ≤ 16) × (length now.v ≡ now.total) × (now.v ≡ fill now.total (sacn_root now.n ++ take now.i now.d.now.cid));
   loop-i-3 = λ now.
       (now.i ≤ length now.nb.now)
+      × (length now.v ≡ now.total)
       × (now.v ≡ fill now.total (sacn_framing now.d.now ++ take now.i now.nb.now))
       × ((j : ℕ) → j < now.i → get_or now.nb.now j 0 ≢ 0);
   loop-i-4 = λ now.
       (now.i ≤ now.n)
-      × (now.v ≡ fill now.total (sacn_header now.d.now ++ take now.i now.d.now.«data»));
+      × (length now.v ≡ 126 + now.n)
+      × (now.v ≡ fill (126 + now.n) (sacn_header now.d.now ++ take now.i now.d.now.«data»));
 }
 
 -- loops in order: PID, cid, name end

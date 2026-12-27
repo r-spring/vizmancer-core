@@ -1,5 +1,5 @@
 -- dmx lemmas: writing a zeroed buffer from front to back (sacn_encode).
--- STATUS: UNCHECKED (no compiler).
+-- STATUS: proofs pass (check.sh real steps, rattle 3237c1496).
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.dmx.specs use fill
@@ -8,11 +8,11 @@ from native.List use
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
-zeros_none : replicate 0 0 ≡ []
+zeros_none : replicate {A = ℕ} 0 0 ≡ []
 unfolding replicate
 zeros_none = refl
 
-zeros_next : (k : ℕ) → replicate (suc k) 0 ≡ 0 ∷ replicate k 0
+zeros_next : (k : ℕ) → replicate {A = ℕ} (suc k) 0 ≡ 0 ∷ replicate k 0
 unfolding replicate
 zeros_next k = refl
 
@@ -59,7 +59,27 @@ unfolding fill
 fill_pad total p k h =
     let left = total - length (p ++ replicate k 0) in
     let sizes : k + left ≡ total - length p =
-      omega (h, length-append p (replicate k 0), length-replicate k 0) in
+      omega (h, length-append p (replicate k 0), length-replicate {A = ℕ} k 0) in
     append_assoc p (replicate k 0) (replicate left 0)
     ∙ ap (λ r. p ++ r) (replicate-append-replicate k left 0)
     ∙ ap (λ m. p ++ replicate m 0) sizes
+
+-- A run of writes, one byte at a time.
+abbrev pub write_all : List ℕ → ℕ → List ℕ → List ℕ
+write_all v i [] = v
+write_all v i (x ∷ rest) = write_all (set v i x) (suc i) rest
+
+pub fill_run : (total : ℕ) (p : List ℕ) (i : ℕ) (xs : List ℕ)
+    → i ≡ length p
+    → i + length xs ≤ total
+    → write_all (fill total p) i xs ≡ fill total (p ++ xs)
+fill_run total p i [] _ _ = ap (fill total) (sym (append-nil p))
+fill_run total p i (x ∷ rest) e h =
+    ap (λ v. write_all v (suc i) rest) (fill_next total p i x e (omega only h))
+    ∙ fill_run total (p ++ [ x ]) (suc i) rest (omega only (e, length-append p [ x ])) (omega only h)
+    ∙ ap (fill total) (append_assoc p [ x ] rest)
+
+pub fill_length : (total : ℕ) (p : List ℕ) → length p ≤ total → length (fill total p) ≡ total
+unfolding fill
+fill_length total p h =
+    omega (h, length-append p (replicate (total - length p) 0), length-replicate {A = ℕ} (total - length p) 0)

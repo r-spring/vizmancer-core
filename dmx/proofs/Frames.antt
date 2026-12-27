@@ -1,14 +1,14 @@
 -- dmx lemmas: decoding a packet gives its frame back; names end at the first zero.
--- STATUS: UNCHECKED (no compiler).
+-- STATUS: proofs pass (check.sh real steps, rattle 3237c1496).
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Text.Utf8 use IsUtf8
 from Rattle.dmx.specs use
     ArtDecodes, ArtFrame, ArtValid, NoZero, SacnDecodes, SacnFrame, SacnValid, art_fields,
-    art_packet, be16, be32, flen, sacn_fields, sacn_framing, sacn_header, sacn_name, sacn_named,
+    art_packet, be16, be32, flen, sacn_fields, sacn_framed, sacn_framing, sacn_header, sacn_name, sacn_named,
     sacn_packet, sacn_pid, sacn_root, two, until_zero
 from Rattle.dmx.types use ArtDmx, Sacn
-from RattleGenerated.Prelude use Err, Ok, Result
+from RattleGenerated.Prelude use Err, Ok, Result, min
 from native.List use
     drop, drop-take, drop_left, elements, get_or, get_or-drop, get_or-take, length, length-append,
     length-drop, length-replicate, length-take, lengths, replicate, take, take-take, take_left,
@@ -108,7 +108,7 @@ art_packet_frame d (_, least, most, even) =
       ap (λ m. m % 2) count ∙ even, omega count)
 
 pub art_packet_fields : (d : ArtDmx) → ArtValid d → art_fields (art_packet d) ≡ d
-art_packet_fields d (small, _) =
+art_packet_fields d (small, _, _, _) =
     let same : d.universe % 256 + d.universe / 256 % 128 * 256 ≡ d.universe = omega small in
     ap
       (λ u. record {
@@ -126,6 +126,16 @@ art_comes_back d (Ok e) valid (_, is) = ap Ok (is ∙ art_packet_fields d valid)
 art_comes_back d (Err _) valid refused = absurd (refused (art_packet_frame d valid))
 
 -- ---- sACN
+
+-- Where the fixed parts end, for the encoder.
+pub named_length : (d : Sacn) → length d.cid ≡ 16 → length d.name ≤ 63 → length (sacn_named d) ≡ 108
+named_length d sixteen short =
+    omega (sixteen, short, length-append (sacn_framing d ++ d.name) (replicate (64 - length d.name) 0),
+      length-append (sacn_framing d) d.name, length-replicate {A = ℕ} (64 - length d.name) 0,
+      framing_length d sixteen)
+  where
+    framing_length : (d : Sacn) → length d.cid ≡ 16 → length (sacn_framing d) ≡ 44
+    framing_length d sixteen = grind (length-append, sixteen)
 
 -- `cid` is a [u8; 16] and `name` a String, which the types say and a bare `Sacn` value doesn't.
 mod _ (d : Sacn) (valid : SacnValid d) (sixteen : length d.cid ≡ 16) (text : IsUtf8 d.name) where
@@ -172,7 +182,7 @@ mod _ (d : Sacn) (valid : SacnValid d) (sixteen : length d.cid ≡ 16) (text : I
   unfolding pad
   long_field =
       omega (valid.3, length-append d.name (replicate (64 - length d.name) 0),
-        length-replicate (64 - length d.name) 0)
+        length-replicate {A = ℕ} (64 - length d.name) 0)
 
   long_108 : length (sacn_named d) ≡ 108
   long_108 = grind (length-append, length-replicate, sixteen, valid.3)
@@ -254,3 +264,8 @@ sacn_comes_back d (Ok e) valid sixteen text (_, is) =
     ap Ok (is ∙ sacn_packet_fields d valid sixteen text)
 sacn_comes_back d (Err _) valid sixteen text refused =
     absurd (refused (sacn_packet_frame d valid sixteen text))
+
+pub framed_length : (d : Sacn) → length (sacn_named d) ≡ 108 → length (sacn_framed d) ≡ 115
+framed_length d named =
+    omega (named, length-append (sacn_named d)
+      [ d.priority, 0, 0, d.sequence, d.options, d.universe / 256, d.universe % 256 ])
