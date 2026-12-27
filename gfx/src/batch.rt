@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// One open command batch and what it holds. Source: public Vulkan 1.3 specification.
+use std::rc::Rc;
+
+use crate::dev::{Dev, HostBuf, Img};
+use crate::gpu::PassIn;
+use crate::vk::*;
+use crate::{fail, vkr, Fail, E_ARG, E_LIMIT, E_LOST};
+
+const MAX_OPS: u32 = 512;
+const MAX_SETS: u32 = 512;
+const MAX_SAMPLERS: u32 = 4096;
+const MAX_UBOS: u32 = 512;
+const MIN_CHUNK: u64 = 4 << 20;
+const MAX_STAGED: u64 = 256 << 20;
+const MAX_KEPT: u64 = 64 << 20;
+
+struct Chunk {
+    host: HostBuf,
+    used: u64,
+}
+
+pub(crate) struct Batch {
+    dev: Rc<Dev>,
+    pool: CommandPool,
+    cb: CommandBuffer,
+    fence: Fence,
+    sets: DescriptorPool,
+    open: bool,
+    lost: bool,
+    ops: u32,
+    n_sets: u32,
+    n_samplers: u32,
+    staged: u64,
+    chunks: Vec<Chunk>,
+    imgs: Vec<Rc<Img>>,
+    passes: Vec<Rc<PassIn>>,
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        // Only a failed flush can leave work running. The fields go after this.
+        if self.lost {
+            let _ = device_wait_idle(self.dev.device);
+        }
+        destroy_fence(self.dev.device, self.fence);
+        destroy_descriptor_pool(self.dev.device, self.sets);
+        destroy_command_pool(self.dev.device, self.pool);
+    }
+}
+
+fn gone() -> Fail {
+    fail(E_LOST, "gpu unusable after an earlier failure")
+}
+
+// The first multiple of `align` from `used`, if `len` bytes fit there.
+fn fit(used: u64, align: u64, len: u64, size: u64) -> Option<u64> {
+    let step = if align == 0 { 1 } else { align };
+    let over = used % step;
+    let pad = if over == 0 { 0 } else { step - over };
+    if used > size || pad > size - used {
+        return None;
+    }
+    let off = used + pad;
+    if len > size - off {
+        return None;
+    }
+    Some(off)
+}
+
+impl Batch {
+    pub(crate) fn new(dev: &Rc<Dev>) -> Result<Batch, Fail> {
+        let device = dev.device;
+        let mut b = Batch {
+            dev: Rc::clone(dev),
+            pool: CommandPool::null(),
+            cb: CommandBuffer::null(),
+            fence: Fence::null(),
+            sets: DescriptorPool::null(),
+            open: false,
+            lost: false,
+            ops: 0,
+            n_sets: 0,
+            n_samplers: 0,
+            staged: 0,
+            chunks: Vec::new(),
+            imgs: Vec::new(),
+            passes: Vec::new(),
+        };
+        let pool_info = CommandPoolCreateInfo::new(dev.family);
+        let mut pool = CommandPool::null();
+        vkr(create_command_pool(device, &pool_info, &mut pool), "vkCreateCommandPool")?;
+        b.pool = pool;
+
+        let cb_info = CommandBufferAllocateInfo::new(pool);
+        let mut cb = CommandBuffer::null();
+        vkr(allocate_command_buffer(device, &cb_info, &mut cb), "vkAllocateCommandBuffers")?;
+        b.cb = cb;
+
+        let fence_info = FenceCreateInfo::new();
+        let mut fence = Fence::null();
+        vkr(create_fence(device, &fence_info, &mut fence), "vkCreateFence")?;
+        b.fence = fence;
+
+        let sizes = [
+            DescriptorPoolSize::new(DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, MAX_SAMPLERS),
+            DescriptorPoolSize::new(DESCRIPTOR_TYPE_UNIFORM_BUFFER, MAX_UBOS),
+        ];
+        let sets_info = DescriptorPoolCreateInfo::new(MAX_SETS, &sizes);
+        let mut sets = DescriptorPool::null();
+        vkr(create_descriptor_pool(device, &sets_info, &mut sets), "vkCreateDescriptorPool")?;
+        b.sets = sets;
+        Ok(b)
+    }
+
+    pub(crate) fn begin(&mut self) -> Result<CommandBuffer, Fail> {
+        if self.lost {
+            return Err(gone());
+        }
+        if !self.open {
+            let info = CommandBufferBeginInfo::new();
+            let r = begin_command_buffer(self.cb, &info);
+            if r != 0 {
+                self.lost = true;
+            }
+            vkr(r, "vkBeginCommandBuffer")?;
+            self.open = true;
+        }
+        if self.ops < MAX_OPS {
+            self.ops += 1;
+        }
+        Ok(self.cb)
+    }
+
+    /// Copies `data` to where the open batch can read it.
+    pub(crate) fn stage(&mut self, data: &[u8], align: u64) -> Result<(Buffer, u64), Fail> {
+        if self.lost {
+            return Err(gone());
+        }
+        let len = data.len() as u64;
+        if len == 0 {
+            return Err(fail(E_ARG, "nothing to stage"));
+        }
+        let mut i: usize = 0;
+        let mut at: Option<u64> = None;
+        while i < self.chunks.len() {
+            let c = &self.chunks[i];
+            at = fit(c.used, align, len, c.host.size);
+            if at.is_some() {
+                break;
+            }
+            i += 1;
+        }
+        if let Some(off) = at {
+            let c = &mut self.chunks[i];
+            c.host.write(off, data)?;
+            c.used = off + len;
+            let buf = c.host.buf;
+            self.staged = self.staged.saturating_add(len);
+            return Ok((buf, off));
+        }
+        let size = if len > MIN_CHUNK { len } else { MIN_CHUNK };
+        let usage = BUFFER_USAGE_TRANSFER_SRC_BIT | BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+        let host = HostBuf::new(&self.dev, size, usage, false)?;
+        host.write(0, data)?;
+        let buf = host.buf;
+        self.chunks.push(Chunk { host, used: len });
+        self.staged = self.staged.saturating_add(len);
+        Ok((buf, 0))
+    }
+
+    /// A set with room for one uniform buffer and `n_tex` textures.
+    pub(crate) fn set(&mut self, layout: DescriptorSetLayout, n_tex: u32) -> Result<DescriptorSet, Fail> {
+        if self.lost {
+            return Err(gone());
+        }
+        if self.n_sets >= MAX_SETS || n_tex > MAX_SAMPLERS - self.n_samplers {
+            return Err(fail(E_LIMIT, "batch out of descriptors"));
+        }
+        let info = DescriptorSetAllocateInfo::new(self.sets, &layout);
+        let mut set = DescriptorSet::null();
+        vkr(allocate_descriptor_set(self.dev.device, &info, &mut set), "vkAllocateDescriptorSets")?;
+        self.n_sets += 1;
+        self.n_samplers += n_tex;
+        Ok(set)
+    }
+
+    /// Whether to flush before an op with `n_tex` textures and `bytes` to stage.
+    pub(crate) fn full(&self, n_tex: u32, bytes: u64) -> bool {
+        self.ops >= MAX_OPS
+            || self.n_sets >= MAX_SETS
+            || n_tex > MAX_SAMPLERS - self.n_samplers
+            || (self.staged > 0 && self.staged.saturating_add(bytes) > MAX_STAGED)
+    }
+
+    pub(crate) fn keep_img(&mut self, img: &Rc<Img>) {
+        self.imgs.push(Rc::clone(img));
+    }
+
+    pub(crate) fn keep_pass(&mut self, pass: &Rc<PassIn>) {
+        self.passes.push(Rc::clone(pass));
+    }
+
+    /// Submits and waits. On failure all that the batch holds stays until it is dropped.
+    pub(crate) fn flush(&mut self) -> Result<(), Fail> {
+        if self.lost {
+            return Err(gone());
+        }
+        let r = self.finish();
+        if r.is_err() {
+            self.lost = true;
+        }
+        r
+    }
+
+    fn finish(&mut self) -> Result<(), Fail> {
+        let device = self.dev.device;
+        if self.open {
+            vkr(end_command_buffer(self.cb), "vkEndCommandBuffer")?;
+            let cb_info = CommandBufferSubmitInfo::new(self.cb);
+            let submit = SubmitInfo2::new(&cb_info);
+            vkr(queue_submit2(self.dev.queue, &submit, self.fence), "vkQueueSubmit2")?;
+            vkr(wait_for_fence(device, self.fence, u64::MAX), "vkWaitForFences")?;
+            self.open = false;
+            vkr(reset_fence(device, self.fence), "vkResetFences")?;
+            vkr(reset_command_pool(device, self.pool), "vkResetCommandPool")?;
+        }
+        if self.n_sets > 0 {
+            vkr(reset_descriptor_pool(device, self.sets), "vkResetDescriptorPool")?;
+        }
+        self.ops = 0;
+        self.n_sets = 0;
+        self.n_samplers = 0;
+        self.staged = 0;
+        self.imgs.clear();
+        self.passes.clear();
+
+        let mut kept: u64 = 0;
+        let mut i: usize = 0;
+        while i < self.chunks.len() {
+            let size = self.chunks[i].host.size;
+            if size <= MAX_KEPT - kept {
+                kept += size;
+                self.chunks[i].used = 0;
+                i += 1;
+            } else {
+                let _ = self.chunks.swap_remove(i);
+            }
+        }
+        Ok(())
+    }
+}

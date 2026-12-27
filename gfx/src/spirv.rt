@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Structural gate run before words reach a driver. Source: public SPIR-V specification.
+use crate::{fail, Fail, E_SPIRV};
+
+const MAGIC: u32 = 0x07230203;
+const MAX_BOUND: u32 = 0x3FFFFF;
+const OP_MEMORY_MODEL: u32 = 14;
+const OP_ENTRY_POINT: u32 = 15;
+const OP_CAPABILITY: u32 = 17;
+const OP_DECORATE: u32 = 71;
+const OP_FUNCTION: u32 = 54;
+const OP_FUNCTION_END: u32 = 56;
+const CAP_MATRIX: u32 = 0;
+const CAP_SHADER: u32 = 1;
+const CAP_IMAGE_QUERY: u32 = 50;
+const CAP_DERIVATIVE_CONTROL: u32 = 51;
+const DECORATION_BINDING: u32 = 33;
+const DECORATION_DESCRIPTOR_SET: u32 = 34;
+// "main" and its terminator, packed little-endian.
+const NAME_MAIN: u32 = 0x6e69616d;
+const NAME_NUL: u32 = 0;
+
+fn bad(msg: &str) -> Result<(), Fail> {
+    Err(fail(E_SPIRV, msg))
+}
+
+// Out of range reads as 0, which no caller accepts.
+fn at(words: &[u32], i: usize) -> u32 {
+    match words.get(i) {
+        Some(w) => *w,
+        None => 0,
+    }
+}
+
+pub fn check(words: &[u32], model: u32) -> Result<(), Fail> {
+    let len = words.len();
+    if len < 5 {
+        return bad("spirv: short header");
+    }
+    if at(words, 0) != MAGIC {
+        return bad("spirv: bad magic");
+    }
+    let version = at(words, 1);
+    if version & 0xff0000ff != 0 || (version >> 16) & 0xff != 1 || (version >> 8) & 0xff > 6 {
+        return bad("spirv: bad version");
+    }
+    let bound = at(words, 3);
+    if bound == 0 || bound > MAX_BOUND {
+        return bad("spirv: bad id bound");
+    }
+    if at(words, 4) != 0 {
+        return bad("spirv: bad schema");
+    }
+
+    let mut i: usize = 5;
+    let mut entries: u32 = 0;
+    let mut shader = false;
+    let mut memory_model = false;
+    let mut in_function = false;
+    while i < len {
+        let first = at(words, i);
+        let count = (first >> 16) as usize;
+        let op = first & 0xffff;
+        if count == 0 || count > len - i {
+            return bad("spirv: bad word count");
+        }
+        if op == OP_CAPABILITY {
+            if count != 2 {
+                return bad("spirv: bad OpCapability");
+            }
+            if at(words, i + 1) == CAP_SHADER {
+                shader = true;
+            }
+        } else if op == OP_MEMORY_MODEL {
+            if count != 3 {
+                return bad("spirv: bad OpMemoryModel");
+            }
+            memory_model = true;
+        } else if op == OP_ENTRY_POINT {
+            if entries != 0 {
+                return bad("spirv: several entry points");
+            }
+            entries = 1;
+            if count < 5 || at(words, i + 3) != NAME_MAIN || at(words, i + 4) != NAME_NUL {
+                return bad("spirv: entry point not named main");
+            }
+            if at(words, i + 1) != model {
+                return bad("spirv: wrong execution model");
+            }
+        } else if op == OP_FUNCTION {
+            if in_function {
+                return bad("spirv: nested function");
+            }
+            in_function = true;
+        } else if op == OP_FUNCTION_END {
+            if !in_function {
+                return bad("spirv: stray OpFunctionEnd");
+            }
+            in_function = false;
+        }
+        i += count;
+    }
+    if in_function {
+        return bad("spirv: unclosed function");
+    }
+    if entries == 0 {
+        return bad("spirv: no entry point");
+    }
+    if !shader {
+        return bad("spirv: no Shader capability");
+    }
+    if !memory_model {
+        return bad("spirv: no memory model");
+    }
+    Ok(())
+}
+
+/// Whether checked `words` ask only for what a pass provides: set 0 with a uniform block at
+/// binding 0 iff `ubo` and textures at 1..=n_tex, and capabilities that need no device feature.
+/// Block sizes and variable types aren't checked.
+pub fn fits(words: &[u32], n_tex: u32, ubo: bool) -> Result<(), Fail> {
+    let len = words.len();
+    let mut i: usize = 5;
+    while i < len {
+        let first = at(words, i);
+        let count = (first >> 16) as usize;
+        let op = first & 0xffff;
+        if count == 0 || count > len - i {
+            return bad("spirv: bad word count");
+        }
+        if op == OP_CAPABILITY {
+            let c = at(words, i + 1);
+            if c != CAP_MATRIX && c != CAP_SHADER && c != CAP_IMAGE_QUERY && c != CAP_DERIVATIVE_CONTROL {
+                return bad("spirv: unsupported capability");
+            }
+        } else if op == OP_DECORATE && count == 4 {
+            let kind = at(words, i + 2);
+            let value = at(words, i + 3);
+            if kind == DECORATION_DESCRIPTOR_SET && value != 0 {
+                return bad("spirv: descriptor set is not 0");
+            }
+            if kind == DECORATION_BINDING && (value > n_tex || (value == 0 && !ubo)) {
+                return bad("spirv: binding beyond the pass's textures or uniform block");
+            }
+        }
+        i += count;
+    }
+    Ok(())
+}

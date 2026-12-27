@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Offscreen Vulkan 1.3: textures, fullscreen passes, readback. Design: DESIGN.md.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod batch;
+mod dev;
+mod gpu;
+pub mod spirv;
+#[doc(hidden)]
+pub mod vk;
+
+pub use gpu::{Gpu, Pass, Tex};
+
+/// Bad argument.
+pub const E_ARG: i32 = 1;
+/// No usable driver or device.
+pub const E_DEVICE: i32 = 2;
+/// Malformed or unsupported SPIR-V.
+pub const E_SPIRV: i32 = 3;
+/// Beyond a limit of the device.
+pub const E_LIMIT: i32 = 4;
+/// The `Gpu` is unusable after an earlier failure.
+pub const E_LOST: i32 = 5;
+
+/// `code` is one of `E_*`, or a negative `VkResult`.
+pub struct Fail {
+    pub code: i32,
+    pub msg: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Fmt {
+    Rgba8,
+    Rgba8Srgb,
+    Rgba16f,
+    Rgba32f,
+    R8,
+    Rg8,
+    R16f,
+    Rg16f,
+    R32f,
+    Rg32f,
+}
+
+impl Fmt {
+    pub(crate) fn code(self) -> u32 {
+        match self {
+            Fmt::Rgba8 => 37,
+            Fmt::Rgba8Srgb => 43,
+            Fmt::Rgba16f => 97,
+            Fmt::Rgba32f => 109,
+            Fmt::R8 => 9,
+            Fmt::Rg8 => 16,
+            Fmt::R16f => 76,
+            Fmt::Rg16f => 83,
+            Fmt::R32f => 100,
+            Fmt::Rg32f => 103,
+        }
+    }
+
+    pub(crate) fn bytes(self) -> u64 {
+        match self {
+            Fmt::Rgba8 => 4,
+            Fmt::Rgba8Srgb => 4,
+            Fmt::Rgba16f => 8,
+            Fmt::Rgba32f => 16,
+            Fmt::R8 => 1,
+            Fmt::Rg8 => 2,
+            Fmt::R16f => 2,
+            Fmt::Rg16f => 4,
+            Fmt::R32f => 4,
+            Fmt::Rg32f => 8,
+        }
+    }
+}
+
+pub(crate) fn fail(code: i32, msg: &str) -> Fail {
+    Fail { code, msg: String::from(msg) }
+}
+
+pub(crate) fn vkr(r: i32, what: &str) -> Result<(), Fail> {
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(vk_fail(r, what))
+    }
+}
+
+pub(crate) fn vk_fail(r: i32, what: &str) -> Fail {
+    Fail { code: r, msg: format!("{}: VkResult {}", what, r) }
+}
