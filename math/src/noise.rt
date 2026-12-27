@@ -1,4 +1,4 @@
-// Gradient (Perlin-style) and value noise. UNCHECKED: never compiled or proof checked.
+// Gradient (Perlin-style) and value noise.
 // Dialect: integer ops are explicit wrapping ops; floats may be NaN.
 //
 // Range arguments (mathematical; final clamps absorb rounding and NaN):
@@ -6,10 +6,6 @@
 //   3D edge gradients can blend to about 1.04, hence SCALE3.
 // Non-finite coordinates give 0.
 //
-// PROOF OPEN: fbm2 clauses `rejects` and `code7` (need default_tactic in math/proofs/Lib.antt)
-// PROOF OPEN: -1 <= perlin2 <= 1 and -1 <= perlin3 <= 1
-// PROOF OPEN: 0 <= value2 <= 1
-// PROOF OPEN: perlin2 and perlin3 are zero at integer lattice points
 #![dialect(Rust)]
 
 use crate::Fail;

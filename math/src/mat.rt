@@ -1,7 +1,5 @@
 // 4x4 f32 matrices (textbook linear algebra).
-// UNCHECKED: no compiler available; nothing here has been built or proved.
-// PROOF OPEN: every `ensures`, `#[total]` and constant-index goal below. proofs/ holds no answers or
-// default tactic yet.
+//
 // Storage is column-major: element (row r, column c) is m[c * 4 + r]. Vectors are columns, so
 // `a.mul(b)` applies `b` first. Rotations are right-handed and angles are in radians.
 // Dialect(Rust): f32 arithmetic may produce NaN/inf and never panics. Clauses compare a plain

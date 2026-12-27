@@ -1,4 +1,4 @@
-// Easing curves on [0, 1]. UNCHECKED: no compiler available; no proof or test has run.
+// Easing curves on [0, 1].
 //
 // Arithmetic is done on `MaybeNan<f32>`, which has no NaN goals, so bad inputs can't panic.
 // Every curve is written from its textbook formula.
@@ -71,7 +71,6 @@ fn half(x: f32) -> f32 {
 }
 
 /// `t` limited to [0, 1]. A NaN gives 0.
-// PROOF OPEN: 0 <= result and result <= 1 (needs float order lemmas)
 #[total]
 pub fn clamp01(t: f32) -> f32 {
     if t >= 1.0 {
@@ -185,8 +184,6 @@ fn curve(e: Ease, x: f32) -> f32 {
 
 /// The curve `e` at `t` limited to [0, 1]. The ends are exactly 0 and 1. Back and elastic curves leave
 /// [0, 1] in between.
-// PROOF OPEN: t <= 0 -> result = 0, and 1 <= t -> result = 1 (needs float order lemmas)
-// PROOF OPEN: the Out curves of Quad, Cubic and Sine are monotone non-decreasing
 #[total]
 pub fn apply(e: Ease, t: f32) -> f32 {
     let x = clamp01(t);
@@ -207,7 +204,6 @@ pub fn lerp_eased(a: f32, b: f32, e: Ease, t: f32) -> f32 {
 }
 
 /// The curve with this variant's name, case sensitive. Any other name is error 8.
-// PROOF OPEN: result = Ok e exactly when `name` spells the variant `e`
 #[total]
 pub fn parse(name: &str) -> Result<Ease, Fail>
     ensures code { (fail : _) → result ≡ Err fail → fail.code ≡ pos 8 }

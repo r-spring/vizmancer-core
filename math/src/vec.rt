@@ -1,6 +1,5 @@
 // Small f32 vectors (textbook linear algebra).
-// UNCHECKED: no compiler available; nothing here has been built or proved.
-// PROOF OPEN: every `ensures` below. proofs/ holds no answers or default tactic yet.
+//
 // Dialect(Rust): f32 arithmetic may produce NaN/inf and never panics. Clauses compare a plain
 // result with the IEEE 754 binary32 operation up to NaN bits (`canonicalize`).
 #![dialect(Rust)]

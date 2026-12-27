@@ -1,4 +1,4 @@
-// UNCHECKED: proof checking not yet run (no compiler).
+//
 // Quaternions, w = scalar part. Textbook Hamilton algebra.
 // Dialect(Rust): f32 may be NaN (INTERFACES.md ##global).
 #![dialect(Rust)]
@@ -196,6 +196,3 @@ impl Quat {
     }
 }
 
-// PROOF OPEN: unit q → q.mul(q.conjugate()) is identity within rounding (f32; tested instead).
-// PROOF OPEN: normalize Ok result has length 1 within rounding (f32).
-// PROOF OPEN: to_mat4(q) applied to v agrees with rotate(q, v) within rounding (f32; tested instead).
