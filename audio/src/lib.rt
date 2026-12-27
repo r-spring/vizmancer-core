@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Sound devices, WAVE files and Fourier transforms. INTERFACES.md has the contract.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod alsa;
+mod fail;
+mod fft;
+mod wav;
+
+pub use alsa::{In, Out, Spec};
+pub use fail::Fail;
+pub use fft::{fft, spectrum};
+pub use wav::{Wav, wav_read, wav_write};

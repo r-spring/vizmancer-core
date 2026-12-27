@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! libasound. Each contract in the `extern` block is an axiom, so only this module can call it, through the
+//! functions below that check each `requires` at run time.
+//!
+//! What stays assumed: only `open` makes a `Pcm` (nothing forges one by unsafe code), the ALSA configuration
+//! and its plugins are sound, and libasound needs no more stack than the link's `--foreign-stack`.
+
+#![dialect(Rattle)]
+
+ghost { from native.List use get_elem? };
+
+use std::ffi::{c_int, c_long, c_uint, c_ulong};
+
+/// Samples of one transfer: 512 frames of at most 32 channels.
+pub const SAMPLES: usize = 16384;
+/// The most frames in one transfer.
+pub const FRAMES: usize = 512;
+
+/// C's `snd_pcm_t`. It has no size here, so a borrow of one claims none of C's memory.
+#[repr(C)]
+pub struct Pcm {
+    _hidden: [u8; 0],
+}
+
+/// What one transfer reads or fills.
+#[repr(C)]
+#[derive(Drop)]
+pub struct Chunk {
+    pub s: [f32; 16384],
+}
+
+unsafe extern "C" {
+    // A device name ends within the array. 0 is playback and 1 capture. Mode 0 blocks and sends no signals.
+    safe fn snd_pcm_open(
+        pcm: &mut Option<&'static mut Pcm>,
+        name: &[u8; 128],
+        stream: c_uint,
+        mode: c_int,
+    ) -> c_int
+        requires { (get_elem? name.now 127 ≡ Some 0) × (stream < 2) × (mode ≡ pos 0) };
+
+    // A frame is then at most 32 samples of 4 bytes, so a `Chunk` holds 512. 14 is FLOAT_LE, 3 is RW_INTERLEAVED.
+    safe fn snd_pcm_set_params(
+        pcm: &mut Pcm,
+        format: c_int,
+        access: c_uint,
+        channels: c_uint,
+        rate: c_uint,
+        resample: c_int,
+        latency: c_uint,
+    ) -> c_int
+        requires { (format ≡ pos 14) × (access ≡ 3) × (channels ≤ 32) };
+
+    safe fn snd_pcm_get_params(pcm: &mut Pcm, buffer: &mut c_ulong, period: &mut c_ulong) -> c_int;
+
+    // Before `snd_pcm_set_params` succeeds, these two fail and touch no sample.
+    safe fn snd_pcm_writei(pcm: &mut Pcm, from: &Chunk, frames: c_ulong) -> c_long
+        requires { frames ≤ 512 };
+
+    safe fn snd_pcm_readi(pcm: &mut Pcm, to: &mut Chunk, frames: c_ulong) -> c_long
+        requires { frames ≤ 512 };
+
+    safe fn snd_pcm_recover(pcm: &mut Pcm, code: c_int, silent: c_int) -> c_int;
+
+    safe fn snd_pcm_start(pcm: &mut Pcm) -> c_int;
+
+    // It takes the only handle, so nothing can use the device after this.
+    safe fn snd_pcm_close(pcm: &'static mut Pcm) -> c_int;
+}
+
+/// Opens a device, which blocks. The error is a negative errno.
+pub fn open(name: &[u8; 128], stream: u32) -> Result<&'static mut Pcm, i32> {
+    if stream < 2 {
+        if name[127] == 0 {
+            let mut pcm: Option<&'static mut Pcm> = None;
+            let code = snd_pcm_open(&mut pcm, name, stream, 0);
+            if code < 0 {
+                return Err(code);
+            }
+            return match pcm {
+                Some(it) => Ok(it),
+                None => Err(-5),
+            };
+        }
+    }
+    Err(-22)
+}
+
+/// Interleaved f32 at exactly this rate, resampled if need be. The latency is in microseconds.
+pub fn set_params(pcm: &mut Pcm, channels: u32, rate: u32, latency: u32) -> i32 {
+    if channels <= 32 {
+        snd_pcm_set_params(pcm, 14, 3, channels, rate, 1, latency)
+    } else {
+        -22
+    }
+}
+
+/// Frames in the buffer and in a period.
+pub fn get_params(pcm: &mut Pcm, buffer: &mut u64, period: &mut u64) -> i32 {
+    snd_pcm_get_params(pcm, buffer, period)
+}
+
+/// Returns the frames taken, or a negative errno.
+pub fn write(pcm: &mut Pcm, from: &Chunk, frames: u64) -> i64 {
+    if frames <= 512 {
+        snd_pcm_writei(pcm, from, frames)
+    } else {
+        -22
+    }
+}
+
+/// Returns the frames filled, or a negative errno.
+pub fn read(pcm: &mut Pcm, to: &mut Chunk, frames: u64) -> i64 {
+    if frames <= 512 {
+        snd_pcm_readi(pcm, to, frames)
+    } else {
+        -22
+    }
+}
+
+/// Makes a device usable after -EINTR, -EPIPE or -ESTRPIPE. It returns any other code.
+pub fn recover(pcm: &mut Pcm, code: i32) -> i32 {
+    snd_pcm_recover(pcm, code, 1)
+}
+
+/// Starts a prepared device.
+pub fn start(pcm: &mut Pcm) -> i32 {
+    snd_pcm_start(pcm)
+}
+
+/// Stops at once and frees the device.
+pub fn close(pcm: &'static mut Pcm) -> i32 {
+    snd_pcm_close(pcm)
+}

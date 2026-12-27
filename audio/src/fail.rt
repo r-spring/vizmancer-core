@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// Why a call failed. `code` is a positive errno: 22 for a bad argument or malformed input, 95 for an
+/// unsupported format.
+#[derive(Drop)]
+pub struct Fail {
+    pub code: i32,
+    pub msg: String,
+}
+
+pub(crate) fn fail(code: i32, msg: &str) -> Fail {
+    Fail { code, msg: String::from(msg) }
+}
