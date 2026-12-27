@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+
+use crate::acc::Bin;
+use crate::err::{fail, Fail, TODO};
+use crate::j::Val;
+use crate::model::{Animation, Mesh, Node, Skin};
+
+pub fn meshes(root: &Val, bin: &Bin, nmat: usize) -> Result<Vec<Mesh>, Fail> { Err(fail(TODO, "meshes")) }
+pub fn skins(root: &Val, bin: &Bin, nnodes: usize) -> Result<Vec<Skin>, Fail> { Err(fail(TODO, "skins")) }
+/// nodes+meshes: weights-path width = morph target count of the node's mesh. Channel without target.node skipped.
+pub fn animations(root: &Val, bin: &Bin, nodes: &[Node], meshes: &[Mesh]) -> Result<Vec<Animation>, Fail> { Err(fail(TODO, "animations")) }

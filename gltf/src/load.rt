@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+
+// asset.version, extensionsRequired (none supported), buffers, bufferViews, accessors, images, nodes, scenes; calls material/geom.
+use crate::err::{fail, Fail, TODO};
+use crate::model::Gltf;
+
+#[never_panics]
+pub fn uris(b: &[u8]) -> Result<Vec<String>, Fail> { Err(fail(TODO, "uris")) }
+
+#[never_panics]
+pub fn load(b: &[u8], ext: &[Vec<u8>]) -> Result<Gltf, Fail> { Err(fail(TODO, "load")) }

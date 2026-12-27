@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+
+/// RFC 4648 §4 base64; padding optional at end; any other byte => None.
+#[never_panics]
+pub fn decode(s: &[u8]) -> Option<Vec<u8>>
+    ensures shorter { (v : List ℕ) → result ≡ Some v → length v ≤ length s.now }
+{ None }

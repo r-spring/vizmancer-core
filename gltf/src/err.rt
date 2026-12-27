@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+
+#[derive(Drop)]
+pub struct Fail { pub code: i32, pub msg: String }
+
+pub const CONTAINER: i32 = 1; // glb/uri/base64
+pub const JSON: i32 = 2;
+pub const SCHEMA: i32 = 3; // missing field, wrong type, bad enum value, bad version
+pub const RANGE: i32 = 4; // index/offset/length out of bounds, cycle
+pub const UNSUPPORTED: i32 = 5; // extensionsRequired
+pub const LIMIT: i32 = 6;
+pub const MISSING: i32 = 7; // ext resource absent/short
+pub const TODO: i32 = 99;
+
+#[never_panics]
+pub fn fail(code: i32, msg: &str) -> Fail { Fail { code: code, msg: String::from(msg) } }

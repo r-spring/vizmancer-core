@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+
+// Typed field access. Absent key => default/None; present with wrong type => Err(SCHEMA).
+use crate::err::{fail, Fail, TODO};
+use crate::j::Val;
+
+pub fn list<'a>(v: &'a Val, key: &str) -> Result<Vec<&'a Val>, Fail> { Err(fail(TODO, "list")) } // absent => empty
+pub fn obj<'a>(v: &'a Val, key: &str) -> Result<Option<&'a Val>, Fail> { Err(fail(TODO, "obj")) }
+pub fn uint(v: &Val, key: &str) -> Result<Option<usize>, Fail> { Err(fail(TODO, "uint")) }
+pub fn req_uint(v: &Val, key: &str) -> Result<usize, Fail> { Err(fail(TODO, "req_uint")) }
+pub fn index(v: &Val, key: &str, n: usize) -> Result<Option<usize>, Fail> { Err(fail(TODO, "index")) } // >= n => RANGE
+pub fn indices(v: &Val, key: &str, n: usize) -> Result<Vec<usize>, Fail> { Err(fail(TODO, "indices")) }
+pub fn float(v: &Val, key: &str, def: f32) -> Result<f32, Fail> { Err(fail(TODO, "float")) } // non-finite => SCHEMA
+pub fn floats(v: &Val, key: &str) -> Result<Option<Vec<f32>>, Fail> { Err(fail(TODO, "floats")) }
+pub fn floats_n<const N: usize>(v: &Val, key: &str, def: [f32; N]) -> Result<[f32; N], Fail> { Err(fail(TODO, "floats_n")) }
+pub fn text(v: &Val, key: &str) -> Result<String, Fail> { Err(fail(TODO, "text")) } // absent => ""
+pub fn flag(v: &Val, key: &str) -> Result<bool, Fail> { Err(fail(TODO, "flag")) } // absent => false

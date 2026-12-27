@@ -4,3 +4,7 @@ root|license text|GPL-3.0-or-later|/usr/share/common-licenses/GPL-3 (Debian), sh
 build|foreign link steps imports->cc image->link|rattle 3237c1496|rattle/compiler/backend/abi/ffi/README.md "Building"
 build|unproved build, std crate order|rattle 3237c1496|rattle/README.md "Building without proofs"
 build|compiler bootstrap stages|rattle 3237c1496|rattle/bootstrap/README.md
+gltf|data model, GLB container, accessors, node transforms, validity rules|Khronos glTF 2.0|github.com/KhronosGroup/glTF@748284c specification/2.0/Specification.adoc
+gltf|base64|RFC 4648|§4
+gltf|data URI|RFC 2397|§3
+gltf|percent-decoding|RFC 3986|§2.1

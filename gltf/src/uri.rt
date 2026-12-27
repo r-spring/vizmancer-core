@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+
+use crate::err::{fail, Fail, TODO};
+
+pub enum Uri { Data { mime: String, data: Vec<u8> }, External(String) }
+
+/// RFC 3986 %XX; malformed escape => None.
+#[never_panics]
+pub fn percent_decode(s: &[u8]) -> Option<Vec<u8>>
+    ensures shorter { (v : List ℕ) → result ≡ Some v → length v ≤ length s.now }
+{ None }
+
+/// "data:<mime>;base64,<b64>" => Data; other scheme => Err; relative ref => External(percent-decoded UTF-8).
+#[never_panics]
+pub fn classify(s: &str) -> Result<Uri, Fail> { Err(fail(TODO, "uri")) }

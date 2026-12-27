@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+
+use crate::err::{fail, Fail, TODO};
+use crate::j::Val;
+use crate::model::{Camera, Material, Sampler, Texture};
+
+pub fn materials(root: &Val, ntex: usize) -> Result<Vec<Material>, Fail> { Err(fail(TODO, "materials")) }
+pub fn textures(root: &Val, nimg: usize, nsamp: usize) -> Result<Vec<Texture>, Fail> { Err(fail(TODO, "textures")) }
+pub fn samplers(root: &Val) -> Result<Vec<Sampler>, Fail> { Err(fail(TODO, "samplers")) }
+pub fn cameras(root: &Val) -> Result<Vec<Camera>, Fail> { Err(fail(TODO, "cameras")) }

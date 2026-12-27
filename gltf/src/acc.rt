@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+
+use crate::err::{fail, Fail, TODO};
+
+pub enum Shape { Scalar, Vec2, Vec3, Vec4, Mat2, Mat3, Mat4 }
+pub struct View { pub buf: usize, pub off: usize, pub len: usize, pub stride: usize } // stride 0 = tight
+pub struct Sparse { pub count: usize, pub idx_view: usize, pub idx_off: usize, pub idx_ctype: u32, pub val_view: usize, pub val_off: usize }
+pub struct Acc {
+    pub view: Option<usize>, pub off: usize, pub ctype: u32, pub normalized: bool,
+    pub count: usize, pub shape: Shape, pub sparse: Option<Sparse>,
+}
+pub struct Bin { pub bufs: Vec<Vec<u8>>, pub views: Vec<View>, pub accs: Vec<Acc> }
+
+pub const MAX_COUNT: usize = 1 << 24; // per accessor
+
+#[total]
+pub fn ncomp(s: &Shape) -> usize
+    ensures bounds { 1 ≤ result × result ≤ 16 }
+{ match s { Shape::Scalar => 1, Shape::Vec2 => 2, Shape::Vec3 => 3, Shape::Vec4 => 4, Shape::Mat2 => 4, Shape::Mat3 => 9, Shape::Mat4 => 16 } }
+
+/// Accessor i as count*ncomp floats (matrix column padding removed, sparse applied).
+/// ctype 5126, or normalized int (spec conversion), else unnormalized int cast. Non-finite => Err.
+/// Checks every index/offset/stride against views/bufs.
+#[never_panics]
+pub fn read_f32(bin: &Bin, i: usize) -> Result<Vec<f32>, Fail> { Err(fail(TODO, "read_f32")) }
+
+/// As read_f32 for ctype 5121/5123/5125, not normalized; else Err.
+#[never_panics]
+pub fn read_u32(bin: &Bin, i: usize) -> Result<Vec<u32>, Fail> { Err(fail(TODO, "read_u32")) }

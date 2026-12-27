@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+
+use crate::err::{fail, Fail, TODO};
+
+/// (json, bin). Input without "glTF" magic => (b, None). GLB v2: header len <= b.len, JSON chunk first,
+/// optional BIN second, unknown chunks skipped.
+#[never_panics]
+pub fn split<'a>(b: &'a [u8]) -> Result<(&'a [u8], Option<&'a [u8]>), Fail> { Err(fail(TODO, "glb")) }

@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+
+// Only file that touches crate json. Stubbed until json signatures exist.
+use crate::err::{fail, Fail, TODO};
+
+pub struct Val {}
+
+pub fn parse(b: &[u8]) -> Result<Val, Fail> { Err(fail(TODO, "json")) }
+pub fn is_obj(v: &Val) -> bool { false }
+pub fn get<'a>(v: &'a Val, key: &str) -> Option<&'a Val> { None }
+pub fn len(v: &Val) -> Option<usize> { None } // arrays only
+pub fn at<'a>(v: &'a Val, i: usize) -> Option<&'a Val> { None }
+pub fn keys<'a>(v: &'a Val) -> Vec<&'a str> { Vec::new() } // objects only, document order
+pub fn num(v: &Val) -> Option<f64> { None }
+pub fn uint(v: &Val) -> Option<u64> { None } // exact non-negative integer
+pub fn text<'a>(v: &'a Val) -> Option<&'a str> { None }
+pub fn boolean(v: &Val) -> Option<bool> { None }

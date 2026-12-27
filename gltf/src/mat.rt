@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+
+use crate::model::Node;
+
+#[never_panics]
+pub fn local_matrix(n: &Node) -> [f32; 16] { [0.0; 16] }
