@@ -25,13 +25,14 @@ gpu.rt   Gpu Tex Pass
 E_ARG=1 bad argument; E_DEVICE=2 no usable device/loader; E_SPIRV=3; E_LIMIT=4 device limit; E_LOST=5 gpu unusable after earlier failure; code<0 = VkResult
 fn fail(code:i32,msg:&str)->Fail  pub(crate)
 fn vkr(r:i32,what:&str)->Result<(),Fail> pub(crate): r==0 ok else Fail{r,"what: VkResult r"}
-Fmt: Clone+Copy+PartialEq; Rgba8 Rgba8Srgb Rgba16f Rgba32f R8 Rg8 R16f Rg16f R32f Rg32f; Fmt::code()->u32 vk format(37,43,97,109,9,16,76,83,100,103); Fmt::bytes()->u64 (4,4,8,16,1,2,2,4,4,8)
+Fmt: 15 kinds, discriminant=project number 1..15 (`num()`): R8 R16 R16f R32f Rg8 Rg16 Rg16f Rg32f Rgba8 Rgba16 Rgba16f Rgba32f Rgb10a2 Rg11b10f Rgba8Srgb; R16/Rg16/Rgba16=UNORM; packed: red in lowest bits (VK A2B10G10R10_UNORM, B10G11R11_UFLOAT); bytes()=per texel; code()=VkFormat
+Caps{sample,filter_linear,render,blend} per device; Swz{R,G,B,A,Zero,One}
 ## dev.rt
 pub(crate) struct Dev{instance,pd,device,queue,family:u32,max_dim:u32,max_ubo:u32,ubo_align:u64,max_tex:u32,mem:PhysicalDeviceMemoryProperties} Drop: device_wait_idle, destroy device, instance; also destroys instance if device creation fails
 Dev::new(validate:bool)->Result<Rc<Dev>,Fail>  // VK_LAYER_KHRONOS_validation iff validate, missing layer=>Fail; pick pd api>=1.3 with GRAPHICS queue; rank discrete>integrated>virtual>cpu>other; enable dynamicRendering+synchronization2 (mandatory in 1.3, no query)
 HostBuf{dev:Rc<Dev>,buf:Buffer,mem:DeviceMemory,map:Option<Mapped>,size:u64}  HostBuf::new(dev:&Rc<Dev>,size:u64,usage:u32,cached:bool)->Result<HostBuf,Fail> // HOST_VISIBLE|HOST_COHERENT, prefer +CACHED if cached; persistently mapped; Drop unmaps+frees
 h.write(off:u64,data:&[u8])->Result<(),Fail>  h.read(off:u64,out:&mut [u8])->Result<(),Fail> // bounds-checked in vk::poke/peek, sole callers of memcpy/bcopy
-Img{dev,image,view,mem,w:u32,h:u32,fmt:Fmt,layout:Cell<Use>}  Img::new(dev:&Rc<Dev>,w,h,fmt)->Result<Img,Fail> // OPTIMAL DEVICE_LOCAL(fallback any) usage=SAMPLED|COLOR_ATTACHMENT|TRANSFER_SRC|TRANSFER_DST; checks format features, max_dim, w,h>0
+Img{dev,image,view,mem,w:u32,h:u32,fmt:Fmt,layout:Cell<Use>}  Img::new(dev:&Rc<Dev>,w,h,fmt)->Result<Img,Fail> // OPTIMAL DEVICE_LOCAL(fallback any) usage=SAMPLED|COLOR_ATTACHMENT|TRANSFER_SRC|TRANSFER_DST; checks sample+copy features, max_dim, w,h>0
 enum Use{Undef,CopyDst,CopySrc,Sampled,Target} Copy; Use::sync()->(layout:u32,stage:u64,access:u64)
 partial construction: build struct with zero handles first, fill in, so early `?` returns free what exists
 ## batch.rt
@@ -42,7 +43,7 @@ b.stage(data:&[u8],align:u64)->Result<(Buffer,u64),Fail> // copy into host arena
 b.set(layout:DescriptorSetLayout,n_tex:u32)->Result<DescriptorSet,Fail>
 b.full(n_tex:u32,bytes:u64)->bool            // op limit 512, sets 512, samplers 4096, ubos 512, staged>256MiB
 b.keep_img(&Rc<Img>) b.keep_pass(&Rc<PassIn>)  // hold until flushed
-b.flush()->Result<(),Fail>                   // no-op if nothing open; end,submit2,wait,reset pools,drop keeps,arena keeps<=64MiB
+b.flush()->Result<(),Fail>                   // no-op if nothing open; end,submit2,wait,reset pools,drop keeps (imgs,passes,swizzled views),arena keeps<=64MiB
 any vk failure in begin/flush => b.lost=true; later calls E_LOST
 ## gpu.rt
 Gpu{batch,dev,sampler,readback:Option<HostBuf>}  methods take &mut self; field order=drop order; Tex(Rc<Img>) Pass(Rc<PassIn>) outlive Gpu safely
@@ -52,6 +53,8 @@ texture: new Img cleared to transparent black (CopyDst,vkCmdClearColorImage) so 
 upload: len==w*h*bytes else E_ARG; stage align 16; CmdCopyBufferToImage
 pass: spirv::check both; n_tex<=min(16,max_tex); ubo_len<=max_ubo; set b0 UBO iff ubo_len>0; b1..=n COMBINED_IMAGE_SAMPLER stage FRAGMENT; push range FRAGMENT 0..32 always; dynamic viewport+scissor; tri list; no cull/blend/depth; 1 sample
 run: checks: foreign Gpu handles(Rc::ptr_eq dev), dst.fmt==pass.out, src.len==n_tex, ubo.len==ubo_len, push.len in{0,32}(0=>zeros), dst not in src; then begin,barriers,set,begin_rendering(clear 0,store),draw(3,1,0,0),end
+gpu.caps(f:Fmt)->Caps; texture needs sample+copy, render usage only if caps.render; pass needs caps(out).render else E_LIMIT
+gpu.swizzle(t:&Tex,s:[Swz;4])->Result<Tex,Fail>: same image, other sampled view; s names channels of the format, so swizzles do not compose; upload/readback/target use the image unswizzled; aliasing dst/src detected by image
 accessors: Tex::size()->(u32,u32) Tex::fmt()->Fmt
 sampler: linear min/mag (nearest if the device cannot filter the format), nearest mip, clamp to edge, lod 0
 readback: barrier CopySrc, copy to readback HostBuf, BufferMemoryBarrier2 to HOST_READ, flush, h.read
@@ -62,3 +65,5 @@ layout.rt sizes of every vk struct vs constants from vulkan_core.h LP64; gpu.rt 
 foreign code needs stack: drivers(LLVM JIT) >> 100KiB default => link flag `--foreign-stack 4194304`
 ## axioms
 each import's contract = axiom "safe at any args". True only for args vk.rt wrappers' callers form (live handles, valid CreateInfo, mapped ranges): kept by R5-R6 privacy + dev/batch/gpu checks, NOT proved. Also unproved: a handle is not used after destroy (Copy handles; Rc owners + batch keeps ensure it), shader block sizes/types match the pass, the driver itself.
+## check
+kit+prove.sh per /mnt/project-files/proof-speed/RECIPE.md: gfx iface contracts theorem typing code; tests alone+verdict AXIOMS="gfx::vk::*" CCFLAGS=-lvulkan FOREIGN_STACK=4194304

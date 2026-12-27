@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::vk::*;
-use crate::{fail, vkr, Fail, Fmt, E_ARG, E_DEVICE, E_LIMIT};
+use crate::{fail, vkr, Caps, Fail, Fmt, Swz, E_ARG, E_DEVICE, E_LIMIT};
 
 const ERROR_INCOMPATIBLE_DRIVER: i32 = -9;
 const API_VARIANT: u32 = 0x2000_0000;
@@ -352,13 +352,11 @@ impl Img {
             return Err(fail(E_LIMIT, "texture: too large"));
         }
         let format = fmt.code();
-        let mut props = FormatProperties::new();
-        get_physical_device_format_properties(dev.pd, format, &mut props);
-        let features = FORMAT_FEATURE_SAMPLED_IMAGE_BIT
-            | FORMAT_FEATURE_COLOR_ATTACHMENT_BIT
+        let have = features(dev, fmt);
+        let need = FORMAT_FEATURE_SAMPLED_IMAGE_BIT
             | FORMAT_FEATURE_TRANSFER_SRC_BIT
             | FORMAT_FEATURE_TRANSFER_DST_BIT;
-        if props.optimal_tiling_features & features != features {
+        if have & need != need {
             return Err(fail(E_LIMIT, "texture: format not supported by the device"));
         }
 
@@ -371,13 +369,15 @@ impl Img {
             w,
             h,
             fmt,
-            linear: props.optimal_tiling_features & FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT != 0,
+            linear: have & FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT != 0,
             layout: Cell::new(Use::Undef),
         };
-        let usage = IMAGE_USAGE_SAMPLED_BIT
-            | IMAGE_USAGE_COLOR_ATTACHMENT_BIT
-            | IMAGE_USAGE_TRANSFER_SRC_BIT
-            | IMAGE_USAGE_TRANSFER_DST_BIT;
+        let mut usage =
+            IMAGE_USAGE_SAMPLED_BIT | IMAGE_USAGE_TRANSFER_SRC_BIT | IMAGE_USAGE_TRANSFER_DST_BIT;
+        // `pass` refuses other formats, so no such image is ever a target.
+        if have & FORMAT_FEATURE_COLOR_ATTACHMENT_BIT != 0 {
+            usage |= IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        }
         let info = ImageCreateInfo::new(format, w, h, usage);
         let mut image = Image::null();
         vkr(create_image(device, &info, &mut image), "vkCreateImage")?;
@@ -389,10 +389,50 @@ impl Img {
         img.mem = mem;
         vkr(bind_image_memory(device, image, mem), "vkBindImageMemory")?;
 
-        let view_info = ImageViewCreateInfo::new(image, format);
-        let mut view = ImageView::null();
-        vkr(create_image_view(device, &view_info, &mut view), "vkCreateImageView")?;
-        img.view = view;
+        img.view = make_view(dev, image, format, ComponentMapping::identity())?;
         Ok(img)
+    }
+}
+
+fn make_view(dev: &Dev, image: Image, format: u32, map: ComponentMapping) -> Result<ImageView, Fail> {
+    let info = ImageViewCreateInfo::new(image, format, map);
+    let mut view = ImageView::null();
+    vkr(create_image_view(dev.device, &info, &mut view), "vkCreateImageView")?;
+    Ok(view)
+}
+
+fn features(dev: &Dev, fmt: Fmt) -> u32 {
+    let mut props = FormatProperties::new();
+    get_physical_device_format_properties(dev.pd, fmt.code(), &mut props);
+    props.optimal_tiling_features
+}
+
+pub(crate) fn caps(dev: &Dev, fmt: Fmt) -> Caps {
+    let f = features(dev, fmt);
+    Caps {
+        sample: f & FORMAT_FEATURE_SAMPLED_IMAGE_BIT != 0,
+        filter_linear: f & FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT != 0,
+        render: f & FORMAT_FEATURE_COLOR_ATTACHMENT_BIT != 0,
+        blend: f & FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT != 0,
+    }
+}
+
+/// A view for sampling with rearranged channels. A target needs the image's own view.
+pub(crate) struct SwzView {
+    img: Rc<Img>,
+    pub(crate) view: ImageView,
+}
+
+impl Drop for SwzView {
+    fn drop(&mut self) {
+        destroy_image_view(self.img.dev.device, self.view);
+    }
+}
+
+impl SwzView {
+    pub(crate) fn new(img: &Rc<Img>, s: [Swz; 4]) -> Result<SwzView, Fail> {
+        let map = ComponentMapping { r: s[0].code(), g: s[1].code(), b: s[2].code(), a: s[3].code() };
+        let view = make_view(&img.dev, img.image, img.fmt.code(), map)?;
+        Ok(SwzView { img: Rc::clone(img), view })
     }
 }

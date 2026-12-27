@@ -30,48 +30,104 @@ pub struct Fail {
     pub msg: String,
 }
 
+/// Numbers are the project's stored kinds. Packed kinds hold red in the lowest bits.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Fmt {
-    Rgba8,
-    Rgba8Srgb,
-    Rgba16f,
-    Rgba32f,
-    R8,
-    Rg8,
-    R16f,
-    Rg16f,
-    R32f,
-    Rg32f,
+    R8 = 1,
+    R16 = 2,
+    R16f = 3,
+    R32f = 4,
+    Rg8 = 5,
+    Rg16 = 6,
+    Rg16f = 7,
+    Rg32f = 8,
+    Rgba8 = 9,
+    Rgba16 = 10,
+    Rgba16f = 11,
+    Rgba32f = 12,
+    Rgb10a2 = 13,
+    Rg11b10f = 14,
+    Rgba8Srgb = 15,
 }
 
 impl Fmt {
+    pub fn num(self) -> u32 {
+        self as u32
+    }
+
+    // VkFormat.
     pub(crate) fn code(self) -> u32 {
         match self {
+            Fmt::R8 => 9,
+            Fmt::R16 => 70,
+            Fmt::R16f => 76,
+            Fmt::R32f => 100,
+            Fmt::Rg8 => 16,
+            Fmt::Rg16 => 77,
+            Fmt::Rg16f => 83,
+            Fmt::Rg32f => 103,
             Fmt::Rgba8 => 37,
-            Fmt::Rgba8Srgb => 43,
+            Fmt::Rgba16 => 91,
             Fmt::Rgba16f => 97,
             Fmt::Rgba32f => 109,
-            Fmt::R8 => 9,
-            Fmt::Rg8 => 16,
-            Fmt::R16f => 76,
-            Fmt::Rg16f => 83,
-            Fmt::R32f => 100,
-            Fmt::Rg32f => 103,
+            Fmt::Rgb10a2 => 64,
+            Fmt::Rg11b10f => 122,
+            Fmt::Rgba8Srgb => 43,
         }
     }
 
-    pub(crate) fn bytes(self) -> u64 {
+    /// Bytes per texel.
+    pub fn bytes(self) -> u64 {
         match self {
+            Fmt::R8 => 1,
+            Fmt::R16 => 2,
+            Fmt::R16f => 2,
+            Fmt::R32f => 4,
+            Fmt::Rg8 => 2,
+            Fmt::Rg16 => 4,
+            Fmt::Rg16f => 4,
+            Fmt::Rg32f => 8,
             Fmt::Rgba8 => 4,
-            Fmt::Rgba8Srgb => 4,
+            Fmt::Rgba16 => 8,
             Fmt::Rgba16f => 8,
             Fmt::Rgba32f => 16,
-            Fmt::R8 => 1,
-            Fmt::Rg8 => 2,
-            Fmt::R16f => 2,
-            Fmt::Rg16f => 4,
-            Fmt::R32f => 4,
-            Fmt::Rg32f => 8,
+            Fmt::Rgb10a2 => 4,
+            Fmt::Rg11b10f => 4,
+            Fmt::Rgba8Srgb => 4,
+        }
+    }
+}
+
+/// What the device can do with a format.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Caps {
+    pub sample: bool,
+    pub filter_linear: bool,
+    pub render: bool,
+    pub blend: bool,
+}
+
+/// Where a sampled channel comes from.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Swz {
+    R,
+    G,
+    B,
+    A,
+    Zero,
+    One,
+}
+
+impl Swz {
+    // VkComponentSwizzle.
+    pub(crate) fn code(self) -> u32 {
+        match self {
+            Swz::Zero => 1,
+            Swz::One => 2,
+            Swz::R => 3,
+            Swz::G => 4,
+            Swz::B => 5,
+            Swz::A => 6,
         }
     }
 }

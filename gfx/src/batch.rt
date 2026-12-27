@@ -3,7 +3,7 @@
 // One open command batch and what it holds. Source: public Vulkan 1.3 specification.
 use std::rc::Rc;
 
-use crate::dev::{Dev, HostBuf, Img};
+use crate::dev::{Dev, HostBuf, Img, SwzView};
 use crate::gpu::PassIn;
 use crate::vk::*;
 use crate::{fail, vkr, Fail, E_ARG, E_LIMIT, E_LOST};
@@ -35,6 +35,7 @@ pub(crate) struct Batch {
     staged: u64,
     chunks: Vec<Chunk>,
     imgs: Vec<Rc<Img>>,
+    views: Vec<Rc<SwzView>>,
     passes: Vec<Rc<PassIn>>,
 }
 
@@ -86,6 +87,7 @@ impl Batch {
             staged: 0,
             chunks: Vec::new(),
             imgs: Vec::new(),
+            views: Vec::new(),
             passes: Vec::new(),
         };
         let pool_info = CommandPoolCreateInfo::new(dev.family);
@@ -198,6 +200,10 @@ impl Batch {
         self.imgs.push(Rc::clone(img));
     }
 
+    pub(crate) fn keep_view(&mut self, view: &Rc<SwzView>) {
+        self.views.push(Rc::clone(view));
+    }
+
     pub(crate) fn keep_pass(&mut self, pass: &Rc<PassIn>) {
         self.passes.push(Rc::clone(pass));
     }
@@ -234,6 +240,7 @@ impl Batch {
         self.n_samplers = 0;
         self.staged = 0;
         self.imgs.clear();
+        self.views.clear();
         self.passes.clear();
 
         let mut kept: u64 = 0;

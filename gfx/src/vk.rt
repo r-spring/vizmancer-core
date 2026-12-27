@@ -118,6 +118,7 @@ pub(crate) const IMAGE_USAGE_COLOR_ATTACHMENT_BIT: u32 = 16;
 pub(crate) const FORMAT_FEATURE_SAMPLED_IMAGE_BIT: u32 = 1;
 pub(crate) const FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT: u32 = 4096;
 pub(crate) const FORMAT_FEATURE_COLOR_ATTACHMENT_BIT: u32 = 128;
+pub(crate) const FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT: u32 = 256;
 pub(crate) const FORMAT_FEATURE_TRANSFER_SRC_BIT: u32 = 16384;
 pub(crate) const FORMAT_FEATURE_TRANSFER_DST_BIT: u32 = 32768;
 pub(crate) const IMAGE_ASPECT_COLOR_BIT: u32 = 1;
@@ -1348,8 +1349,14 @@ impl ImageCreateInfo {
     }
 }
 
+impl ComponentMapping {
+    pub(crate) fn identity() -> Self {
+        ComponentMapping { r: 0, g: 0, b: 0, a: 0 }
+    }
+}
+
 impl ImageViewCreateInfo {
-    pub(crate) fn new(image: Image, format: u32) -> Self {
+    pub(crate) fn new(image: Image, format: u32, components: ComponentMapping) -> Self {
         ImageViewCreateInfo {
             s_type: STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
             next: Nil::Nil,
@@ -1357,7 +1364,7 @@ impl ImageViewCreateInfo {
             image,
             view_type: IMAGE_VIEW_TYPE_2D,
             format,
-            components: ComponentMapping { r: 0, g: 0, b: 0, a: 0 },
+            components,
             subresource_range: ImageSubresourceRange::color(),
         }
     }

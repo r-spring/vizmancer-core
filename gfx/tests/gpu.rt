@@ -4,7 +4,7 @@
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
-use gfx::{E_DEVICE, Fail, Fmt, Gpu, Pass, Tex};
+use gfx::{E_DEVICE, Fail, Fmt, Gpu, Pass, Swz, Tex};
 
 // <spirv>
 // Tiny SPIR-V 1.3 assembler (opcodes and enums from the SPIR-V specification).
@@ -225,18 +225,7 @@ fn make_pass(g: &mut Gpu, kind: u32, out: Fmt) -> Result<Pass, String> {
 }
 
 fn bpp(fmt: Fmt) -> usize {
-    match fmt {
-        Fmt::Rgba8 => 4,
-        Fmt::Rgba8Srgb => 4,
-        Fmt::Rgba16f => 8,
-        Fmt::Rgba32f => 16,
-        Fmt::R8 => 1,
-        Fmt::Rg8 => 2,
-        Fmt::R16f => 2,
-        Fmt::Rg16f => 4,
-        Fmt::R32f => 4,
-        Fmt::Rg32f => 8,
-    }
+    fmt.bytes() as usize
 }
 
 fn pattern(len: usize, seed: usize) -> Vec<u8> {
@@ -344,9 +333,25 @@ fn rejected<T>(g: &mut Gpu, r: Result<T, Fail>, what: &str) -> Result<(), String
 
 fn fresh_is_black(v: bool) -> Result<(), String> {
     let mut g = gpu(v)?;
-    let fmts = [Fmt::Rgba8, Fmt::Rgba8Srgb, Fmt::Rgba16f, Fmt::Rgba32f, Fmt::R8, Fmt::Rg8, Fmt::R16f, Fmt::Rg16f, Fmt::R32f, Fmt::Rg32f];
+    let fmts = [
+        Fmt::R8,
+        Fmt::R16,
+        Fmt::R16f,
+        Fmt::R32f,
+        Fmt::Rg8,
+        Fmt::Rg16,
+        Fmt::Rg16f,
+        Fmt::Rg32f,
+        Fmt::Rgba8,
+        Fmt::Rgba16,
+        Fmt::Rgba16f,
+        Fmt::Rgba32f,
+        Fmt::Rgb10a2,
+        Fmt::Rg11b10f,
+        Fmt::Rgba8Srgb,
+    ];
     let mut k = 0;
-    while k < 10 {
+    while k < 15 {
         let fmt = fmts[k];
         let t = ck(g.texture(7, 5, fmt), "texture")?;
         let got = ck(g.readback(&t), "readback")?;
@@ -363,9 +368,25 @@ fn fresh_is_black(v: bool) -> Result<(), String> {
 
 fn round_trip(v: bool) -> Result<(), String> {
     let mut g = gpu(v)?;
-    let fmts = [Fmt::Rgba8, Fmt::Rgba8Srgb, Fmt::Rgba16f, Fmt::Rgba32f, Fmt::R8, Fmt::Rg8, Fmt::R16f, Fmt::Rg16f, Fmt::R32f, Fmt::Rg32f];
+    let fmts = [
+        Fmt::R8,
+        Fmt::R16,
+        Fmt::R16f,
+        Fmt::R32f,
+        Fmt::Rg8,
+        Fmt::Rg16,
+        Fmt::Rg16f,
+        Fmt::Rg32f,
+        Fmt::Rgba8,
+        Fmt::Rgba16,
+        Fmt::Rgba16f,
+        Fmt::Rgba32f,
+        Fmt::Rgb10a2,
+        Fmt::Rg11b10f,
+        Fmt::Rgba8Srgb,
+    ];
     let mut k = 0;
-    while k < 10 {
+    while k < 15 {
         let fmt = fmts[k];
         let t = ck(g.texture(7, 5, fmt), "texture")?;
         let first = pattern(35 * bpp(fmt), 1);
@@ -670,6 +691,95 @@ fn narrow_formats(v: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn numbers_and_caps(v: bool) -> Result<(), String> {
+    let mut g = gpu(v)?;
+    let fmts = [
+        Fmt::R8,
+        Fmt::R16,
+        Fmt::R16f,
+        Fmt::R32f,
+        Fmt::Rg8,
+        Fmt::Rg16,
+        Fmt::Rg16f,
+        Fmt::Rg32f,
+        Fmt::Rgba8,
+        Fmt::Rgba16,
+        Fmt::Rgba16f,
+        Fmt::Rgba32f,
+        Fmt::Rgb10a2,
+        Fmt::Rg11b10f,
+        Fmt::Rgba8Srgb,
+    ];
+    let vs = vertex();
+    let fs = fragment(FS_GRADIENT);
+    let mut k = 0;
+    while k < 15 {
+        need(fmts[k].num() == k as u32 + 1, "number")?;
+        let c = g.caps(fmts[k]);
+        need(c.sample || !c.filter_linear, "filter without sample")?;
+        need(c.render || !c.blend, "blend without render")?;
+        need(g.texture(2, 2, fmts[k]).is_ok() == c.sample, "texture against caps")?;
+        need(g.pass(&vs, &fs, 0, 0, fmts[k]).is_ok() == c.render, "pass against caps")?;
+        k += 1;
+    }
+    // Vulkan requires all of these.
+    let c = g.caps(Fmt::Rgba8);
+    need(c.sample && c.filter_linear && c.render && c.blend, "Rgba8")
+}
+
+fn le32(x: u32) -> [u8; 4] {
+    x.to_le_bytes()
+}
+
+// red is in the lowest bits
+fn packed_kinds(v: bool) -> Result<(), String> {
+    let mut g = gpu(v)?;
+    let copy = make_pass(&mut g, FS_COPY, Fmt::Rgba32f)?;
+    let out = ck(g.texture(1, 1, Fmt::Rgba32f), "out")?;
+    let a = ck(g.texture(1, 1, Fmt::Rgb10a2), "Rgb10a2")?;
+    ck(g.upload(&a, &le32(1023 | (3 << 30))), "upload")?;
+    ck(g.run(&copy, &out, &[&a], &[], &[]), "run")?;
+    let px = ck(g.readback(&out), "readback")?;
+    need(float_at(&px, 0) == 1.0 && float_at(&px, 1) == 0.0, "Rgb10a2 r g")?;
+    need(float_at(&px, 2) == 0.0 && float_at(&px, 3) == 1.0, "Rgb10a2 b a")?;
+    // 11-bit float 1.0 = exponent 15 << 6
+    let b = ck(g.texture(1, 1, Fmt::Rg11b10f), "Rg11b10f")?;
+    ck(g.upload(&b, &le32(15 << 6)), "upload")?;
+    ck(g.run(&copy, &out, &[&b], &[], &[]), "run")?;
+    let px = ck(g.readback(&out), "readback")?;
+    need(float_at(&px, 0) == 1.0 && float_at(&px, 1) == 0.0, "Rg11b10f r g")?;
+    need(float_at(&px, 2) == 0.0 && float_at(&px, 3) == 1.0, "Rg11b10f b a")
+}
+
+fn swizzled(v: bool) -> Result<(), String> {
+    let mut g = gpu(v)?;
+    let copy = make_pass(&mut g, FS_COPY, Fmt::Rgba8)?;
+    let out = ck(g.texture(1, 1, Fmt::Rgba8), "out")?;
+    let t = ck(g.texture(1, 1, Fmt::Rgba8), "texture")?;
+    ck(g.upload(&t, &[10, 20, 30, 40]), "upload")?;
+    let bgra = ck(g.swizzle(&t, [Swz::B, Swz::G, Swz::R, Swz::A]), "swizzle")?;
+    ck(g.run(&copy, &out, &[&bgra], &[], &[]), "run")?;
+    let px = ck(g.readback(&out), "readback")?;
+    same(&px, &[30, 20, 10, 40], "bgra")?;
+    // of a swizzled one: channels are those of the format
+    let s = ck(g.swizzle(&bgra, [Swz::R, Swz::R, Swz::Zero, Swz::One]), "swizzle")?;
+    ck(g.run(&copy, &out, &[&s], &[], &[]), "run")?;
+    drop(s);
+    drop(t);
+    let px = ck(g.readback(&out), "readback")?;
+    same(&px, &[10, 10, 0, 255], "rr01")?;
+    // same image, so upload is seen and it can't be both target and source
+    ck(g.upload(&bgra, &[1, 2, 3, 4]), "upload")?;
+    let px = ck(g.readback(&bgra), "readback")?;
+    same(&px, &[1, 2, 3, 4], "stored")?;
+    let again = ck(g.swizzle(&bgra, [Swz::A, Swz::B, Swz::G, Swz::R]), "swizzle")?;
+    let r = g.run(&copy, &bgra, &[&again], &[], &[]);
+    rejected(&mut g, r, "target through another view")?;
+    let mut h = gpu(v)?;
+    let r = h.swizzle(&bgra, [Swz::R, Swz::G, Swz::B, Swz::A]);
+    rejected(&mut h, r, "foreign swizzle")
+}
+
 fn foreign_handles(v: bool) -> Result<(), String> {
     let mut g = gpu(v)?;
     let mut h = gpu(v)?;
@@ -765,6 +875,9 @@ fn main() -> u8 {
     report("foreign_handles", foreign_handles(v), n);
     report("six_textures", six_textures(v), n);
     report("narrow_formats", narrow_formats(v), n);
+    report("numbers_and_caps", numbers_and_caps(v), n);
+    report("packed_kinds", packed_kinds(v), n);
+    report("swizzled", swizzled(v), n);
     report("srgb_target", srgb_target(v), n);
     if failed == 0 {
         0
