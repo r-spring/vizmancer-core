@@ -28,7 +28,7 @@ fn gpu<T>(r: Result<T, gfx::Fail>) -> Result<T, Fail> {
 }
 
 impl Renderer {
-    pub fn new(g: &Gpu, out: Fmt) -> Result<Renderer, Fail> {
+    pub fn new(g: &mut Gpu, out: Fmt) -> Result<Renderer, Fail> {
         let m = match shade::compile(SHADER) {
             Ok(m) => m,
             Err(d) => return fail(GPU, d.msg.as_str()),
@@ -44,7 +44,7 @@ impl Renderer {
     /// overwrites dst (scene-sized, format given to `new`) with bg or scene.clear plus the ops.
     /// bg: scene-sized, not dst. images[i] = paint slot i, none may be dst. textures hold premultiplied linear color.
     /// Err(BAD_ARG): wrong size, > MAX_IMAGES images, a paint names a missing slot
-    pub fn draw(&mut self, g: &Gpu, s: &Scene, dst: &Tex, bg: Option<&Tex>, images: &[&Tex]) -> Result<(), Fail> {
+    pub fn draw(&mut self, g: &mut Gpu, s: &Scene, dst: &Tex, bg: Option<&Tex>, images: &[&Tex]) -> Result<(), Fail> {
         if dst.size() != (s.w, s.h) {
             return fail(BAD_ARG, "target size differs from the scene");
         }

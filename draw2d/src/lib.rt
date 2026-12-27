@@ -14,7 +14,8 @@ pub mod scene;
 pub mod encode;
 pub mod soft;
 pub mod text;
-// written, off until crates gfx+shade and font are on the default branch; then add them to CRATE.txt deps:
+// proved + run in a scratch copy; off until gfx, font and the GLSL shade are on the default branch.
+// then CRATE.txt: deps=gfx,shade,font clibs=vulkan axioms=gfx::vk::* ; test = project file draw2d/gpu_test.rt
 // pub mod gpu;
 // mod font_glyphs;
 
@@ -24,7 +25,7 @@ pub use scene::{Blend, Clip, Extend, Kind, Op, Paint, Rule, Scene, Stop};
 pub use stroke::{Cap, Join, Stroke};
 pub use encode::{encode, Enc};
 pub use soft::{to_img8, Img};
-pub use text::{Align, Glyphs, Metrics, TextStyle};
+pub use text::{layout, text_path, Align, Glyphs, Metrics, TextStyle};
 
 /// code: 1 bad argument, 2 too large, 3 unbalanced clip, 4 gpu, 5 font
 #[derive(Debug)]

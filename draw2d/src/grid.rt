@@ -2,9 +2,6 @@
 //! tile index arithmetic; plain Rattle, contracts proved by the default tactic
 #![dialect(Rattle)]
 
-/// tile side in px; literal 16 repeated in clauses
-pub const TILE: u32 = 16;
-
 /// tiles covering `px` pixels
 #[total]
 pub fn tiles(px: u32) -> u32
@@ -13,14 +10,4 @@ pub fn tiles(px: u32) -> u32
     ensures tight { result * 16 < px + 16 }
 {
     (px + 15) / 16
-}
-
-/// row-major tile number
-#[total]
-pub fn tile_at(col: u32, row: u32, cols: u32) -> u32
-    requires { col < cols }
-    requires small { row * cols + cols < 16777216 }
-    ensures { result ≡ row * cols + col }
-{
-    row * cols + col
 }

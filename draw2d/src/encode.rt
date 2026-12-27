@@ -19,8 +19,8 @@ pub struct Enc {
 /// deterministic. Err(TOO_LARGE) past MAX_TEXELS
 pub fn encode(s: &Scene) -> Result<Enc, Fail> {
     check_scene(s)?;
-    let cols = (s.w + 15) / 16;
-    let rows = (s.h + 15) / 16;
+    let cols = tiles_of(s.w);
+    let rows = tiles_of(s.h);
     let ntiles = (cols as usize) * (rows as usize);
 
     let mut data: Vec<[f32; 4]> = Vec::new();
@@ -149,6 +149,11 @@ pub fn encode(s: &Scene) -> Result<Enc, Fail> {
         }
     }
     Ok(Enc { cols, rows, data })
+}
+
+/// check_scene has bounded px already
+fn tiles_of(px: u32) -> u32 {
+    if px <= 65536 { crate::grid::tiles(px) } else { 0 }
 }
 
 const EMPTY: u32 = 0;
