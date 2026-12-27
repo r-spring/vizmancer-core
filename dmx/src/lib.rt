@@ -3,8 +3,9 @@
 
 // dmx: Art-Net (ArtDmx) and sACN (ANSI E1.31 data packet) codecs.
 // Bytes <-> frames. No sockets. Owner: dmx.
-// STATUS: bodies written, UNCHECKED (no compiler, no proofs, no contracts yet).
-// Unproved module: not mergeable until proofs pass and `ci` exists.
+// STATUS: UNCHECKED (no compiler). Bodies, contracts, invariants, proofs: none checked.
+// Not mergeable until proofs pass and `ci` exists.
+// specs/Lib.antt = packet layouts; bad input -> Err, so pub fns have no `requires`.
 
 pub struct Fail {
     pub code: i32,
@@ -35,24 +36,41 @@ pub const ARTNET_HEADER_LEN: usize = 18;
 pub const SACN_HEADER_LEN: usize = 126;
 pub const DMX_MAX: usize = 512;
 
+#[never_panics]
 fn fail(code: i32, msg: &str) -> Fail {
     Fail { code: code, msg: String::from(msg) }
 }
 
-fn be16(b: &[u8], i: usize) -> u16 {
+#[never_panics]
+fn be16(b: &[u8], i: usize) -> u16
+    requires { i + 1 < length b.now }
+    ensures { result ≡ specs.be16 b.now i }
+{
     ((b[i] as u16) << 8) | (b[i + 1] as u16)
 }
 
-fn be32(b: &[u8], i: usize) -> u32 {
+#[never_panics]
+fn be32(b: &[u8], i: usize) -> u32
+    requires { i + 3 < length b.now }
+    ensures { result ≡ specs.be32 b.now i }
+{
     ((b[i] as u32) << 24) | ((b[i + 1] as u32) << 16) | ((b[i + 2] as u32) << 8) | (b[i + 3] as u32)
 }
 
-fn put16(v: &mut Vec<u8>, i: usize, x: u16) {
+#[never_panics]
+fn put16(v: &mut Vec<u8>, i: usize, x: u16)
+    requires { i + 1 < length v.old }
+    ensures { v.new ≡ specs.put16 v.old i x }
+{
     v[i] = (x >> 8) as u8;
     v[i + 1] = (x & 0xff) as u8;
 }
 
-fn put32(v: &mut Vec<u8>, i: usize, x: u32) {
+#[never_panics]
+fn put32(v: &mut Vec<u8>, i: usize, x: u32)
+    requires { i + 3 < length v.old }
+    ensures { v.new ≡ specs.put32 v.old i x }
+{
     v[i] = (x >> 24) as u8;
     v[i + 1] = ((x >> 16) & 0xff) as u8;
     v[i + 2] = ((x >> 8) & 0xff) as u8;
@@ -60,17 +78,33 @@ fn put32(v: &mut Vec<u8>, i: usize, x: u32) {
 }
 
 // Flags+length word: high nibble 0x7, low 12 bits = bytes from `start` to packet end.
-fn put_flen(v: &mut Vec<u8>, i: usize, start: usize) {
+#[never_panics]
+fn put_flen(v: &mut Vec<u8>, i: usize, start: usize)
+    requires fits { i + 1 < length v.old }
+    requires span { start ≤ length v.old × length v.old - start < 4096 }
+    ensures { v.new ≡ specs.put16 v.old i (specs.flen (length v.old - start)) }
+{
     let total = v.len();
     put16(v, i, (0x7000 | (total - start)) as u16);
 }
 
-fn flen_ok(b: &[u8], i: usize, start: usize) -> bool {
+#[never_panics]
+fn flen_ok(b: &[u8], i: usize, start: usize) -> bool
+    requires fits { i + 1 < length b.now }
+    requires span { start ≤ length b.now }
+    ensures {
+        result ≡ true ↔ ((length b.now - start < 4096) × (specs.be16 b.now i ≡ specs.flen (length b.now - start)))
+    }
+{
     let x = be16(b, i);
     (x & 0xf000) == 0x7000 && ((x & 0x0fff) as usize) == b.len() - start
 }
 
-fn artnet_id_ok(b: &[u8]) -> bool {
+#[never_panics]
+fn artnet_id_ok(b: &[u8]) -> bool
+    requires { 8 ≤ length b.now }
+    ensures { result ≡ true ↔ (take 8 b.now ≡ specs.art_id) }
+{
     let id: [u8; 8] = [b'A', b'r', b't', b'-', b'N', b'e', b't', 0];
     let mut i = 0;
     while i < 8 {
@@ -82,7 +116,10 @@ fn artnet_id_ok(b: &[u8]) -> bool {
     true
 }
 
-pub fn artnet_opcode(b: &[u8]) -> Result<u16, Fail> {
+#[never_panics]
+pub fn artnet_opcode(b: &[u8]) -> Result<u16, Fail>
+    ensures { specs.OpDecodes b.now result }
+{
     if b.len() < 10 {
         return Err(fail(1, "artnet: short"));
     }
@@ -92,7 +129,10 @@ pub fn artnet_opcode(b: &[u8]) -> Result<u16, Fail> {
     Ok((b[8] as u16) | ((b[9] as u16) << 8))
 }
 
-pub fn artnet_dmx_encode(d: &ArtDmx) -> Result<Vec<u8>, Fail> {
+#[never_panics]
+pub fn artnet_dmx_encode(d: &ArtDmx) -> Result<Vec<u8>, Fail>
+    ensures { specs.ArtEncodes d.now result }
+{
     let n = d.data.len();
     if d.universe >= 32768 {
         return Err(fail(3, "artnet: universe >= 32768"));
@@ -112,11 +152,15 @@ pub fn artnet_dmx_encode(d: &ArtDmx) -> Result<Vec<u8>, Fail> {
     v.push(((d.universe >> 8) & 0x7f) as u8); // Net
     v.push((n >> 8) as u8);
     v.push((n & 0xff) as u8);
+    prove! { v ≡ specs.art_header d.now };
     v.extend_from_slice(&d.data);
     Ok(v)
 }
 
-pub fn artnet_dmx_decode(b: &[u8]) -> Result<ArtDmx, Fail> {
+#[never_panics]
+pub fn artnet_dmx_decode(b: &[u8]) -> Result<ArtDmx, Fail>
+    ensures { specs.ArtDecodes b.now result }
+{
     if b.len() < ARTNET_HEADER_LEN {
         return Err(fail(5, "artnet: short"));
     }
@@ -144,7 +188,10 @@ pub fn artnet_dmx_decode(b: &[u8]) -> Result<ArtDmx, Fail> {
     })
 }
 
-pub fn sacn_encode(d: &Sacn) -> Result<Vec<u8>, Fail> {
+#[never_panics]
+pub fn sacn_encode(d: &Sacn) -> Result<Vec<u8>, Fail>
+    ensures { specs.SacnEncodes d.now result }
+{
     let n = d.data.len();
     if d.universe < 1 || d.universe > 63999 {
         return Err(fail(9, "sacn: universe outside 1..=63999"));
@@ -158,9 +205,11 @@ pub fn sacn_encode(d: &Sacn) -> Result<Vec<u8>, Fail> {
     }
     let total = SACN_HEADER_LEN + n;
     let mut v: Vec<u8> = vec![0; total];
+    prove! { v ≡ specs.fill total [] };
     // Root layer
     put16(&mut v, 0, 0x0010); // preamble size
     put16(&mut v, 2, 0x0000); // postamble size
+    prove! { v ≡ specs.fill total [ 0, 16, 0, 0 ] };
     let pid: [u8; 12] = [b'A', b'S', b'C', b'-', b'E', b'1', b'.', b'1', b'7', 0, 0, 0];
     let mut i = 0;
     while i < 12 {
@@ -169,6 +218,7 @@ pub fn sacn_encode(d: &Sacn) -> Result<Vec<u8>, Fail> {
     }
     put_flen(&mut v, 16, 16);
     put32(&mut v, 18, 4); // root vector: E1.31 data
+    prove! { v ≡ specs.fill total (specs.sacn_root n) };
     i = 0;
     while i < 16 {
         v[22 + i] = d.cid[i];
@@ -177,16 +227,22 @@ pub fn sacn_encode(d: &Sacn) -> Result<Vec<u8>, Fail> {
     // Framing layer
     put_flen(&mut v, 38, 38);
     put32(&mut v, 40, 2); // framing vector: E1.31 data packet
+    prove! { v ≡ specs.fill total (specs.sacn_framing d.now) };
     i = 0;
     while i < nb.len() {
+        if nb[i] == 0 {
+            return Err(fail(22, "sacn: NUL in name"));
+        }
         v[44 + i] = nb[i]; // remaining bytes stay 0 (null padding)
         i += 1;
     }
+    prove! { v ≡ specs.fill total (specs.sacn_named d.now) };
     v[108] = d.priority;
     put16(&mut v, 109, 0); // sync address
     v[111] = d.sequence;
     v[112] = d.options;
     put16(&mut v, 113, d.universe);
+    prove! { v ≡ specs.fill total (specs.sacn_framed d.now) };
     // DMP layer
     put_flen(&mut v, 115, 115);
     v[117] = 0x02; // set property
@@ -195,6 +251,7 @@ pub fn sacn_encode(d: &Sacn) -> Result<Vec<u8>, Fail> {
     put16(&mut v, 121, 0x0001); // address increment
     put16(&mut v, 123, (n + 1) as u16); // property value count
     v[125] = 0x00; // DMX start code
+    prove! { v ≡ specs.fill total (specs.sacn_header d.now) };
     i = 0;
     while i < n {
         v[126 + i] = d.data[i];
@@ -203,7 +260,10 @@ pub fn sacn_encode(d: &Sacn) -> Result<Vec<u8>, Fail> {
     Ok(v)
 }
 
-pub fn sacn_decode(b: &[u8]) -> Result<Sacn, Fail> {
+#[never_panics]
+pub fn sacn_decode(b: &[u8]) -> Result<Sacn, Fail>
+    ensures { specs.SacnDecodes b.now result }
+{
     let total = b.len();
     if total < SACN_HEADER_LEN + 1 {
         return Err(fail(12, "sacn: short"));
@@ -251,10 +311,15 @@ pub fn sacn_decode(b: &[u8]) -> Result<Sacn, Fail> {
         cid[i] = b[22 + i];
         i += 1;
     }
+    prove! { cid ≡ take 16 (drop 22 b.now) };
     let mut end = 0;
     while end < 64 && b[44 + end] != 0 {
         end += 1;
     }
+    if end == 64 {
+        return Err(fail(11, "sacn: name longer than 63 bytes"));
+    }
+    prove! { drop 44 (take (44 + end) b.now) ≡ specs.sacn_name b.now };
     let name = match String::from_utf8(b[44..44 + end].to_vec()) {
         Ok(s) => s,
         Err(_) => return Err(fail(21, "sacn: name not UTF-8")),
@@ -270,9 +335,35 @@ pub fn sacn_decode(b: &[u8]) -> Result<Sacn, Fail> {
     })
 }
 
-pub fn sacn_multicast_ip(universe: u16) -> Result<[u8; 4], Fail> {
+#[never_panics]
+pub fn sacn_multicast_ip(universe: u16) -> Result<[u8; 4], Fail>
+    ensures { specs.Multicasts universe result }
+{
     if universe < 1 || universe > 63999 {
         return Err(fail(9, "sacn: universe outside 1..=63999"));
     }
     Ok([239, 255, (universe >> 8) as u8, (universe & 0xff) as u8])
+}
+
+// Proof-only: decode after encode gives the input back. Private, uncalled.
+#[never_panics]
+fn artnet_round_trip(d: &ArtDmx) -> Result<ArtDmx, Fail>
+    requires { specs.ArtValid d.now }
+    ensures { result ≡ Ok d.now }
+{
+    match artnet_dmx_encode(d) {
+        Ok(v) => artnet_dmx_decode(&v),
+        Err(e) => Err(e),
+    }
+}
+
+#[never_panics]
+fn sacn_round_trip(d: &Sacn) -> Result<Sacn, Fail>
+    requires { specs.SacnValid d.now }
+    ensures { result ≡ Ok d.now }
+{
+    match sacn_encode(d) {
+        Ok(v) => sacn_decode(&v),
+        Err(e) => Err(e),
+    }
 }

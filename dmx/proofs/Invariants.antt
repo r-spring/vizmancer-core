@@ -1,0 +1,46 @@
+-- dmx loop invariants. No measures: no fn claims to end.
+-- STATUS: UNCHECKED (no compiler).
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.dmx.crate.given use artnet_id_ok-given, sacn_decode-given, sacn_encode-given
+from Rattle.dmx.specs use fill, sacn_framing, sacn_header, sacn_pid, sacn_root
+from native.List use drop, get_or, length, take
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ◌≡◌
+
+abbrev pub artnet_id_ok {𝓁} : artnet_id_ok-given {𝓁, _}
+artnet_id_ok = record {
+  loop-i = λ now. (now.i ≤ 8) × (take now.i now.b.now ≡ take now.i now.id);
+}
+
+-- loops in order: PID, cid, name, data
+abbrev pub sacn_encode {𝓁} : sacn_encode-given {𝓁, _}
+sacn_encode = record {
+  loop-i = λ now.
+      (now.i ≤ 12) × (now.v ≡ fill now.total ([ 0, 16, 0, 0 ] ++ take now.i sacn_pid));
+  loop-i-2 = λ now.
+      (now.i ≤ 16) × (now.v ≡ fill now.total (sacn_root now.n ++ take now.i now.d.now.cid));
+  loop-i-3 = λ now.
+      (now.i ≤ length now.nb.now)
+      × (now.v ≡ fill now.total (sacn_framing now.d.now ++ take now.i now.nb.now))
+      × ((j : ℕ) → j < now.i → get_or now.nb.now j 0 ≢ 0);
+  loop-i-4 = λ now.
+      (now.i ≤ now.n)
+      × (now.v ≡ fill now.total (sacn_header now.d.now ++ take now.i now.d.now.«data»));
+}
+
+-- loops in order: PID, cid, name end
+abbrev pub sacn_decode {𝓁} : sacn_decode-given {𝓁, _}
+sacn_decode = record {
+  loop-i = λ now. (now.i ≤ 12) × (take now.i (drop 4 now.b.now) ≡ take now.i sacn_pid);
+  loop-i-2 = λ now.
+      (now.i ≤ 16)
+      × (length now.cid ≡ 16)
+      × (take now.i now.cid ≡ take now.i (drop 22 now.b.now));
+  loop-end = λ now.
+      (now.end ≤ 64) × ((j : ℕ) → j < now.end → get_or now.b.now (44 + j) 0 ≢ 0);
+}

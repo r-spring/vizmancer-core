@@ -1,0 +1,38 @@
+-- dmx proofs: rule set for every goal. No goal has its own answer yet, since goal and fact names are known only from a run.
+-- STATUS: UNCHECKED (no compiler). Nothing here is proved.
+-- OPEN = all generated goals. Most likely to need an answer in this file:
+--   be32-returns, put_flen-returns, flen_ok-returns   mask and join lemmas may not match the goal's form
+--   artnet_id_ok: loop-i-preserved, returns (false)   same_prefix_at
+--   sacn_encode: loop-i*-preserved, prove*, returns   long prefixes; may hit grind's step limit
+--   sacn_decode: prove*, returns (each Err, Ok)       17 returns; name_read, name_too_long, IsUtf8
+--   *_round_trip-returns                              *_comes_back; cid length and IsUtf8 facts of d
+--   *-allowed (never_panics)                          bounds; allocator and String::from
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Filling
+pub mod Frames
+pub mod Words
+
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same, take_next, written_next
+from Rattle.dmx.crate.proofs.Filling use fill_full, fill_next, fill_none, fill_pad
+from Rattle.dmx.crate.proofs.Frames use art_comes_back, name_read, name_too_long, sacn_comes_back
+from Rattle.dmx.crate.proofs.Words use
+    at_shift, high_nibble, join_four, join_high, join_low, low_byte, low_seven, low_twelve, read_at,
+    same_prefix_at, with_nibble
+from native.List use elements, take_of_length-le
+from std.List use append-nil, append_assoc
+
+ruleset words = (join_high, join_low, join_four, low_byte, low_seven, low_twelve, high_nibble, with_nibble)
+ruleset lists = (elements, append-nil, append_assoc, at_shift, read_at, same_prefix_at, take_next)
+
+-- By function: the longest prefix wins.
+pub ruleset default_tactic = (with_elements, words, lists, take_of_length-le)
+pub ruleset sacn_encode-default_tactic = (with_elements, words, append-nil, append_assoc, read_at, take_next,
+    take_of_length-le, fill_none, fill_next, fill_pad, fill_full)
+pub ruleset sacn_decode-default_tactic = (with_elements, lists, take_of_length-le, at_set_same, at_set_other,
+    written_next, name_read, name_too_long)
+pub ruleset artnet_round_trip-default_tactic = (with_elements, art_comes_back)
+pub ruleset sacn_round_trip-default_tactic = (with_elements, sacn_comes_back)
