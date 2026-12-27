@@ -1,4 +1,5 @@
 #![dialect(Rust)]
+// contracts: shape+code only. No total attribute: no-panic is not proved (Rust dialect panics on overflow/index; guarded by hand).
 // compare: tolerance compare of img8 and pcm, for tests. Owner: compare.
 // STATUS: bodies written; UNCHECKED (nothing compiled or proof-checked; no compiler, no ci).
 // nonfinite(pcm): either side NaN/inf -> bad, diff=+inf, no subtraction; max_diff=mean_diff=+inf.
