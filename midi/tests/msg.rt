@@ -46,7 +46,6 @@ fn refused(m: Msg) {
     assert_eq!(out.len(), 1);
 }
 
-#[test]
 fn round_trip_channel() {
     round(Msg::NoteOff { ch: 0, key: 0, vel: 0 }, &[0x80, 0, 0]);
     round(Msg::NoteOn { ch: 15, key: 127, vel: 0 }, &[0x9F, 127, 0]);
@@ -59,7 +58,6 @@ fn round_trip_channel() {
     round(Msg::PitchBend { ch: 5, val: 8191 }, &[0xE5, 127, 127]);
 }
 
-#[test]
 fn round_trip_system() {
     round(Msg::SysEx(Vec::new()), &[0xF0, 0xF7]);
     let mut data: Vec<u8> = Vec::new();
@@ -79,7 +77,6 @@ fn round_trip_system() {
     round(Msg::Reset, &[0xFF]);
 }
 
-#[test]
 fn data_lengths() {
     assert_eq!(data_len(0x00), 0);
     assert_eq!(data_len(0x80), 2);
@@ -94,7 +91,6 @@ fn data_lengths() {
     assert_eq!(data_len(0xFF), 0);
 }
 
-#[test]
 fn range_errors() {
     refused(Msg::NoteOn { ch: 16, key: 0, vel: 0 });
     refused(Msg::NoteOff { ch: 0, key: 128, vel: 0 });
@@ -114,7 +110,6 @@ fn range_errors() {
     refused(Msg::SongSelect(128));
 }
 
-#[test]
 fn truncated_and_malformed() {
     assert_eq!(decode_code(&[]), E_TRUNCATED);
     assert_eq!(decode_code(&[0x90]), E_TRUNCATED);
@@ -132,7 +127,6 @@ fn truncated_and_malformed() {
     assert_eq!(decode_code(&[0xF0, 0xF7, 0]), E_FORMAT);
 }
 
-#[test]
 fn running_status() {
     let mut p = Parser::new(16);
     let got = p.feed(&[0x90, 1, 2, 3, 4, 0xC0, 5, 6]);
@@ -143,7 +137,6 @@ fn running_status() {
     assert_eq!(got[3], Msg::Program { ch: 0, num: 6 });
 }
 
-#[test]
 fn system_common_cancels_running_status() {
     let mut p = Parser::new(16);
     let got = p.feed(&[0x90, 1, 2, 0xF3, 3, 4, 5, 0x90, 1, 0xF6, 2, 3]);
@@ -153,7 +146,6 @@ fn system_common_cancels_running_status() {
     assert_eq!(got[2], Msg::TuneRequest);
 }
 
-#[test]
 fn realtime_inside_messages() {
     let mut p = Parser::new(16);
     let got = p.feed(&[0xF0, 1, 0xF8, 2, 0xFD, 0xF7, 0x90, 3, 0xFA, 4]);
@@ -167,7 +159,6 @@ fn realtime_inside_messages() {
     assert_eq!(got[3], Msg::NoteOn { ch: 0, key: 3, vel: 4 });
 }
 
-#[test]
 fn oversize_sysex() {
     let mut p = Parser::new(2);
     let got = p.feed(&[0xF0, 1, 2, 3, 4, 0xF7, 0xF0, 5, 6, 0xF7]);
@@ -178,7 +169,6 @@ fn oversize_sysex() {
     assert_eq!(got[0], Msg::SysEx(data));
 }
 
-#[test]
 fn truncated_stream() {
     let mut p = Parser::new(16);
     assert_eq!(p.push(0x90), None);
@@ -191,4 +181,18 @@ fn truncated_stream() {
     let got = p.feed(&[0xF0, 1, 0xC1, 7, 0xF7, 8]);
     assert_eq!(got.len(), 1);
     assert_eq!(got[0], Msg::Program { ch: 1, num: 7 });
+}
+
+fn main() -> u8 {
+    round_trip_channel();
+    round_trip_system();
+    data_lengths();
+    range_errors();
+    truncated_and_malformed();
+    running_status();
+    system_common_cancels_running_status();
+    realtime_inside_messages();
+    oversize_sysex();
+    truncated_stream();
+    0
 }
