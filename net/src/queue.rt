@@ -1,3 +1,4 @@
+// Source: own design, rattle std only.
 // Bounded byte FIFO. Contract: len() <= cap() always; bytes leave in the order pushed.
 
 #[derive(Drop)]
@@ -32,7 +33,13 @@ impl ByteQueue {
 
     /// Appends the longest prefix of `data` that fits; returns its length = min(data.len(), space()).
     pub fn push(&mut self, data: &[u8]) -> usize {
-        0
+        let room = self.space();
+        let mut n = data.len();
+        if n > room {
+            n = room;
+        }
+        self.buf.extend_from_slice(&data[..n]);
+        n
     }
 
     /// All queued bytes, oldest first, contiguous.
@@ -41,5 +48,20 @@ impl ByteQueue {
     }
 
     /// Drops the oldest min(n, len()) bytes. Memory held stays O(cap).
-    pub fn consume(&mut self, n: usize) {}
+    pub fn consume(&mut self, n: usize) {
+        let live = self.len();
+        if n >= live {
+            self.buf.clear();
+            self.head = 0;
+            return;
+        }
+        self.head += n;
+        // Compact only after more than cap dead bytes: buf.len() <= 2 * cap, amortized O(1).
+        if self.head > self.cap {
+            let rest = self.len();
+            self.buf.copy_within(self.head.., 0);
+            self.buf.truncate(rest);
+            self.head = 0;
+        }
+    }
 }

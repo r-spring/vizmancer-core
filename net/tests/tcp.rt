@@ -1,0 +1,163 @@
+// Listener and Conn over loopback.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::thread;
+use std::time::Duration;
+
+use net::tcp::{Conn, Limits, Listener, State};
+
+const TRIES: u32 = 5000; // 1 ms apart
+
+#[unconfined]
+fn nap() {
+    thread::sleep(Duration::from_millis(1));
+}
+
+#[unconfined]
+fn listen() -> Listener {
+    let addr = match net::resolve("127.0.0.1", 0) {
+        Ok(a) => a,
+        Err(_) => panic!("resolve"),
+    };
+    match Listener::bind(addr) {
+        Ok(l) => l,
+        Err(_) => panic!("bind"),
+    }
+}
+
+// (client, server)
+#[unconfined]
+fn pair(lim: Limits) -> (Conn, Conn) {
+    let l = listen();
+    let addr = match l.local_addr() {
+        Ok(a) => a,
+        Err(_) => panic!("local_addr"),
+    };
+    let c = match Conn::connect(addr, 5000, lim) {
+        Ok(c) => c,
+        Err(_) => panic!("connect"),
+    };
+    let mut tries = 0;
+    while tries < TRIES {
+        match l.accept(lim) {
+            Ok(Some(s)) => return (c, s),
+            Ok(None) => nap(),
+            Err(_) => panic!("accept"),
+        }
+        tries += 1;
+    }
+    panic!("nothing to accept")
+}
+
+#[unconfined]
+fn pump(c: &mut Conn) {
+    match c.poll() {
+        Ok(()) => {}
+        Err(_) => panic!("poll"),
+    }
+}
+
+#[test]
+#[unconfined]
+fn accept_without_peer_and_zero_limits() {
+    let l = listen();
+    match l.accept(Limits { recv: 16, send: 16 }) {
+        Ok(None) => {}
+        _ => panic!("expected no connection"),
+    }
+    match l.accept(Limits { recv: 0, send: 16 }) {
+        Err(e) => assert!(e.code == net::E_ARG),
+        Ok(_) => panic!("zero recv accepted"),
+    }
+}
+
+#[test]
+#[unconfined]
+fn connect_rejects_bad_arguments() {
+    let l = listen();
+    let addr = match l.local_addr() {
+        Ok(a) => a,
+        Err(_) => panic!("local_addr"),
+    };
+    match Conn::connect(addr, 0, Limits { recv: 16, send: 16 }) {
+        Err(e) => assert!(e.code == net::E_ARG),
+        Ok(_) => panic!("zero timeout accepted"),
+    }
+    match Conn::connect(addr, 100, Limits { recv: 16, send: 0 }) {
+        Err(e) => assert!(e.code == net::E_ARG),
+        Ok(_) => panic!("zero send accepted"),
+    }
+}
+
+#[test]
+#[unconfined]
+fn send_is_all_or_nothing() {
+    let (mut c, _s) = pair(Limits { recv: 4, send: 4 });
+    match c.send(b"abcde") {
+        Err(e) => assert!(e.code == net::E_FULL),
+        Ok(()) => panic!("overfull send accepted"),
+    }
+    assert!(c.pending() == 0);
+    assert!(c.send(b"abcd").is_ok());
+    assert!(c.pending() == 4);
+    assert!(c.space() == 0);
+}
+
+#[test]
+#[unconfined]
+fn full_receive_queue_loses_nothing() {
+    let (mut c, mut s) = pair(Limits { recv: 4, send: 16 });
+    assert!(c.send(b"0123456789").is_ok());
+    let mut got: Vec<u8> = Vec::new();
+    let mut tries = 0;
+    while got.len() < 10 && tries < TRIES {
+        pump(&mut c);
+        pump(&mut s);
+        let n = s.received().len();
+        assert!(n <= 4);
+        assert!(s.recv_full() == (n == 4));
+        got.extend_from_slice(s.received());
+        s.consume(n);
+        if n == 0 {
+            nap();
+        }
+        tries += 1;
+    }
+    assert!(got.as_slice() == b"0123456789");
+}
+
+#[test]
+#[unconfined]
+fn close_flushes_then_both_sides_finish() {
+    let (mut c, mut s) = pair(Limits { recv: 64, send: 64 });
+    assert!(c.send(b"bye").is_ok());
+    c.close();
+    c.close();
+    match c.send(b"x") {
+        Err(e) => assert!(e.code == net::E_CLOSED),
+        Ok(()) => panic!("send after close"),
+    }
+    let mut tries = 0;
+    while s.state() == State::Open && tries < TRIES {
+        pump(&mut c);
+        pump(&mut s);
+        nap();
+        tries += 1;
+    }
+    assert!(s.state() == State::PeerClosed);
+    assert!(s.received() == b"bye");
+    // Half-close: the other direction still works.
+    assert!(s.send(b"ok").is_ok());
+    s.close();
+    tries = 0;
+    while (c.state() != State::Closed || s.state() != State::Closed) && tries < TRIES {
+        pump(&mut c);
+        pump(&mut s);
+        nap();
+        tries += 1;
+    }
+    assert!(c.state() == State::Closed);
+    assert!(s.state() == State::Closed);
+    assert!(c.received() == b"ok");
+}

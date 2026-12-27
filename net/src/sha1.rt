@@ -2,5 +2,93 @@
 
 /// Digest of `data`.
 pub fn sha1(data: &[u8]) -> [u8; 20] {
-    [0; 20]
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+
+    // Padded message (RFC 3174 4): data, 0x80, zeros to 56 mod 64, 64-bit big-endian bit length.
+    let mut msg: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < data.len() {
+        msg.push(data[i]);
+        i += 1;
+    }
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    let bits: u64 = (data.len() as u64).wrapping_mul(8);
+    let mut k: u32 = 0;
+    while k < 8 {
+        let shift: u32 = (7 - k) * 8;
+        msg.push((bits >> shift) as u8);
+        k += 1;
+    }
+
+    // msg.len() is a multiple of 64 here, so every block offset below is in range.
+    let mut off: usize = 0;
+    while off < msg.len() {
+        let mut w: [u32; 80] = [0; 80];
+        let mut t: usize = 0;
+        while t < 16 {
+            let p: usize = off + t * 4;
+            w[t] = ((msg[p] as u32) << 24)
+                | ((msg[p + 1] as u32) << 16)
+                | ((msg[p + 2] as u32) << 8)
+                | (msg[p + 3] as u32);
+            t += 1;
+        }
+        while t < 80 {
+            w[t] = (w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16]).rotate_left(1);
+            t += 1;
+        }
+
+        let mut a: u32 = h[0];
+        let mut b: u32 = h[1];
+        let mut c: u32 = h[2];
+        let mut d: u32 = h[3];
+        let mut e: u32 = h[4];
+        t = 0;
+        while t < 80 {
+            let (f, kk): (u32, u32) = if t < 20 {
+                ((b & c) | (!b & d), 0x5A827999u32)
+            } else if t < 40 {
+                (b ^ c ^ d, 0x6ED9EBA1u32)
+            } else if t < 60 {
+                ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32)
+            } else {
+                (b ^ c ^ d, 0xCA62C1D6u32)
+            };
+            let temp: u32 = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(kk)
+                .wrapping_add(w[t]);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+            t += 1;
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        off += 64;
+    }
+
+    // Digest is H0..H4, each big-endian.
+    let mut out: [u8; 20] = [0; 20];
+    let mut j: usize = 0;
+    while j < 5 {
+        let mut q: u32 = 0;
+        while q < 4 {
+            out[j * 4 + q as usize] = (h[j] >> (24 - 8 * q)) as u8;
+            q += 1;
+        }
+        j += 1;
+    }
+    out
 }

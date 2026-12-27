@@ -1,0 +1,572 @@
+// WebSocket: RFC 6455 examples (sections 1.3, 5.7), frame rules, and loopback sessions.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::thread;
+use std::time::Duration;
+
+use net::http::{Header, HttpLimits, Request, Response};
+use net::tcp::{Conn, Limits, Listener, State};
+use net::ws::{accept_key, parse_frame, upgrade_response, write_frame, Frame, Msg, Op, Ws};
+use net::Fail;
+
+const TRIES: u32 = 5000; // 1 ms apart
+const LIM: Limits = Limits { recv: 4096, send: 4096 };
+const KEY: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d]; // section 5.7
+const SAMPLE_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ=="; // section 1.3
+const SAMPLE_ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+
+fn code<T>(r: Result<T, Fail>) -> i32 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => e.code,
+    }
+}
+
+fn good<T>(r: Result<T, Fail>) -> T {
+    match r {
+        Ok(v) => v,
+        Err(_) => panic!("unexpected Fail"),
+    }
+}
+
+fn frame(fin: bool, op: Op, data: &[u8]) -> Frame {
+    Frame { fin, op, data: data.to_vec() }
+}
+
+fn whole(buf: &[u8], from_client: bool) -> Frame {
+    match good(parse_frame(buf, from_client, 1 << 20)) {
+        Some((f, used)) => {
+            assert!(used == buf.len());
+            f
+        }
+        None => panic!("incomplete"),
+    }
+}
+
+fn is_frame(f: &Frame, fin: bool, op: Op, data: &[u8]) -> bool {
+    f.fin == fin && f.op == op && f.data.as_slice() == data
+}
+
+fn parse_code(buf: &[u8], from_client: bool) -> i32 {
+    code(parse_frame(buf, from_client, 1 << 20))
+}
+
+fn incomplete(buf: &[u8], from_client: bool) -> bool {
+    match parse_frame(buf, from_client, 1 << 20) {
+        Ok(None) => true,
+        _ => false,
+    }
+}
+
+// ---- Section 5.7
+
+const HELLO: [u8; 7] = [0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f];
+const MASKED_HELLO: [u8; 11] = [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58];
+const PING: [u8; 7] = [0x89, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f];
+const MASKED_PONG: [u8; 11] = [0x8a, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58];
+
+#[test]
+fn parses_rfc_examples() {
+    assert!(is_frame(&whole(&HELLO, false), true, Op::Text, b"Hello"));
+    assert!(is_frame(&whole(&MASKED_HELLO, true), true, Op::Text, b"Hello"));
+    assert!(is_frame(&whole(&[0x01, 0x03, 0x48, 0x65, 0x6c], false), false, Op::Text, b"Hel"));
+    assert!(is_frame(&whole(&[0x80, 0x02, 0x6c, 0x6f], false), true, Op::Cont, b"lo"));
+    assert!(is_frame(&whole(&PING, false), true, Op::Ping, b"Hello"));
+    assert!(is_frame(&whole(&MASKED_PONG, true), true, Op::Pong, b"Hello"));
+}
+
+#[test]
+fn writes_rfc_examples() {
+    assert!(write_frame(&frame(true, Op::Text, b"Hello"), None).as_slice() == &HELLO);
+    assert!(write_frame(&frame(true, Op::Text, b"Hello"), Some(KEY)).as_slice() == &MASKED_HELLO);
+    assert!(write_frame(&frame(false, Op::Text, b"Hel"), None).as_slice() == &[0x01u8, 0x03, 0x48, 0x65, 0x6c]);
+    assert!(write_frame(&frame(true, Op::Cont, b"lo"), None).as_slice() == &[0x80u8, 0x02, 0x6c, 0x6f]);
+    assert!(write_frame(&frame(true, Op::Ping, b"Hello"), None).as_slice() == &PING);
+    assert!(write_frame(&frame(true, Op::Pong, b"Hello"), Some(KEY)).as_slice() == &MASKED_PONG);
+}
+
+// Head of a binary frame with `len` zero bytes, and a parse of the whole.
+fn check_length(len: usize, head: &[u8]) {
+    let mut data = Vec::new();
+    data.resize(len, 0u8);
+    let bytes = write_frame(&Frame { fin: true, op: Op::Binary, data }, None);
+    assert!(bytes.len() == head.len() + len);
+    assert!(&bytes[..head.len()] == head);
+    let back = whole(bytes.as_slice(), false);
+    assert!(back.op == Op::Binary && back.data.len() == len);
+}
+
+#[test]
+fn lengths() {
+    check_length(0, &[0x82, 0]);
+    check_length(125, &[0x82, 125]);
+    check_length(126, &[0x82, 126, 0, 126]);
+    check_length(256, &[0x82, 0x7e, 0x01, 0x00]); // section 5.7
+    check_length(65535, &[0x82, 126, 0xff, 0xff]);
+    check_length(65536, &[0x82, 0x7f, 0, 0, 0, 0, 0, 1, 0, 0]); // section 5.7
+}
+
+#[test]
+fn every_prefix_is_incomplete() {
+    let mut n = 0;
+    while n < MASKED_HELLO.len() {
+        assert!(incomplete(&MASKED_HELLO[..n], true));
+        n += 1;
+    }
+    let long = write_frame(&frame(true, Op::Binary, &[7; 300]), Some(KEY));
+    n = 0;
+    while n < long.len() {
+        assert!(incomplete(&long[..n], true));
+        n += 1;
+    }
+}
+
+#[test]
+fn leaves_the_next_frame() {
+    let mut two = HELLO.to_vec();
+    two.extend_from_slice(&PING);
+    match good(parse_frame(two.as_slice(), false, 5)) {
+        Some((f, used)) => assert!(used == 7 && is_frame(&f, true, Op::Text, b"Hello")),
+        None => panic!("incomplete"),
+    }
+}
+
+#[test]
+fn refuses_bad_frames() {
+    // Reserved bits and opcodes.
+    assert!(parse_code(&[0xc1, 0x00], false) == net::E_PROTO);
+    assert!(parse_code(&[0xa1, 0x00], false) == net::E_PROTO);
+    assert!(parse_code(&[0x91, 0x00], false) == net::E_PROTO);
+    assert!(parse_code(&[0x83, 0x00], false) == net::E_PROTO);
+    assert!(parse_code(&[0x8b, 0x00], false) == net::E_PROTO);
+    // Masking.
+    assert!(parse_code(&HELLO, true) == net::E_PROTO);
+    assert!(parse_code(&MASKED_HELLO, false) == net::E_PROTO);
+    // Control frames: fragmented, or over 125 bytes.
+    assert!(parse_code(&[0x09, 0x00], false) == net::E_PROTO);
+    assert!(parse_code(&[0x89, 126, 0, 126], false) == net::E_PROTO);
+    // Lengths that have a shorter form, or the top bit.
+    assert!(parse_code(&[0x82, 126, 0, 125], false) == net::E_PROTO);
+    assert!(parse_code(&[0x82, 127, 0, 0, 0, 0, 0, 0, 0xff, 0xff], false) == net::E_PROTO);
+    assert!(parse_code(&[0x82, 127, 0x80, 0, 0, 0, 0, 1, 0, 0], false) == net::E_PROTO);
+}
+
+#[test]
+fn limits_the_declared_length() {
+    assert!(code(parse_frame(&HELLO, false, 5)) == 0);
+    assert!(code(parse_frame(&HELLO[..2], false, 4)) == net::E_LIMIT);
+    let huge = [0x82, 127, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    assert!(code(parse_frame(&huge, false, 1000)) == net::E_LIMIT);
+    match parse_frame(&huge, false, usize::MAX) {
+        Ok(None) => {}
+        _ => panic!("no payload yet"),
+    }
+}
+
+// ---- Handshake
+
+fn head(name: &str, value: &str) -> Header {
+    Header { name: String::from(name), value: String::from(value) }
+}
+
+// Section 1.2's request without the optional fields.
+fn upgrade() -> Request {
+    let mut headers = Vec::new();
+    headers.push(head("Host", "server.example.com"));
+    headers.push(head("Upgrade", "websocket"));
+    headers.push(head("Connection", "Upgrade"));
+    headers.push(head("Sec-WebSocket-Key", SAMPLE_KEY));
+    headers.push(head("Sec-WebSocket-Version", "13"));
+    Request { minor: 1, method: String::from("GET"), target: String::from("/chat"), headers, body: Vec::new() }
+}
+
+fn has(res: &Response, name: &str, value: &str) -> bool {
+    for h in res.headers.as_slice() {
+        if h.name.as_str().eq_ignore_ascii_case(name) {
+            return h.value.as_str() == value;
+        }
+    }
+    false
+}
+
+#[test]
+fn accept_key_of_the_rfc() {
+    assert!(accept_key(SAMPLE_KEY).as_str() == SAMPLE_ACCEPT);
+}
+
+#[test]
+fn accepts_an_upgrade() {
+    let res = good(upgrade_response(&upgrade()));
+    assert!(res.status == 101);
+    assert!(res.body.is_empty());
+    assert!(has(&res, "Upgrade", "websocket"));
+    assert!(has(&res, "Connection", "Upgrade"));
+    assert!(has(&res, "Sec-WebSocket-Accept", SAMPLE_ACCEPT));
+
+    let mut listed = upgrade();
+    listed.headers[1] = head("upgrade", "WebSocket");
+    listed.headers[2] = head("connection", "keep-alive, upgrade");
+    assert!(code(upgrade_response(&listed)) == 0);
+}
+
+#[test]
+fn refuses_other_requests() {
+    let mut post = upgrade();
+    post.method = String::from("POST");
+    assert!(code(upgrade_response(&post)) == net::E_PROTO);
+
+    // Each header is needed.
+    let mut i = 0;
+    while i < 5 {
+        let mut less = upgrade();
+        less.headers.remove(i);
+        assert!(code(upgrade_response(&less)) == net::E_PROTO);
+        i += 1;
+    }
+
+    let mut old = upgrade();
+    old.headers[4] = head("Sec-WebSocket-Version", "8");
+    assert!(code(upgrade_response(&old)) == net::E_PROTO);
+
+    let mut short = upgrade();
+    short.headers[3] = head("Sec-WebSocket-Key", "dGhlIHNhbXBsZQ==");
+    assert!(code(upgrade_response(&short)) == net::E_PROTO);
+
+    let mut twice = upgrade();
+    twice.headers.push(head("Sec-WebSocket-Key", SAMPLE_KEY));
+    assert!(code(upgrade_response(&twice)) == net::E_PROTO);
+}
+
+// ---- Loopback
+
+#[unconfined]
+fn nap() {
+    thread::sleep(Duration::from_millis(1));
+}
+
+#[unconfined]
+fn listen() -> Listener {
+    good(Listener::bind(good(net::resolve("127.0.0.1", 0))))
+}
+
+#[unconfined]
+fn take_conn(l: &Listener, lim: Limits) -> Conn {
+    let mut tries = 0;
+    while tries < TRIES {
+        match good(l.accept(lim)) {
+            Some(c) => return c,
+            None => nap(),
+        }
+        tries += 1;
+    }
+    panic!("nothing to accept")
+}
+
+// A raw client past the handshake, and the server's Ws.
+#[unconfined]
+fn raw_pair(max_msg: usize, lim: Limits) -> (Conn, Ws) {
+    let l = listen();
+    let mut raw = good(Conn::connect(good(l.local_addr()), 5000, LIM));
+    let conn = take_conn(&l, lim);
+    let mut ws = good(Ws::accept(conn, &upgrade(), max_msg));
+    let limits = HttpLimits { head: 4096, body: 0 };
+    let mut tries = 0;
+    while tries < TRIES {
+        good(ws.poll());
+        good(raw.poll());
+        match good(net::http::take_response(&mut raw, limits, false)) {
+            Some(res) => {
+                assert!(res.status == 101);
+                assert!(has(&res, "Sec-WebSocket-Accept", SAMPLE_ACCEPT));
+                return (raw, ws);
+            }
+            None => nap(),
+        }
+        tries += 1;
+    }
+    panic!("no handshake response")
+}
+
+#[unconfined]
+fn put(raw: &mut Conn, fin: bool, op: Op, data: &[u8]) {
+    let bytes = write_frame(&frame(fin, op, data), Some(KEY));
+    good(raw.send(bytes.as_slice()));
+    good(raw.poll());
+}
+
+// next() of the first poll that gives a message or an error.
+#[unconfined]
+fn wait(ws: &mut Ws) -> Result<Msg, Fail> {
+    let mut tries = 0;
+    while tries < TRIES {
+        let polled = ws.poll();
+        match ws.next() {
+            Ok(Some(msg)) => return Ok(msg),
+            Ok(None) => {
+                polled?;
+                nap();
+            }
+            Err(e) => return Err(e),
+        }
+        tries += 1;
+    }
+    panic!("no message")
+}
+
+// The server's next frame, as the raw client sees it.
+#[unconfined]
+fn reply(raw: &mut Conn, ws: &mut Ws) -> Frame {
+    let mut tries = 0;
+    while tries < TRIES {
+        good(ws.poll());
+        good(raw.poll());
+        match good(parse_frame(raw.received(), false, 4096)) {
+            Some((f, used)) => {
+                raw.consume(used);
+                return f;
+            }
+            None => nap(),
+        }
+        tries += 1;
+    }
+    panic!("no frame")
+}
+
+fn is_text(msg: &Msg, want: &str) -> bool {
+    match msg {
+        Msg::Text(s) => s.as_str() == want,
+        _ => false,
+    }
+}
+
+#[test]
+#[unconfined]
+fn reassembles_around_a_ping() {
+    let (mut raw, mut ws) = raw_pair(1000, LIM);
+    put(&mut raw, false, Op::Text, b"Hel");
+    put(&mut raw, true, Op::Ping, b"now");
+    put(&mut raw, true, Op::Cont, b"lo");
+    match good(wait(&mut ws)) {
+        Msg::Ping(data) => assert!(data.as_slice() == b"now"),
+        _ => panic!("not the ping"),
+    }
+    assert!(is_text(&good(wait(&mut ws)), "Hello"));
+    assert!(is_frame(&reply(&mut raw, &mut ws), true, Op::Pong, b"now"));
+}
+
+#[test]
+#[unconfined]
+fn answers_a_close() {
+    let (mut raw, mut ws) = raw_pair(1000, LIM);
+    put(&mut raw, true, Op::Close, b"\x03\xe8bye"); // 1000
+    match good(wait(&mut ws)) {
+        Msg::Close(1000, reason) => assert!(reason.as_str() == "bye"),
+        _ => panic!("not the close"),
+    }
+    assert!(code(ws.next()) == net::E_CLOSED);
+    assert!(code(ws.send(&Msg::Text(String::from("late")))) == net::E_CLOSED);
+    let echo = reply(&mut raw, &mut ws);
+    assert!(echo.op == Op::Close && &echo.data[..2] == &[0x03u8, 0xe8]);
+    assert!(ws.is_closed());
+}
+
+#[test]
+#[unconfined]
+fn close_without_a_code() {
+    let (mut raw, mut ws) = raw_pair(1000, LIM);
+    put(&mut raw, true, Op::Close, b"");
+    match good(wait(&mut ws)) {
+        Msg::Close(1005, reason) => assert!(reason.is_empty()),
+        _ => panic!("not the close"),
+    }
+}
+
+// Sends one frame that must fail the connection with `close` and `want`.
+#[unconfined]
+fn fails_with(max_msg: usize, lim: Limits, fin: bool, op: Op, data: &[u8], close: [u8; 2], want: i32) {
+    let (mut raw, mut ws) = raw_pair(max_msg, lim);
+    put(&mut raw, fin, op, data);
+    assert!(code(wait(&mut ws)) == want);
+    let last = reply(&mut raw, &mut ws);
+    assert!(last.op == Op::Close && last.data.as_slice() == &close);
+    assert!(code(ws.next()) == net::E_CLOSED);
+}
+
+#[test]
+#[unconfined]
+fn fails_the_connection() {
+    let protocol = [0x03, 0xea]; // 1002
+    let not_utf8 = [0x03, 0xef]; // 1007
+    let too_big = [0x03, 0xf1]; // 1009
+    fails_with(1000, LIM, true, Op::Cont, b"x", protocol, net::E_PROTO);
+    fails_with(1000, LIM, true, Op::Close, b"\x03", protocol, net::E_PROTO);
+    fails_with(1000, LIM, true, Op::Close, b"\x03\xed", protocol, net::E_PROTO); // 1005
+    fails_with(1000, LIM, true, Op::Text, b"\xff", not_utf8, net::E_PROTO);
+    fails_with(10, LIM, true, Op::Binary, b"01234567890", too_big, net::E_LIMIT);
+    // The message is allowed, but its frame can never fit the receive queue.
+    fails_with(1000, Limits { recv: 64, send: 4096 }, true, Op::Binary, &[1; 100], too_big, net::E_LIMIT);
+}
+
+#[test]
+#[unconfined]
+fn limits_the_sum_of_fragments() {
+    let (mut raw, mut ws) = raw_pair(10, LIM);
+    put(&mut raw, false, Op::Binary, b"012345");
+    put(&mut raw, true, Op::Cont, b"67890");
+    assert!(code(wait(&mut ws)) == net::E_LIMIT);
+
+    let (mut raw, mut ws) = raw_pair(10, LIM);
+    put(&mut raw, false, Op::Binary, b"01234");
+    put(&mut raw, true, Op::Cont, b"56789");
+    match good(wait(&mut ws)) {
+        Msg::Binary(data) => assert!(data.as_slice() == b"0123456789"),
+        _ => panic!("not the message"),
+    }
+}
+
+#[test]
+#[unconfined]
+fn ends_without_a_close() {
+    let (mut raw, mut ws) = raw_pair(1000, LIM);
+    put(&mut raw, true, Op::Text, b"last");
+    raw.close();
+    good(raw.poll());
+    assert!(is_text(&good(wait(&mut ws)), "last"));
+    assert!(code(wait(&mut ws)) == net::E_CLOSED);
+}
+
+#[test]
+#[unconfined]
+fn send_checks_its_message() {
+    let (_raw, mut ws) = raw_pair(1000, LIM);
+    assert!(code(ws.send(&Msg::Ping([0u8; 126].to_vec()))) == net::E_ARG);
+    assert!(code(ws.send(&Msg::Close(1005, String::new()))) == net::E_ARG);
+    assert!(code(ws.send(&Msg::Close(999, String::new()))) == net::E_ARG);
+    let mut reason = String::new();
+    let mut i = 0;
+    while i < 124 {
+        reason.push('r');
+        i += 1;
+    }
+    assert!(code(ws.send(&Msg::Close(1000, reason))) == net::E_ARG);
+    assert!(code(ws.send(&Msg::Binary([0u8; 4097].to_vec()))) == net::E_FULL);
+    assert!(ws.pending() == 0);
+    assert!(code(ws.send(&Msg::Close(1000, String::new()))) == 0);
+    assert!(code(ws.send(&Msg::Text(String::from("late")))) == net::E_CLOSED);
+}
+
+// Echoes until the client closes.
+#[unconfined]
+fn serve(l: Listener) {
+    let mut conn = take_conn(&l, LIM);
+    let limits = HttpLimits { head: 4096, body: 0 };
+    let mut tries = 0;
+    let request = loop {
+        good(conn.poll());
+        match good(net::http::take_request(&mut conn, limits)) {
+            Some(request) => break request,
+            None => nap(),
+        }
+        tries += 1;
+        assert!(tries < TRIES);
+    };
+    let mut ws = good(Ws::accept(conn, &request, 1000));
+    loop {
+        match good(wait(&mut ws)) {
+            Msg::Close(1000, _) => break,
+            Msg::Close(_, _) => panic!("wrong close code"),
+            msg => good(ws.send(&msg)),
+        }
+    }
+    tries = 0;
+    while !ws.is_closed() && tries < TRIES {
+        good(ws.poll());
+        nap();
+        tries += 1;
+    }
+    assert!(ws.is_closed());
+}
+
+#[test]
+#[unconfined]
+fn client_and_server() {
+    let l = listen();
+    let addr = good(l.local_addr());
+    let server = thread::spawn(move || serve(l));
+    let mut ws = good(Ws::connect(addr, "127.0.0.1", "/echo", 1000, LIM, 5000));
+
+    good(ws.send(&Msg::Text(String::from("Hello"))));
+    good(ws.send(&Msg::Binary([9u8; 900].to_vec())));
+    assert!(is_text(&good(wait(&mut ws)), "Hello"));
+    match good(wait(&mut ws)) {
+        Msg::Binary(data) => assert!(data.as_slice() == &[9u8; 900]),
+        _ => panic!("not the bytes"),
+    }
+
+    good(ws.send(&Msg::Close(1000, String::from("done"))));
+    assert!(!ws.is_closed());
+    match good(wait(&mut ws)) {
+        Msg::Close(1000, _) => {}
+        _ => panic!("not the close"),
+    }
+    assert!(ws.is_closed());
+    assert!(server.join().is_ok());
+}
+
+// Answers any request with `response`.
+#[unconfined]
+fn serve_fixed(l: Listener, response: &str) {
+    let mut conn = take_conn(&l, LIM);
+    let mut tries = 0;
+    while conn.received().is_empty() && tries < TRIES {
+        good(conn.poll());
+        nap();
+        tries += 1;
+    }
+    good(conn.send(response.as_bytes()));
+    conn.close();
+    tries = 0;
+    // The client drops the connection, which may show as an error.
+    while conn.state() != State::Closed && tries < TRIES {
+        if conn.poll().is_err() {
+            return;
+        }
+        let n = conn.received().len();
+        conn.consume(n);
+        nap();
+        tries += 1;
+    }
+}
+
+#[unconfined]
+fn connect_code(response: &'static str) -> i32 {
+    let l = listen();
+    let addr = good(l.local_addr());
+    let server = thread::spawn(move || serve_fixed(l, response));
+    let got = code(Ws::connect(addr, "127.0.0.1", "/", 1000, LIM, 5000));
+    assert!(server.join().is_ok());
+    got
+}
+
+#[test]
+#[unconfined]
+fn connect_refuses_bad_answers() {
+    // The accept value of another key.
+    let other_key = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+        Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+    assert!(connect_code(other_key) == net::E_PROTO);
+    assert!(connect_code("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n") == net::E_PROTO);
+}
+
+#[test]
+#[unconfined]
+fn connect_checks_arguments_and_time() {
+    let l = listen();
+    let addr = good(l.local_addr());
+    assert!(code(Ws::connect(addr, "h", "/", 4083, LIM, 100)) == net::E_ARG);
+    assert!(code(Ws::connect(addr, "h", "/", usize::MAX, LIM, 100)) == net::E_ARG);
+    assert!(code(Ws::connect(addr, "h", "chat", 1000, LIM, 100)) == net::E_ARG);
+    // The kernel accepts the connection, but nobody answers.
+    assert!(code(Ws::connect(addr, "h", "/", 1000, LIM, 50)) == net::E_TIMEOUT);
+}
