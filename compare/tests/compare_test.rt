@@ -1,0 +1,12 @@
+#![dialect(Rust)]
+// Tests for compare. UNCHECKED: bodies not written yet. Planned cases (each a #[test] fn):
+// img8: identical -> ok, bad=0, max_diff=0
+// img8: one sample off by abs+1, frac_bad=0 -> ok=false, bad=1, first_bad=Some(idx)
+// img8: one sample off by abs, frac_bad=0 -> ok=true (boundary is inclusive: |d|<=abs is good)
+// img8: len mismatch -> Err code 1; w=0 -> Ok n=0
+// img8: abs<0 or frac_bad>1 or NaN -> Err code 2
+// img8_diff: alpha=255, RGB = max channel |a-b|
+// pcm: NaN in a -> bad, max_diff=+inf
+// pcm: ch=0 or len%ch!=0 -> Err code 3
+// pcm_diff: out[i]=|a[i]-b[i]|
+// Headless; no device needed. Missing device => SKIP rule does not apply.

@@ -1,0 +1,72 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+// compare: tolerance compare of img8 and pcm, for tests. Owner: compare.
+// STATUS: signatures+contracts only; UNCHECKED (no compiler, no ci yet).
+// Units: img8 channel values 0..255 (RGBA8, tight, top-left). pcm f32 nominal [-1,1], interleaved.
+
+#[derive(Drop)]
+pub struct Fail { pub code: i32, pub msg: String }
+// codes: 1 = size/shape mismatch; 2 = invalid tolerance (abs<0, frac_bad outside [0,1], or NaN); 3 = ch==0 or len%ch!=0
+
+/// Tolerance.
+/// abs: max allowed |a-b| per sample, in data units (img8: 0..255; pcm: [-1,1]).
+/// frac_bad: max allowed fraction of samples whose |a-b| > abs, in [0,1].
+#[derive(Clone, Copy)]
+pub struct Tol { pub abs: f32, pub frac_bad: f32 }
+
+/// Compare result.
+/// n: samples compared (img8: w*h*4 incl. alpha; pcm: len).
+/// bad: samples with |a-b| > abs (NaN in either side counts as bad, diff=+inf).
+/// ok: bad <= frac_bad * n.
+/// max_diff, mean_diff: over all n samples (NaN-diff counted as +inf in max, excluded from mean? NO: counted as +inf in both).
+/// first_bad: index of first bad sample (img8: byte index into px; pcm: index into a), None if bad==0.
+pub struct Report {
+    pub ok: bool,
+    pub n: usize,
+    pub bad: usize,
+    pub max_diff: f32,
+    pub mean_diff: f32,
+    pub first_bad: Option<usize>,
+}
+
+/// Compare two img8 buffers. Same w,h required.
+/// Err(1) if a.len() != b.len() or a.len() != w*h*4 (computed in u64). Err(2) if t invalid.
+/// w==0 or h==0: Ok with n=0, bad=0, ok=true.
+#[total]
+pub fn img8(a: &[u8], b: &[u8], w: u32, h: u32, t: Tol) -> Result<Report, Fail>
+    requires { true }
+    ensures { result.is_err() || result.unwrap().ok == (result.unwrap().bad as f32 <= t.frac_bad * result.unwrap().n as f32) }
+    ensures { result.is_ok() ==> result.unwrap().n as u64 == (w as u64) * (h as u64) * 4 }
+    ensures { result.is_ok() ==> result.unwrap().bad <= result.unwrap().n }
+    ensures { result.is_err() ==> (result.unwrap_err().code == 1 || result.unwrap_err().code == 2) }
+;
+
+/// Per-channel max abs difference image as img8: out[i] = max over RGB of |a-b| per pixel, alpha=255.
+/// Same errors as img8 (Err(1)/Err(2) on shape or tolerance is not used: diff has no tolerance, so only Err(1)).
+/// Output len = w*h*4 when Ok.
+#[total]
+pub fn img8_diff(a: &[u8], b: &[u8], w: u32, h: u32) -> Result<Vec<u8>, Fail>
+    requires { true }
+    ensures { result.is_ok() ==> result.unwrap().len() as u64 == (w as u64) * (h as u64) * 4 }
+    ensures { result.is_err() ==> result.unwrap_err().code == 1 }
+;
+
+/// Compare two interleaved pcm buffers sample-by-sample. ch = channels.
+/// Err(1) if a.len() != b.len(). Err(3) if ch==0 or len % ch != 0. Err(2) if t invalid.
+/// Empty buffers: Ok with n=0, ok=true.
+#[total]
+pub fn pcm(a: &[f32], b: &[f32], ch: u32, t: Tol) -> Result<Report, Fail>
+    requires { true }
+    ensures { result.is_err() || result.unwrap().ok == (result.unwrap().bad as f32 <= t.frac_bad * result.unwrap().n as f32) }
+    ensures { result.is_ok() ==> result.unwrap().n == a.len() }
+    ensures { result.is_err() ==> (result.unwrap_err().code == 1 || result.unwrap_err().code == 2 || result.unwrap_err().code == 3) }
+;
+
+/// Per-sample abs difference of two pcm buffers, same shape rules as pcm (Err(1), Err(3)).
+/// Output len == a.len() when Ok.
+#[total]
+pub fn pcm_diff(a: &[f32], b: &[f32], ch: u32) -> Result<Vec<f32>, Fail>
+    requires { true }
+    ensures { result.is_ok() ==> result.unwrap().len() == a.len() }
+    ensures { result.is_err() ==> (result.unwrap_err().code == 1 || result.unwrap_err().code == 3) }
+;
