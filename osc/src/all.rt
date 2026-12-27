@@ -2,8 +2,6 @@
 // Source: OSC 1.0 spec, http://opensoundcontrol.org/spec-1_0 (see SOURCES.md).
 // STATUS: bodies in enc/dec/pat. Proofs UNCHECKED (no compiler yet). Dialect Rust per INTERFACES v3.
 // Contract names prefixed `specs.` are defined in osc/specs/Osc.antt (next PR).
-#![dialect(Rust)]
-#![targets("x86_64-linux")]
 
 mod enc;
 mod dec;
@@ -18,7 +16,6 @@ pub use pat::addr_match;
 // 3 E_TAG    unknown type tag
 // 4 E_FMT    bad padding, bad string (not NUL-terminated/UTF-8), bad bundle header
 // 5 E_LIMIT  size field exceeds input or i32 max
-#[derive(Drop)]
 pub struct Fail {
     pub code: i32,
     pub msg: String,
@@ -37,7 +34,6 @@ pub const TIME_NOW: u64 = 1;
 // Tag T->True, F->False, N->Nil, I->Impulse (no data bytes).
 // F(f32): NaN payloads are not rejected by the codec. OPEN: rattle may
 // require MaybeNan<f32> here; see INTERFACES note in PR body.
-#[derive(Drop)]
 pub enum Arg {
     I(i32),
     F(f32),
@@ -49,20 +45,17 @@ pub enum Arg {
     Impulse,
 }
 
-#[derive(Drop)]
 pub struct Msg {
     pub addr: String,
     pub args: Vec<Arg>,
 }
 
-#[derive(Drop)]
 pub enum Packet {
     Msg(Msg),
     Bundle(Bundle),
 }
 
 // Bundle elements are Msg or nested Bundle. time: NTP 64-bit, TIME_NOW = now.
-#[derive(Drop)]
 pub struct Bundle {
     pub time: u64,
     pub items: Vec<Packet>,
