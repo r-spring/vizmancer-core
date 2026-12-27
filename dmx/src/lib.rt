@@ -1,0 +1,56 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+// dmx: Art-Net (ArtDmx) and sACN (ANSI E1.31 data packet) codecs.
+// Bytes <-> frames. No sockets. Owner: dmx.
+// STATUS: PR 1 = signatures only (no bodies, no contracts yet). Unchecked: no compiler. Not mergeable until ci exists and proofs pass.
+
+pub struct Fail {
+    pub code: i32,
+    pub msg: String,
+}
+
+// Art-Net ArtDmx frame. universe = Net<<8 | SubUni (15 bits, 0..=32767).
+pub struct ArtDmx {
+    pub sequence: u8,
+    pub physical: u8,
+    pub universe: u16,
+    pub data: Vec<u8>,
+}
+
+// sACN E1.31 data frame. universe 1..=63999. cid = sender component id.
+pub struct Sacn {
+    pub cid: [u8; 16],
+    pub name: String,
+    pub priority: u8,
+    pub sequence: u8,
+    pub options: u8,
+    pub universe: u16,
+    pub data: Vec<u8>,
+}
+
+pub const ARTNET_OP_DMX: u16 = 0x5000;
+pub const ARTNET_HEADER_LEN: usize = 18;
+pub const SACN_HEADER_LEN: usize = 126;
+pub const DMX_MAX: usize = 512;
+
+// Little-endian OpCode at bytes 8..10 after "Art-Net\0" ID. Rejects bad ID or short input.
+pub fn artnet_opcode(b: &[u8]) -> Result<u16, Fail>
+
+// Encodes ArtDmx. Rejects universe >= 32768, data length not even or not in 2..=512.
+pub fn artnet_dmx_encode(d: &ArtDmx) -> Result<Vec<u8>, Fail>
+
+// Decodes ArtDmx. Rejects bad ID, OpCode != 0x5000, ProtVer != 14, Length not even or not in 2..=512,
+// or byte count != 18 + Length.
+pub fn artnet_dmx_decode(b: &[u8]) -> Result<ArtDmx, Fail>
+
+// Encodes sACN data packet. Rejects universe outside 1..=63999, data length not in 1..=512,
+// name longer than 63 UTF-8 bytes.
+pub fn sacn_encode(d: &Sacn) -> Result<Vec<u8>, Fail>
+
+// Decodes sACN data packet. Rejects bad preamble/postamble, ACN PID, vectors, flags+length
+// mismatches, non-zero DMX start code, count != data length + 1, universe outside 1..=63999.
+pub fn sacn_decode(b: &[u8]) -> Result<Sacn, Fail>
+
+// Multicast group 239.255.hi.lo for sACN universe. Rejects universe outside 1..=63999.
+pub fn sacn_multicast_ip(universe: u16) -> Result<[u8; 4], Fail>

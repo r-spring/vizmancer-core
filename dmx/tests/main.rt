@@ -1,0 +1,75 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+// dmx tests. Headless. Pure codec: no device, so no SKIP path.
+// STATUS: PR 1 = tests written against signatures; not run (no compiler yet). Tests fail until bodies land.
+
+use dmx::*;
+
+#[test]
+fn artnet_roundtrip() {
+    let d = ArtDmx { sequence: 7, physical: 1, universe: 300, data: vec![1, 2, 3, 4] };
+    let b = artnet_dmx_encode(&d).unwrap();
+    assert_eq!(b.len(), 18 + 4);
+    assert_eq!(&b[0..8], b"Art-Net\0");
+    assert_eq!(artnet_opcode(&b).unwrap(), 0x5000);
+    let e = artnet_dmx_decode(&b).unwrap();
+    assert_eq!(e.sequence, 7);
+    assert_eq!(e.universe, 300);
+    assert_eq!(e.data, vec![1, 2, 3, 4]);
+}
+
+#[test]
+fn artnet_rejects_odd_length() {
+    let d = ArtDmx { sequence: 0, physical: 0, universe: 0, data: vec![1, 2, 3] };
+    assert!(artnet_dmx_encode(&d).is_err());
+}
+
+#[test]
+fn artnet_rejects_bad_id() {
+    let d = ArtDmx { sequence: 0, physical: 0, universe: 0, data: vec![0, 0] };
+    let mut b = artnet_dmx_encode(&d).unwrap();
+    b[0] = b'X';
+    assert!(artnet_dmx_decode(&b).is_err());
+}
+
+#[test]
+fn sacn_roundtrip_full_frame() {
+    let d = Sacn {
+        cid: [9; 16],
+        name: String::from("dmx test"),
+        priority: 100,
+        sequence: 3,
+        options: 0,
+        universe: 1,
+        data: vec![255; 512],
+    };
+    let b = sacn_encode(&d).unwrap();
+    assert_eq!(b.len(), 638);
+    let e = sacn_decode(&b).unwrap();
+    assert_eq!(e.name, "dmx test");
+    assert_eq!(e.priority, 100);
+    assert_eq!(e.universe, 1);
+    assert_eq!(e.data.len(), 512);
+}
+
+#[test]
+fn sacn_rejects_universe_zero() {
+    let d = Sacn { cid: [0; 16], name: String::new(), priority: 100, sequence: 0, options: 0, universe: 0, data: vec![0] };
+    assert!(sacn_encode(&d).is_err());
+}
+
+#[test]
+fn sacn_rejects_bad_pid() {
+    let d = Sacn { cid: [0; 16], name: String::new(), priority: 100, sequence: 0, options: 0, universe: 1, data: vec![0] };
+    let mut b = sacn_encode(&d).unwrap();
+    b[4] = b'X';
+    assert!(sacn_decode(&b).is_err());
+}
+
+#[test]
+fn multicast_address() {
+    assert_eq!(sacn_multicast_ip(1).unwrap(), [239, 255, 0, 1]);
+    assert_eq!(sacn_multicast_ip(256).unwrap(), [239, 255, 1, 0]);
+    assert!(sacn_multicast_ip(0).is_err());
+}
