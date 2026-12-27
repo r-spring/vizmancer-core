@@ -11,7 +11,7 @@ mod common {
 
 use common::fixtures::{FIXTURES, Fix};
 use common::util::{Checks, finish, hex, random};
-use png::{Image, crc32, decode, encode, zlib_pack, zlib_unpack};
+use png::{Image, Image16, crc32, decode, decode16, encode, encode16, zlib_pack, zlib_unpack};
 
 const SIG: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 const HUGE: u32 = 0x7fff_ffff;
@@ -23,6 +23,7 @@ fn main() -> u8 {
     roundtrips(c);
     row_order(c);
     key_mask(c);
+    deep(c);
     bad_container(c);
     bad_header(c);
     bad_palette(c);
@@ -141,6 +142,52 @@ fn key_mask(c: &mut Checks) {
     match decode(&f) {
         Ok(img) => c.ok("tRNS mask", img.px[11] == 0 && img.px[15] == 255),
         Err(_) => c.ok("tRNS mask", false),
+    }
+}
+
+/// 16-bit API: must agree with `decode` in its high bytes, and keep all bits in a roundtrip.
+fn deep(c: &mut Checks) {
+    for f in FIXTURES.iter() {
+        let file = hex(f.png);
+        match (decode(&file), decode16(&file)) {
+            (Ok(a), Ok(b)) => {
+                let mut same = a.w == b.w && a.h == b.h && a.px.len() == b.px.len();
+                for i in 0..a.px.len().min(b.px.len()) {
+                    let wide = b.px[i];
+                    // Below 16 bits the file has only 8 bits to give, both bytes equal
+                    let exact = file[24] == 16 || wide & 255 == wide >> 8;
+                    same = same && exact && (wide >> 8) as u8 == a.px[i];
+                }
+                c.ok(&format!("{} 16", f.name), same);
+            }
+            _ => c.ok(&format!("{} 16", f.name), false),
+        }
+    }
+    let mut s = 77u32;
+    let mut px: Vec<u16> = Vec::new();
+    for _ in 0..13 * 7 * 4 {
+        px.push((random(&mut s) >> 8) as u16);
+    }
+    match encode16(13, 7, &px) {
+        Ok(f) => match decode16(&f) {
+            Ok(Image16 { w, h, px: got }) => c.ok("rt 16", f[24] == 16 && w == 13 && h == 7 && got == px),
+            Err(_) => c.ok("rt 16", false),
+        },
+        Err(_) => c.ok("rt 16", false),
+    }
+    // Gray 16 file bytes, top row first: 0x1234 over 0xfffe
+    let d = zlib_pack(&[0, 0x12, 0x34, 0, 0xff, 0xfe]);
+    let f = file(&[(b"IHDR", &ihdr(1, 2, 16, 0, 0)), (b"IDAT", &d), (b"IEND", &[])]);
+    match decode16(&f) {
+        Ok(i) => {
+            let want = [0xfffeu16, 0xfffe, 0xfffe, 0xffff, 0x1234, 0x1234, 0x1234, 0xffff];
+            c.ok("16 values", i.px == want.to_vec());
+        }
+        Err(_) => c.ok("16 values", false),
+    }
+    match encode16(2, 2, &px[..15]) {
+        Ok(_) => c.ok("16 bad length", false),
+        Err(e) => c.ok("16 bad length", e.code == 4),
     }
 }
 

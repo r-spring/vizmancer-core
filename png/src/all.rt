@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! PNG<->RGBA8, zlib, deflate, crc32, adler32. contract=INTERFACES.md ##png
+//! PNG<->RGBA8 or RGBA16, zlib, deflate, crc32, adler32. contract=INTERFACES.md ##png
 //! Fail.code: 1 malformed 2 checksum 3 size limit 4 bad argument
 
 #![dialect(Rust)]
@@ -14,9 +14,9 @@ mod sums;
 mod tables;
 mod zlib;
 
-pub use decode::decode;
+pub use decode::{decode, decode16};
 pub use deflate::deflate;
-pub use encode::encode;
+pub use encode::{encode, encode16};
 pub use inflate::inflate;
 pub use sums::{adler32, crc32};
 pub use zlib::{zlib_pack, zlib_unpack};
@@ -32,6 +32,14 @@ pub struct Image {
     pub w: u32,
     pub h: u32,
     pub px: Vec<u8>,
+}
+
+/// RGBA, 16 bits a sample, row 0 = bottom row.
+#[derive(Drop)]
+pub struct Image16 {
+    pub w: u32,
+    pub h: u32,
+    pub px: Vec<u16>,
 }
 
 pub(crate) const MALFORMED: i32 = 1;
