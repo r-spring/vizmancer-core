@@ -1,0 +1,23 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+// Art-Net: a wrong packet id is rejected.
+// exit 0 = pass; any other code = the check that failed.
+
+use dmx::*;
+
+fn main() -> u8 {
+    let d = ArtDmx { sequence: 0, physical: 0, universe: 0, data: vec![0, 0] };
+    let mut b = match artnet_dmx_encode(&d) {
+        Ok(b) => b,
+        Err(_) => return 1,
+    };
+    if b.len() != 20 {
+        return 2;
+    }
+    b[0] = b'X';
+    match artnet_dmx_decode(&b) {
+        Ok(_) => 3,
+        Err(e) => if e.code == 2 { 0 } else { 4 },
+    }
+}
