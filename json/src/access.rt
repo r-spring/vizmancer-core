@@ -33,7 +33,7 @@ pub fn is_obj(v: &Value) -> bool {
 }
 
 fn mismatch(what: &str) -> Fail {
-    Fail { code: 3, msg: format!("expected {}", what) }
+    Fail { code: 3, msg: String::from(what) }
 }
 
 #[never_panics]
@@ -115,7 +115,7 @@ pub fn get<'a>(v: &'a Value, key: &str) -> Result<&'a Value, Fail> {
                     return Ok(item);
                 }
             }
-            Err(Fail { code: 4, msg: format!("missing key {}", key) })
+            Err(Fail { code: 4, msg: String::from("missing key") })
         }
         _ => Err(mismatch("object")),
     }
