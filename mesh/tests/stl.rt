@@ -13,59 +13,135 @@ fn quad() -> Mesh {
     }
 }
 
-#[test]
-fn binary_roundtrip_keeps_triangles() {
+fn check_binary_roundtrip_keeps_triangles() -> bool {
     let m = quad();
-    let b = stl_write(&m).ok().unwrap();
-    assert!(b.len() == 184);
-    let r = stl_read(&b).ok().unwrap();
-    assert!(valid(&r));
-    assert!(r.idx.len() == 6);
+    let b = match stl_write(&m) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if b.len() != 184 {
+        return false;
+    }
+    let r = match stl_read(&b) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if !valid(&r) {
+        return false;
+    }
+    if r.idx.len() != 6 {
+        return false;
+    }
     for c in 0..6 {
         let i = m.idx[c] as usize;
         for k in 0..3 {
-            assert!(r.pos[3 * c + k] == m.pos[3 * i + k]);
+            if r.pos[3 * c + k] != m.pos[3 * i + k] {
+                return false;
+            }
         }
-        assert!(r.nrm[3 * c + 2] == 1.0);
+        if r.nrm[3 * c + 2] != 1.0 {
+            return false;
+        }
     }
+    true
 }
 
-#[test]
-fn ascii_one_facet() {
+fn check_ascii_one_facet() -> bool {
     let s = b"solid t\n facet normal 0 0 1\n  outer loop\n   vertex 0 0 0\n   vertex 1.5e0 0 0\n   vertex 0 -2.25 0\n  endloop\n endfacet\nendsolid t\n";
-    let r = stl_read(s).ok().unwrap();
-    assert!(valid(&r));
-    assert!(r.idx.len() == 3);
-    assert!(r.pos[3] == 1.5);
-    assert!(r.pos[7] == -2.25);
-    assert!(r.nrm.len() == 9);
+    let r = match stl_read(s) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if !valid(&r) {
+        return false;
+    }
+    if r.idx.len() != 3 {
+        return false;
+    }
+    if r.pos[3] != 1.5 {
+        return false;
+    }
+    if r.pos[7] != -2.25 {
+        return false;
+    }
+    if r.nrm.len() != 9 {
+        return false;
+    }
+    true
 }
 
-#[test]
-fn ascii_truncated_is_err() {
-    assert!(stl_read(b"solid t\n facet normal 0 0 1\n outer loop\n").is_err());
+fn check_ascii_truncated_is_err() -> bool {
+    if !stl_read(b"solid t\n facet normal 0 0 1\n outer loop\n").is_err() {
+        return false;
+    }
+    true
 }
 
-#[test]
-fn count_mismatch_is_err() {
-    let mut b = stl_write(&quad()).ok().unwrap();
+fn check_count_mismatch_is_err() -> bool {
+    let mut b = match stl_write(&quad()) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
     b[80] = 3;
-    assert!(stl_read(&b).is_err());
+    if !stl_read(&b).is_err() {
+        return false;
+    }
+    true
 }
 
-#[test]
-fn garbage_is_err() {
-    assert!(stl_read(&[]).is_err());
-    assert!(stl_read(&[1, 2, 3]).is_err());
-    assert!(stl_read(&[255; 200]).is_err());
+fn check_garbage_is_err() -> bool {
+    if !stl_read(&[]).is_err() {
+        return false;
+    }
+    if !stl_read(&[1, 2, 3]).is_err() {
+        return false;
+    }
+    if !stl_read(&[255; 200]).is_err() {
+        return false;
+    }
+    true
 }
 
-#[test]
-fn zero_triangles_roundtrip() {
+fn check_zero_triangles_roundtrip() -> bool {
     let m = Mesh { pos: Vec::new(), nrm: Vec::new(), uv: Vec::new(), idx: Vec::new() };
-    let b = stl_write(&m).ok().unwrap();
-    assert!(b.len() == 84);
-    let r = stl_read(&b).ok().unwrap();
-    assert!(r.idx.is_empty());
-    assert!(r.pos.is_empty());
+    let b = match stl_write(&m) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if b.len() != 84 {
+        return false;
+    }
+    let r = match stl_read(&b) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if !r.idx.is_empty() {
+        return false;
+    }
+    if !r.pos.is_empty() {
+        return false;
+    }
+    true
+}
+
+fn main() -> u8 {
+    if !check_binary_roundtrip_keeps_triangles() {
+        return 1;
+    }
+    if !check_ascii_one_facet() {
+        return 2;
+    }
+    if !check_ascii_truncated_is_err() {
+        return 3;
+    }
+    if !check_count_mismatch_is_err() {
+        return 4;
+    }
+    if !check_garbage_is_err() {
+        return 5;
+    }
+    if !check_zero_triangles_roundtrip() {
+        return 6;
+    }
+    0
 }

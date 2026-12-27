@@ -13,45 +13,101 @@ fn tri() -> Mesh {
     }
 }
 
-#[test]
-fn tri_is_valid() {
-    assert!(valid(&tri()));
+fn check_tri_is_valid() -> bool {
+    if !valid(&tri()) {
+        return false;
+    }
+    true
 }
 
-#[test]
-fn bad_index_is_invalid() {
+fn check_bad_index_is_invalid() -> bool {
     let mut m = tri();
     m.idx[2] = 3;
-    assert!(!valid(&m));
+    if valid(&m) {
+        return false;
+    }
+    true
 }
 
-#[test]
-fn obj_roundtrip() {
+fn check_obj_roundtrip() -> bool {
     let m = tri();
-    let b = obj_write(&m).ok().unwrap();
-    let r = obj_read(&b).ok().unwrap();
-    assert!(r.idx == m.idx);
+    let b = match obj_write(&m) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let r = match obj_read(&b) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if r.idx != m.idx {
+        return false;
+    }
+    true
 }
 
-#[test]
-fn ply_roundtrip() {
+fn check_ply_roundtrip() -> bool {
     let m = tri();
-    let b = ply_write(&m).ok().unwrap();
-    let r = ply_read(&b).ok().unwrap();
-    assert!(r.idx == m.idx);
+    let b = match ply_write(&m) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let r = match ply_read(&b) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if r.idx != m.idx {
+        return false;
+    }
+    true
 }
 
-#[test]
-fn stl_roundtrip_triangles() {
+fn check_stl_roundtrip_triangles() -> bool {
     let m = tri();
-    let b = stl_write(&m).ok().unwrap();
-    let r = stl_read(&b).ok().unwrap();
-    assert!(r.idx.len() == 3);
+    let b = match stl_write(&m) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let r = match stl_read(&b) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if r.idx.len() != 3 {
+        return false;
+    }
+    true
 }
 
-#[test]
-fn garbage_is_err_not_panic() {
-    assert!(obj_read(&[255, 0, 7]).is_err());
-    assert!(ply_read(&[]).is_err());
-    assert!(stl_read(&[1, 2, 3]).is_err());
+fn check_garbage_is_err_not_panic() -> bool {
+    if !obj_read(&[255, 0, 7]).is_err() {
+        return false;
+    }
+    if !ply_read(&[]).is_err() {
+        return false;
+    }
+    if !stl_read(&[1, 2, 3]).is_err() {
+        return false;
+    }
+    true
+}
+
+fn main() -> u8 {
+    if !check_tri_is_valid() {
+        return 1;
+    }
+    if !check_bad_index_is_invalid() {
+        return 2;
+    }
+    if !check_obj_roundtrip() {
+        return 3;
+    }
+    if !check_ply_roundtrip() {
+        return 4;
+    }
+    if !check_stl_roundtrip_triangles() {
+        return 5;
+    }
+    if !check_garbage_is_err_not_panic() {
+        return 6;
+    }
+    0
 }

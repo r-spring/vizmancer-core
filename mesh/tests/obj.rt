@@ -4,54 +4,118 @@
 
 use crate::{obj_read, obj_write, Mesh};
 
-#[test]
-fn obj_triangle_roundtrip_exact() {
+fn check_obj_triangle_roundtrip_exact() -> bool {
     let m = Mesh {
         pos: vec![0.1, -0.0, 1.0e-20, 1.0e20, 0.0, 0.0, 0.0, 1.0, 0.0],
         nrm: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
         uv: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
         idx: vec![0, 1, 2],
     };
-    let b = obj_write(&m).ok().unwrap();
-    let r = obj_read(&b).ok().unwrap();
-    assert!(r.pos == m.pos);
-    assert!(r.nrm == m.nrm);
-    assert!(r.uv == m.uv);
-    assert!(r.idx == m.idx);
+    let b = match obj_write(&m) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let r = match obj_read(&b) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if r.pos != m.pos {
+        return false;
+    }
+    if r.nrm != m.nrm {
+        return false;
+    }
+    if r.uv != m.uv {
+        return false;
+    }
+    if r.idx != m.idx {
+        return false;
+    }
+    true
 }
 
-#[test]
-fn obj_quad_is_fanned() {
-    let r = obj_read(b"# quad\r\no q\r\nv 0 0 0\r\nv 1 0 0\r\nv 1 1 0\r\nv 0 1 0\r\nf 1 2 3 4\r\n").ok().unwrap();
-    assert!(r.idx == vec![0, 1, 2, 0, 2, 3]);
+fn check_obj_quad_is_fanned() -> bool {
+    let r = match obj_read(b"# quad\r\no q\r\nv 0 0 0\r\nv 1 0 0\r\nv 1 1 0\r\nv 0 1 0\r\nf 1 2 3 4\r\n") {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if r.idx != vec![0, 1, 2, 0, 2, 3] {
+        return false;
+    }
+    true
 }
 
-#[test]
-fn obj_negative_index() {
-    let r = obj_read(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 1\nf -3//-1 -2//-1 -1//-1\n").ok().unwrap();
-    assert!(r.idx == vec![0, 1, 2]);
-    assert!(r.nrm.len() == 9);
+fn check_obj_negative_index() -> bool {
+    let r = match obj_read(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 1\nf -3//-1 -2//-1 -1//-1\n") {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if r.idx != vec![0, 1, 2] {
+        return false;
+    }
+    if r.nrm.len() != 9 {
+        return false;
+    }
+    true
 }
 
-#[test]
-fn obj_bad_index_is_err() {
-    assert!(obj_read(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 4\n").is_err());
-    assert!(obj_read(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n").is_err());
-    assert!(obj_read(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf -4 1 2\n").is_err());
+fn check_obj_bad_index_is_err() -> bool {
+    if !obj_read(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 4\n").is_err() {
+        return false;
+    }
+    if !obj_read(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n").is_err() {
+        return false;
+    }
+    if !obj_read(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf -4 1 2\n").is_err() {
+        return false;
+    }
+    true
 }
 
-#[test]
-fn obj_conflicting_normals_are_unsupported() {
+fn check_obj_conflicting_normals_are_unsupported() -> bool {
     let text = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 1\nvn 0 1 0\nf 1//1 2//1 3//1\nf 1//2 2//1 3//1\n";
     match obj_read(text) {
-        Ok(_) => assert!(false),
-        Err(e) => assert!(e.code == 2),
+        Ok(_) => return false,
+        Err(e) => {
+            if e.code != 2 {
+                return false;
+            }
+        }
     }
+    true
 }
 
-#[test]
-fn obj_garbage_is_err() {
-    assert!(obj_read(&[255, 0, 7]).is_err());
-    assert!(obj_read(b"v a b c\n").is_err());
-    assert!(obj_read(b"v 0 0\n").is_err());
+fn check_obj_garbage_is_err() -> bool {
+    if !obj_read(&[255, 0, 7]).is_err() {
+        return false;
+    }
+    if !obj_read(b"v a b c\n").is_err() {
+        return false;
+    }
+    if !obj_read(b"v 0 0\n").is_err() {
+        return false;
+    }
+    true
+}
+
+fn main() -> u8 {
+    if !check_obj_triangle_roundtrip_exact() {
+        return 1;
+    }
+    if !check_obj_quad_is_fanned() {
+        return 2;
+    }
+    if !check_obj_negative_index() {
+        return 3;
+    }
+    if !check_obj_bad_index_is_err() {
+        return 4;
+    }
+    if !check_obj_conflicting_normals_are_unsupported() {
+        return 5;
+    }
+    if !check_obj_garbage_is_err() {
+        return 6;
+    }
+    0
 }
