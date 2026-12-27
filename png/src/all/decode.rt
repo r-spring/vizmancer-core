@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! src: PNG3 s5 s7 s8 s9 s10 s11.2 s11.3.1 s13
+//! px row 0 = bottom row; the file's rows run top first
+//! ancillary: only tRNS read; others skipped, CRC unchecked. Bytes after IEND ignored
+
+use crate::all::filter::predict;
+use crate::all::sums::crc_step;
+use crate::all::zlib::zlib_unpack;
+use crate::all::{CHECKSUM, Fail, Image, LIMIT, MALFORMED, MAX_31, fail};
+
+pub(crate) static SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+const GRAY: u8 = 0;
+const RGB: u8 = 2;
+const PALETTE: u8 = 3;
+const GRAY_ALPHA: u8 = 4;
+const RGBA: u8 = 6;
+
+/// (first x, first y, step x, step y)
+static ADAM7: [(usize, usize, usize, usize); 7] =
+    [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)];
+static WHOLE: [(usize, usize, usize, usize); 1] = [(0, 0, 1, 1)];
+
+struct Chunk<'a> {
+    kind: [u8; 4],
+    data: &'a [u8],
+}
+
+/// The chunk at `at`, and the position after it.
+fn chunk(b: &[u8], at: usize) -> Result<(Chunk<'_>, usize), Fail> {
+    let left = b.len() - at;
+    if left < 12 {
+        return Err(fail(MALFORMED, "png: truncated"));
+    }
+    let len = be32(b, at);
+    if len > MAX_31 {
+        return Err(fail(MALFORMED, "png: chunk length over 2^31-1"));
+    }
+    let len = len as usize;
+    if len > left - 12 {
+        return Err(fail(MALFORMED, "png: truncated"));
+    }
+    let kind = [b[at + 4], b[at + 5], b[at + 6], b[at + 7]];
+    for x in kind {
+        if !x.is_ascii_alphabetic() {
+            return Err(fail(MALFORMED, "png: bad chunk type"));
+        }
+    }
+    let end = at + 8 + len;
+    let needed = is_critical(kind) || kind == *b"tRNS";
+    if needed && !crc_step(!0, &b[at + 4..end]) != be32(b, end) {
+        return Err(fail(CHECKSUM, "png: crc mismatch"));
+    }
+    Ok((Chunk { kind, data: &b[at + 8..end] }, end + 4))
+}
+
+fn is_critical(kind: [u8; 4]) -> bool {
+    kind[0] & 0x20 == 0
+}
+
+fn be32(b: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+fn be16(b: &[u8], at: usize) -> u16 {
+    u16::from_be_bytes([b[at], b[at + 1]])
+}
+
+struct Header {
+    w: u32,
+    h: u32,
+    depth: u8,
+    color: u8,
+    interlaced: bool,
+}
+
+impl Header {
+    fn read(d: &[u8]) -> Result<Header, Fail> {
+        if d.len() != 13 {
+            return Err(fail(MALFORMED, "png: bad IHDR length"));
+        }
+        let head = Header { w: be32(d, 0), h: be32(d, 4), depth: d[8], color: d[9], interlaced: d[12] == 1 };
+        if head.w == 0 || head.h == 0 || head.w > MAX_31 || head.h > MAX_31 {
+            return Err(fail(MALFORMED, "png: bad dimensions"));
+        }
+        let allowed = match head.color {
+            GRAY => matches!(head.depth, 1 | 2 | 4 | 8 | 16),
+            PALETTE => matches!(head.depth, 1 | 2 | 4 | 8),
+            RGB | GRAY_ALPHA | RGBA => matches!(head.depth, 8 | 16),
+            _ => false,
+        };
+        if !allowed {
+            return Err(fail(MALFORMED, "png: bad color type or bit depth"));
+        }
+        if d[10] != 0 || d[11] != 0 || d[12] > 1 {
+            return Err(fail(MALFORMED, "png: unknown compression, filter or interlace method"));
+        }
+        Ok(head)
+    }
+
+    fn bits_per_pixel(&self) -> usize {
+        let samples = match self.color {
+            RGB => 3,
+            GRAY_ALPHA => 2,
+            RGBA => 4,
+            _ => 1,
+        };
+        samples * self.depth as usize
+    }
+
+    fn passes(&self) -> &'static [(usize, usize, usize, usize)] {
+        if self.interlaced { &ADAM7[..] } else { &WHOLE[..] }
+    }
+
+    /// Columns, rows and row bytes without the filter byte. An empty pass has no rows.
+    fn pass_size(&self, pass: (usize, usize, usize, usize)) -> (usize, usize, usize) {
+        let (x0, y0, dx, dy) = pass;
+        let cols = (self.w as usize + dx - 1 - x0) / dx;
+        let rows = if cols == 0 { 0 } else { (self.h as usize + dy - 1 - y0) / dy };
+        (cols, rows, (cols * self.bits_per_pixel()).div_ceil(8))
+    }
+
+    /// Bytes of filtered rows in all passes; None on overflow.
+    fn raw_len(&self) -> Option<usize> {
+        let mut total = 0usize;
+        for &pass in self.passes() {
+            let (_, rows, stride) = self.pass_size(pass);
+            total = total.checked_add(rows.checked_mul(stride + 1)?)?;
+        }
+        Some(total)
+    }
+}
+
+/// How samples become colors.
+struct Colors {
+    palette: Vec<[u8; 4]>,
+    /// tRNS sample values at the file's depth: gray, or r g b.
+    clear: Option<[u16; 3]>,
+}
+
+fn read_palette(head: &Header, d: &[u8]) -> Result<Vec<[u8; 4]>, Fail> {
+    let n = d.len() / 3;
+    if head.color == GRAY || head.color == GRAY_ALPHA {
+        return Err(fail(MALFORMED, "png: PLTE in a gray image"));
+    }
+    if d.len() % 3 != 0 || n == 0 || n > 256 || (head.color == PALETTE && n > 1 << head.depth) {
+        return Err(fail(MALFORMED, "png: bad PLTE length"));
+    }
+    let mut palette = Vec::with_capacity(n);
+    for i in 0..n {
+        palette.push([d[3 * i], d[3 * i + 1], d[3 * i + 2], 255]);
+    }
+    Ok(palette)
+}
+
+fn read_transparency(head: &Header, colors: &mut Colors, d: &[u8]) -> Result<(), Fail> {
+    let bad = match head.color {
+        GRAY => d.len() != 2,
+        RGB => d.len() != 6,
+        PALETTE => d.len() > colors.palette.len(),
+        _ => true,
+    };
+    if bad {
+        return Err(fail(MALFORMED, "png: bad tRNS"));
+    }
+    // Below 16 bits only the low `depth` bits count
+    let mask = 0xffffu16 >> (16 - head.depth as u32);
+    match head.color {
+        GRAY => colors.clear = Some([be16(d, 0) & mask, 0, 0]),
+        RGB => colors.clear = Some([be16(d, 0) & mask, be16(d, 2) & mask, be16(d, 4) & mask]),
+        _ => {
+            for (i, &alpha) in d.iter().enumerate() {
+                colors.palette[i][3] = alpha;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn decode(b: &[u8]) -> Result<Image, Fail> {
+    if !b.starts_with(&SIGNATURE) {
+        return Err(fail(MALFORMED, "png: bad signature"));
+    }
+    let (first, mut at) = chunk(b, 8)?;
+    if first.kind != *b"IHDR" {
+        return Err(fail(MALFORMED, "png: IHDR is not first"));
+    }
+    let head = Header::read(first.data)?;
+    let mut colors = Colors { palette: Vec::new(), clear: None };
+    let mut packed: Vec<u8> = Vec::new();
+    let mut seen_data = false;
+    let mut data_ended = false;
+    loop {
+        let (c, next) = chunk(b, at)?;
+        at = next;
+        if c.kind == *b"IDAT" {
+            if data_ended {
+                return Err(fail(MALFORMED, "png: IDAT chunks are not consecutive"));
+            }
+            seen_data = true;
+            packed.extend_from_slice(c.data);
+            continue;
+        }
+        data_ended = seen_data;
+        if c.kind == *b"IEND" {
+            break;
+        } else if c.kind == *b"PLTE" {
+            if seen_data || !colors.palette.is_empty() || colors.clear.is_some() {
+                return Err(fail(MALFORMED, "png: misplaced PLTE"));
+            }
+            colors.palette = read_palette(&head, c.data)?;
+        } else if c.kind == *b"tRNS" {
+            if seen_data {
+                return Err(fail(MALFORMED, "png: misplaced tRNS"));
+            }
+            read_transparency(&head, &mut colors, c.data)?;
+        } else if is_critical(c.kind) {
+            return Err(fail(MALFORMED, "png: unknown critical chunk"));
+        }
+    }
+    if !seen_data {
+        return Err(fail(MALFORMED, "png: no IDAT"));
+    }
+    if head.color == PALETTE && colors.palette.is_empty() {
+        return Err(fail(MALFORMED, "png: no PLTE"));
+    }
+    let (w, h) = (head.w as usize, head.h as usize);
+    let sizes = (head.raw_len(), w.checked_mul(h).and_then(|n| n.checked_mul(4)));
+    let (Some(raw_len), Some(px_len)) = sizes else {
+        return Err(fail(LIMIT, "png: image too large"));
+    };
+    let mut raw = zlib_unpack(&packed, raw_len)?;
+    // `px` is allocated only once the rows exist, so a false header claims nothing; real rows can still expand 32x (1 bit gray)
+    if raw.len() != raw_len {
+        return Err(fail(MALFORMED, "png: too little image data"));
+    }
+    let mut px = vec![0u8; px_len];
+    let bpp = head.bits_per_pixel().div_ceil(8);
+    let mut row = 0;
+    for &pass in head.passes() {
+        let (x0, y0, dx, dy) = pass;
+        let (cols, rows, stride) = head.pass_size(pass);
+        for y in 0..rows {
+            unfilter(&mut raw, row, stride, bpp, y == 0)?;
+            let line = &raw[row + 1..row + 1 + stride];
+            let base = (h - 1 - (y0 + y * dy)) * w;
+            for x in 0..cols {
+                let rgba = pixel(&head, &colors, line, x)?;
+                let to = (base + x0 + x * dx) * 4;
+                px[to..to + 4].copy_from_slice(&rgba);
+            }
+            row += stride + 1;
+        }
+    }
+    Ok(Image { w: head.w, h: head.h, px })
+}
+
+/// Undoes the filter of the row whose filter byte is at `row`. The row before it is already done.
+fn unfilter(raw: &mut [u8], row: usize, stride: usize, bpp: usize, first: bool) -> Result<(), Fail> {
+    let kind = raw[row];
+    if kind > 4 {
+        return Err(fail(MALFORMED, "png: bad filter type"));
+    }
+    if kind == 0 {
+        return Ok(());
+    }
+    let cur = row + 1;
+    for i in 0..stride {
+        let a = if i >= bpp { raw[cur + i - bpp] } else { 0 };
+        let b = if first { 0 } else { raw[row - stride + i] };
+        let c = if first || i < bpp { 0 } else { raw[row - stride + i - bpp] };
+        raw[cur + i] = raw[cur + i].wrapping_add(predict(kind, a, b, c));
+    }
+    Ok(())
+}
+
+fn pixel(head: &Header, colors: &Colors, line: &[u8], x: usize) -> Result<[u8; 4], Fail> {
+    let rgba = match (head.color, head.depth) {
+        (RGBA, 8) => [line[4 * x], line[4 * x + 1], line[4 * x + 2], line[4 * x + 3]],
+        (RGBA, _) => [line[8 * x], line[8 * x + 2], line[8 * x + 4], line[8 * x + 6]],
+        (GRAY_ALPHA, 8) => {
+            let v = line[2 * x];
+            [v, v, v, line[2 * x + 1]]
+        }
+        (GRAY_ALPHA, _) => {
+            let v = line[4 * x];
+            [v, v, v, line[4 * x + 2]]
+        }
+        (RGB, 8) => {
+            let (r, g, b) = (line[3 * x], line[3 * x + 1], line[3 * x + 2]);
+            [r, g, b, alpha(colors, [r as u16, g as u16, b as u16])]
+        }
+        (RGB, _) => {
+            let a = alpha(colors, [be16(line, 6 * x), be16(line, 6 * x + 2), be16(line, 6 * x + 4)]);
+            [line[6 * x], line[6 * x + 2], line[6 * x + 4], a]
+        }
+        (GRAY, 16) => {
+            let v = line[2 * x];
+            [v, v, v, alpha(colors, [be16(line, 2 * x), 0, 0])]
+        }
+        (color, depth) => {
+            let bit = x * depth as usize;
+            let max = ((1u32 << depth) - 1) as u8;
+            let s = (line[bit / 8] >> (8 - depth as usize - bit % 8)) & max;
+            if color == PALETTE {
+                if s as usize >= colors.palette.len() {
+                    return Err(fail(MALFORMED, "png: palette index out of range"));
+                }
+                colors.palette[s as usize]
+            } else {
+                // 255/max is whole for depths 1 2 4 8
+                let v = s * (255 / max);
+                [v, v, v, alpha(colors, [s as u16, 0, 0])]
+            }
+        }
+    };
+    Ok(rgba)
+}
+
+fn alpha(colors: &Colors, samples: [u16; 3]) -> u8 {
+    match colors.clear {
+        Some(clear) if clear == samples => 0,
+        _ => 255,
+    }
+}

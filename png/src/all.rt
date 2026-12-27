@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! PNG<->RGBA8, zlib, deflate, crc32, adler32. contract=INTERFACES.md ##png
+//! Fail.code: 1 malformed 2 checksum 3 size limit 4 bad argument
+
+#![dialect(Rust)]
+
+mod decode;
+mod deflate;
+mod encode;
+mod filter;
+mod huffman;
+mod inflate;
+mod sums;
+mod tables;
+mod zlib;
+
+pub use decode::decode;
+pub use deflate::deflate;
+pub use encode::encode;
+pub use inflate::inflate;
+pub use sums::{adler32, crc32};
+pub use zlib::{zlib_pack, zlib_unpack};
+
+#[derive(Drop)]
+pub struct Fail {
+    pub code: i32,
+    pub msg: String,
+}
+
+#[derive(Drop)]
+pub struct Image {
+    pub w: u32,
+    pub h: u32,
+    pub px: Vec<u8>,
+}
+
+pub(crate) const MALFORMED: i32 = 1;
+pub(crate) const CHECKSUM: i32 = 2;
+pub(crate) const LIMIT: i32 = 3;
+pub(crate) const ARGUMENT: i32 = 4;
+
+/// PNG dimension and chunk length maximum, 2^31-1.
+pub(crate) const MAX_31: u32 = 0x7fff_ffff;
+
+pub(crate) fn fail(code: i32, msg: &str) -> Fail {
+    Fail { code, msg: msg.to_string() }
+}

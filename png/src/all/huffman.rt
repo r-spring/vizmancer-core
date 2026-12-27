@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! src: canonical codes RFC1951 s3.2.2; length limiting = own: halve frequencies and rebuild until it fits
+
+use crate::all::{Fail, MALFORMED, fail};
+
+const MAX_BITS: usize = 15;
+const FAST_BITS: u32 = 10;
+
+/// First canonical code of each length, and the count of codes of each length.
+fn first_codes(lens: &[u8]) -> ([u32; 16], [u32; 16]) {
+    let mut count = [0u32; 16];
+    for &l in lens {
+        count[l as usize] += 1;
+    }
+    count[0] = 0;
+    let mut first = [0u32; 16];
+    let mut code = 0u32;
+    for l in 1..=MAX_BITS {
+        code = (code + count[l - 1]) << 1;
+        first[l] = code;
+    }
+    (first, count)
+}
+
+/// Bit-reversed codes, ready for an LSB-first writer. `lens` must not be oversubscribed.
+pub(crate) fn codes(lens: &[u8]) -> Vec<u16> {
+    let (mut next, _) = first_codes(lens);
+    let mut out = vec![0u16; lens.len()];
+    for (i, &l) in lens.iter().enumerate() {
+        if l > 0 {
+            out[i] = (next[l as usize] as u16).reverse_bits() >> (16 - l as u32);
+            next[l as usize] += 1;
+        }
+    }
+    out
+}
+
+/// Code lengths <= `limit` for `freq`; 0 = unused. Needs 2^limit >= freq.len().
+pub(crate) fn lengths(freq: &[u32], limit: u8) -> Vec<u8> {
+    let mut weights = freq.to_vec();
+    loop {
+        let lens = unlimited(&weights);
+        let mut deepest = 0u8;
+        for &l in &lens {
+            deepest = deepest.max(l);
+        }
+        if deepest <= limit {
+            return lens;
+        }
+        for w in weights.iter_mut() {
+            *w = (*w + 1) / 2;
+        }
+    }
+}
+
+/// Huffman by two queues: sorted leaves, and joined nodes, which are made in ascending weight.
+fn unlimited(freq: &[u32]) -> Vec<u8> {
+    let mut lens = vec![0u8; freq.len()];
+    let mut order: Vec<u64> = Vec::new();
+    for (i, &f) in freq.iter().enumerate() {
+        if f > 0 {
+            order.push(((f as u64) << 16) | i as u64);
+        }
+    }
+    let n = order.len();
+    if n == 0 {
+        return lens;
+    }
+    if n == 1 {
+        lens[(order[0] & 0xffff) as usize] = 1;
+        return lens;
+    }
+    order.sort_unstable();
+    let total = 2 * n - 1;
+    let mut weight: Vec<u64> = Vec::with_capacity(total);
+    for &o in &order {
+        weight.push(o >> 16);
+    }
+    let mut parent = vec![0usize; total];
+    let mut leaf = 0;
+    let mut node = n;
+    while weight.len() < total {
+        let made = weight.len();
+        let mut sum = 0u64;
+        for _ in 0..2 {
+            let pick = if leaf < n && (node >= made || weight[leaf] <= weight[node]) {
+                leaf += 1;
+                leaf - 1
+            } else {
+                node += 1;
+                node - 1
+            };
+            sum += weight[pick];
+            parent[pick] = made;
+        }
+        weight.push(sum);
+    }
+    let mut depth = vec![0u8; total];
+    for i in (0..total - 1).rev() {
+        depth[i] = depth[parent[i]] + 1;
+    }
+    for i in 0..n {
+        lens[(order[i] & 0xffff) as usize] = depth[i];
+    }
+    lens
+}
+
+pub(crate) struct Decoder {
+    /// By the next FAST_BITS bits: symbol<<4 | length; 0 = longer code or none.
+    fast: Vec<u16>,
+    /// By length: end of its codes, left-justified to 15 bits.
+    end: [u32; 16],
+    first: [u32; 16],
+    /// By length: index into `symbols` of its first code.
+    start: [u32; 16],
+    symbols: Vec<u16>,
+}
+
+impl Decoder {
+    /// Refuses oversubscribed sets, and incomplete ones but for a single 1-bit code or none (RFC1951 s3.2.7).
+    pub(crate) fn new(lens: &[u8]) -> Result<Decoder, Fail> {
+        let (first, count) = first_codes(lens);
+        let mut used = 0u32;
+        let mut space = 0u32;
+        let mut start = [0u32; 16];
+        let mut end = [0u32; 16];
+        for l in 1..=MAX_BITS {
+            start[l] = used;
+            used += count[l];
+            space += count[l] << (MAX_BITS - l);
+            end[l] = space;
+        }
+        if space > 1 << MAX_BITS {
+            return Err(fail(MALFORMED, "deflate: oversubscribed code"));
+        }
+        if space < 1 << MAX_BITS && !(used == 0 || (used == 1 && count[1] == 1)) {
+            return Err(fail(MALFORMED, "deflate: incomplete code"));
+        }
+        let mut symbols = vec![0u16; used as usize];
+        let mut next = start;
+        for (i, &l) in lens.iter().enumerate() {
+            if l > 0 {
+                symbols[next[l as usize] as usize] = i as u16;
+                next[l as usize] += 1;
+            }
+        }
+        let mut fast = vec![0u16; 1 << FAST_BITS];
+        let reversed = codes(lens);
+        for (i, &l) in lens.iter().enumerate() {
+            if l > 0 && l as u32 <= FAST_BITS {
+                let mut at = reversed[i] as usize;
+                while at < fast.len() {
+                    fast[at] = ((i as u16) << 4) | l as u16;
+                    at += 1 << l;
+                }
+            }
+        }
+        Ok(Decoder { fast, end, first, start, symbols })
+    }
+
+    /// Symbol and length of the code at the low end of `bits`; None if no code matches.
+    pub(crate) fn find(&self, bits: u64) -> Option<(usize, u32)> {
+        let entry = self.fast[(bits & ((1 << FAST_BITS) - 1)) as usize];
+        if entry != 0 {
+            return Some(((entry >> 4) as usize, (entry & 15) as u32));
+        }
+        let v = ((bits & 0x7fff) as u16).reverse_bits() as u32 >> 1;
+        for l in FAST_BITS as usize + 1..=MAX_BITS {
+            if v < self.end[l] {
+                let index = self.start[l] + (v >> (MAX_BITS - l)) - self.first[l];
+                return Some((self.symbols[index as usize] as usize, l as u32));
+            }
+        }
+        None
+    }
+}

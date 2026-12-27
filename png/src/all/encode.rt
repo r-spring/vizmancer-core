@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! src: PNG3 s5 s11.2; row filter choice = least sum of absolute differences, s12.7
+//! px row 0 = bottom row; the file's rows run top first
+//! out: color type 6, depth 8, no interlace, no ancillary chunks
+
+use crate::all::decode::SIGNATURE;
+use crate::all::filter::predict;
+use crate::all::sums::crc_step;
+use crate::all::zlib::zlib_pack;
+use crate::all::{ARGUMENT, Fail, MAX_31, fail};
+
+const BPP: usize = 4;
+/// Largest IDAT that this writes.
+const PIECE: usize = 1 << 30;
+
+pub fn encode(w: u32, h: u32, px: &[u8]) -> Result<Vec<u8>, Fail> {
+    if w == 0 || h == 0 || w > MAX_31 || h > MAX_31 {
+        return Err(fail(ARGUMENT, "png: bad dimensions"));
+    }
+    let stride = w as usize * BPP;
+    if stride.checked_mul(h as usize) != Some(px.len()) {
+        return Err(fail(ARGUMENT, "png: pixel length is not w*h*4"));
+    }
+    let mut raw: Vec<u8> = Vec::with_capacity(px.len() + h as usize);
+    for y in (0..h as usize).rev() {
+        filter_row(px, y * stride, stride, &mut raw);
+    }
+    let mut head: Vec<u8> = Vec::new();
+    head.extend_from_slice(&w.to_be_bytes());
+    head.extend_from_slice(&h.to_be_bytes());
+    head.extend_from_slice(&[8, 6, 0, 0, 0]);
+
+    let mut out = SIGNATURE.to_vec();
+    chunk(&mut out, b"IHDR", &head);
+    for piece in zlib_pack(&raw).chunks(PIECE) {
+        chunk(&mut out, b"IDAT", piece);
+    }
+    chunk(&mut out, b"IEND", &[]);
+    Ok(out)
+}
+
+fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let crc = !crc_step(crc_step(!0, kind), data);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+/// Byte `i` of the row at `row`, less its prediction. The row above it is the next one in `px`.
+fn residual(px: &[u8], row: usize, stride: usize, i: usize, kind: u8) -> u8 {
+    let at = row + i;
+    let above = row + stride < px.len();
+    let a = if i >= BPP { px[at - BPP] } else { 0 };
+    let b = if above { px[at + stride] } else { 0 };
+    let c = if above && i >= BPP { px[at + stride - BPP] } else { 0 };
+    px[at].wrapping_sub(predict(kind, a, b, c))
+}
+
+fn filter_row(px: &[u8], row: usize, stride: usize, out: &mut Vec<u8>) {
+    let mut best = 0u8;
+    let mut least = u64::MAX;
+    for kind in 0..5u8 {
+        let mut sum = 0u64;
+        for i in 0..stride {
+            let r = residual(px, row, stride, i, kind) as u64;
+            sum += r.min(256 - r);
+        }
+        if sum < least {
+            least = sum;
+            best = kind;
+        }
+    }
+    out.push(best);
+    for i in 0..stride {
+        out.push(residual(px, row, stride, i, best));
+    }
+}

@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! src: RFC1951
+
+use crate::all::huffman::Decoder;
+use crate::all::tables::{
+    CODE_ORDER, DIST_BASE, DIST_EXTRA, END, LEN_BASE, LEN_EXTRA, fixed_distance_lengths, fixed_literal_lengths,
+};
+use crate::all::{Fail, LIMIT, MALFORMED, fail};
+
+/// LSB-first reader. `acc` holds `n` unread bits, zeros above them.
+struct Bits<'a> {
+    b: &'a [u8],
+    pos: usize,
+    acc: u64,
+    n: u32,
+}
+
+impl Bits<'_> {
+    fn fill(&mut self) {
+        while self.n <= 56 && self.pos < self.b.len() {
+            self.acc |= (self.b[self.pos] as u64) << self.n;
+            self.pos += 1;
+            self.n += 8;
+        }
+    }
+
+    fn skip(&mut self, k: u32) -> Result<(), Fail> {
+        if k > self.n {
+            return Err(fail(MALFORMED, "deflate: truncated"));
+        }
+        self.acc >>= k;
+        self.n -= k;
+        Ok(())
+    }
+
+    fn take(&mut self, k: u32) -> Result<usize, Fail> {
+        if self.n < k {
+            self.fill();
+        }
+        let v = self.acc & ((1u64 << k) - 1);
+        self.skip(k)?;
+        Ok(v as usize)
+    }
+
+    fn symbol(&mut self, code: &Decoder) -> Result<usize, Fail> {
+        if self.n < 15 {
+            self.fill();
+        }
+        match code.find(self.acc) {
+            Some((symbol, len)) => {
+                self.skip(len)?;
+                Ok(symbol)
+            }
+            None => Err(fail(MALFORMED, "deflate: invalid code")),
+        }
+    }
+
+    /// Drops the rest of the current byte, and gives the position of the next one.
+    fn align(&mut self) -> usize {
+        self.pos -= (self.n / 8) as usize;
+        self.acc = 0;
+        self.n = 0;
+        self.pos
+    }
+}
+
+pub fn inflate(b: &[u8], max: usize) -> Result<Vec<u8>, Fail> {
+    let (out, _) = inflate_prefix(b, max)?;
+    Ok(out)
+}
+
+/// Also gives the number of input bytes that the stream took.
+pub(crate) fn inflate_prefix(b: &[u8], max: usize) -> Result<(Vec<u8>, usize), Fail> {
+    let mut bits = Bits { b, pos: 0, acc: 0, n: 0 };
+    let mut out: Vec<u8> = Vec::new();
+    // Built once: a small input can hold very many fixed blocks
+    let fixed_literals = Decoder::new(&fixed_literal_lengths())?;
+    let fixed_distances = Decoder::new(&fixed_distance_lengths())?;
+    loop {
+        let last = bits.take(1)? == 1;
+        match bits.take(2)? {
+            0 => stored(&mut bits, &mut out, max)?,
+            1 => compressed(&mut bits, &fixed_literals, &fixed_distances, &mut out, max)?,
+            2 => {
+                let (literals, distances) = dynamic_codes(&mut bits)?;
+                compressed(&mut bits, &literals, &distances, &mut out, max)?;
+            }
+            _ => return Err(fail(MALFORMED, "deflate: reserved block type")),
+        }
+        if last {
+            return Ok((out, bits.align()));
+        }
+    }
+}
+
+fn stored(bits: &mut Bits<'_>, out: &mut Vec<u8>, max: usize) -> Result<(), Fail> {
+    let at = bits.align();
+    let b = bits.b;
+    if b.len() - at < 4 {
+        return Err(fail(MALFORMED, "deflate: truncated"));
+    }
+    let len = b[at] as usize | (b[at + 1] as usize) << 8;
+    let check = b[at + 2] as usize | (b[at + 3] as usize) << 8;
+    if len ^ check != 0xffff {
+        return Err(fail(MALFORMED, "deflate: stored length mismatch"));
+    }
+    if b.len() - at - 4 < len {
+        return Err(fail(MALFORMED, "deflate: truncated"));
+    }
+    if len > max - out.len() {
+        return Err(fail(LIMIT, "deflate: output over limit"));
+    }
+    out.extend_from_slice(&b[at + 4..at + 4 + len]);
+    bits.pos = at + 4 + len;
+    Ok(())
+}
+
+fn dynamic_codes(bits: &mut Bits<'_>) -> Result<(Decoder, Decoder), Fail> {
+    let literals = bits.take(5)? + 257;
+    let distances = bits.take(5)? + 1;
+    let sent = bits.take(4)? + 4;
+    if literals > 286 || distances > 30 {
+        return Err(fail(MALFORMED, "deflate: too many codes"));
+    }
+    let mut lens = [0u8; 19];
+    for i in 0..sent {
+        lens[CODE_ORDER[i] as usize] = bits.take(3)? as u8;
+    }
+    let code = Decoder::new(&lens)?;
+    let total = literals + distances;
+    let mut all: Vec<u8> = Vec::with_capacity(total);
+    while all.len() < total {
+        let symbol = bits.symbol(&code)?;
+        let (value, count) = match symbol {
+            16 => {
+                if all.is_empty() {
+                    return Err(fail(MALFORMED, "deflate: repeat without a length"));
+                }
+                (all[all.len() - 1], 3 + bits.take(2)?)
+            }
+            17 => (0, 3 + bits.take(3)?),
+            18 => (0, 11 + bits.take(7)?),
+            _ => (symbol as u8, 1),
+        };
+        if count > total - all.len() {
+            return Err(fail(MALFORMED, "deflate: too many code lengths"));
+        }
+        for _ in 0..count {
+            all.push(value);
+        }
+    }
+    if all[END] == 0 {
+        return Err(fail(MALFORMED, "deflate: no end of block code"));
+    }
+    Ok((Decoder::new(&all[..literals])?, Decoder::new(&all[literals..])?))
+}
+
+fn compressed(
+    bits: &mut Bits<'_>,
+    literals: &Decoder,
+    distances: &Decoder,
+    out: &mut Vec<u8>,
+    max: usize,
+) -> Result<(), Fail> {
+    loop {
+        let symbol = bits.symbol(literals)?;
+        if symbol < END {
+            if out.len() >= max {
+                return Err(fail(LIMIT, "deflate: output over limit"));
+            }
+            out.push(symbol as u8);
+            continue;
+        }
+        if symbol == END {
+            return Ok(());
+        }
+        let l = symbol - 257;
+        if l >= LEN_BASE.len() {
+            return Err(fail(MALFORMED, "deflate: invalid length symbol"));
+        }
+        let len = LEN_BASE[l] as usize + bits.take(LEN_EXTRA[l] as u32)?;
+        let d = bits.symbol(distances)?;
+        if d >= DIST_BASE.len() {
+            return Err(fail(MALFORMED, "deflate: invalid distance symbol"));
+        }
+        let dist = DIST_BASE[d] as usize + bits.take(DIST_EXTRA[d] as u32)?;
+        if dist > out.len() {
+            return Err(fail(MALFORMED, "deflate: distance before start"));
+        }
+        if len > max - out.len() {
+            return Err(fail(LIMIT, "deflate: output over limit"));
+        }
+        let from = out.len() - dist;
+        if dist >= len {
+            out.extend_from_within(from..from + len);
+        } else {
+            for i in 0..len {
+                let x = out[from + i];
+                out.push(x);
+            }
+        }
+    }
+}
