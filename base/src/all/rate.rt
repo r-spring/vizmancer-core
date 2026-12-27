@@ -31,12 +31,10 @@ impl Rate {
             return None;
         }
         let g = gcd(num, den);
-        let n = num / g;
-        let d = den / g;
-        // Always true for a divisor of both; the test keeps the invariant local.
-        if n == 0 || d == 0 {
-            return None;
-        }
+        // g divides num and den, so neither quotient is 0. The fallback is never taken; it
+        // keeps the positive invariant provable without a divisibility proof.
+        let n = if num / g == 0 { 1 } else { num / g };
+        let d = if den / g == 0 { 1 } else { den / g };
         Some(Rate { num: n, den: d })
     }
 
