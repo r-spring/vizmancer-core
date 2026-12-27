@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # vz: proof-checked builds, no Bazel, no unproved step.
-# cmd: build [crate..] | test [crate..] | fmt [crate..] | compiler | pack ; no crate = every top dir with CRATE.txt; deps are added
+# cmd: build [crate..] | test [crate..] | fmt [crate..] | compiler | pack | std (prove it only) | key (its folder's name) ; no crate = every top dir with CRATE.txt; deps are added
 # out: `ok|FAIL|SKIP crate step secs [note]`, FAIL + <=40 log lines + `log: path`; last `vz: N ok N fail N skip`; also to $GITHUB_STEP_SUMMARY
 #      std:* lines appear only while std is (re)proved. exit 0=no FAIL, 1=FAIL, 2=setup refused
 # crate: NAME/CRATE.txt keys deps clibs axioms; src/{lib,main}.{rt,rs}; optional specs/ proofs/ lemmas/ (*.antt only); main => out/bin/NAME
@@ -10,7 +10,7 @@
 #      VZ_MEM_GB=memory to plan with  VZ_TEST_TIMEOUT=secs(120)  CC=cc  RATTLE_FORMAT=formatter executable for fmt
 # pins: PREBUILT below | toolchain.sha256 (self-built compiler) | toolchain.src (source commit)
 # files: out/std-KEY (proved std+logic, reusable; old keys may be deleted by hand) out/crate out/test out/bin out/log
-#      std.sha256=hashes of packed std (cache, /mnt/project-files/toolchain, release); VZ_PROVE_STD=1 proves it instead
+#      std.sha256=hashes of packed std (cache, /mnt/project-files/toolchain/std/*.part.*); VZ_PROVE_STD=1 proves it instead
 # trust: out/std-KEY/*.ok is believed, as Bazel believes its cache; every other proof step runs afresh with an empty <output>.cache
 set -uo pipefail
 export LC_ALL=C
@@ -24,7 +24,7 @@ CACHE=${HOME:?}/.cache/vizmancer
 PREBUILT=f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
 COMMIT=$(< "$HERE/toolchain.src")
 TAG=${COMMIT:0:9}
-RELEASE=https://github.com/r-spring/vizmancer-core/releases/download/toolchain-$TAG/rattle-$TAG
+DOWNLOAD=https://github.com/disturbing/rattle/releases/download/toolchain-$TAG/rattle-linux-x86_64.gz # named by Rob; trusted only by its sha256
 CLIBS_ALLOWED=' vulkan asound '
 FOREIGN_STACK=$((4 << 20)) # C drivers need more than rattle's 100 KiB; has to fit in `ulimit -s` with main's own
 THREADS=$(nproc)
@@ -69,7 +69,7 @@ find_compiler() {
     return
   fi
   mkdir -p "$CACHE"
-  for it in "$cached" "/mnt/project-files/toolchain/rattle-$TAG" "$RELEASE"; do
+  for it in "$cached" "/mnt/project-files/toolchain/rattle-$TAG" "$DOWNLOAD"; do
     if [[ $it == "$cached" ]]; then
       [[ -f $it && -x $it ]] || continue
       sha=$(sha_of "$it")
@@ -80,7 +80,7 @@ find_compiler() {
     [[ $it == https:* || -f $it ]] || continue
     tmp=$(mktemp "$CACHE/tmp.XXXXXX") || { WHY="can't write to $CACHE"; return 1; }
     if [[ $it == https:* ]]; then
-      curl -fsSL --retry 3 -o "$tmp" "$it" 2> /dev/null || { rm -f -- "${tmp:?}"; note "no compiler at $it"; continue; }
+      curl -fsSL --retry 3 "$it" 2> /dev/null | gzip -dc > "$tmp" 2> /dev/null || { rm -f -- "${tmp:?}"; note "no compiler at $it"; continue; }
     else
       cp "$it" "$tmp"
     fi
@@ -93,7 +93,7 @@ find_compiler() {
     rm -f -- "${tmp:?}"
     note "refused $it: sha256 $sha isn't pinned"
   done
-  WHY="no compiler with a pinned sha256 (\$RATTLE, $cached, /mnt/project-files/toolchain, release)"
+  WHY="no compiler with a pinned sha256 (\$RATTLE, $cached, /mnt/project-files/toolchain, download)"
   return 1
 }
 
@@ -492,20 +492,20 @@ run_units() {
 
 # Sets STD to the folder for this compiler, source and way of proving. It can be moved: only logic.list has whole paths.
 # If std isn't proved yet, takes a packed copy whose sha256 is in std.sha256.
+std_key() {
+  KEY=$({ echo "$COMPILER_SHA $COMMIT $STD_REV"; declare -p STD_DEPS STD_DEPTH STD_OPEN; } | sha256sum)
+  KEY=std-${KEY:0:16}
+}
 begin_std() {
   local key it tmp sha
-  key=$({ echo "$COMPILER_SHA $COMMIT $STD_REV"; declare -p STD_DEPS STD_DEPTH STD_OPEN; } | sha256sum)
-  key=std-${key:0:16}
+  std_key
+  key=$KEY
   STD=$OUT/$key
   mkdir -p "$STD"
   if [[ ! -e $STD/std.ok && -z ${VZ_PROVE_STD:-} ]] && sha=$(grep -s "  $key.tgz\$" "$HERE/std.sha256"); then
     tmp=$CACHE/$key.tgz
-    for it in "$tmp" "/mnt/project-files/toolchain/$key.tgz" "${RELEASE%/*}/$key.tgz"; do
-      case $it in
-        "$tmp") ;;
-        https:*) curl -fsSL --retry 3 -o "$tmp" "$it" 2> /dev/null ;;
-        *) [[ -f $it ]] && cp "$it" "$tmp" ;;
-      esac
+    for it in "$tmp" "/mnt/project-files/toolchain/std/$key.tgz"; do
+      [[ $it == "$tmp" ]] || cat "$it".part.* > "$tmp" 2> /dev/null
       [[ -f $tmp && $(sha_of "$tmp") == "${sha%% *}" ]] || continue
       tar -C "$STD" --no-same-owner -xzf "$tmp" && break
       note "can't unpack $tmp"
@@ -537,9 +537,9 @@ pick() {
 
 build() {
   local mode=$1 units=(s:logic) it file crates
-  pick "${@:2}"
+  if [[ $mode == std ]]; then PICKED=(std); else pick "${@:2}"; fi
   ((${#PICKED[@]})) || { note 'no crate has a CRATE.txt'; finish; }
-  for it in "${PICKED[@]}"; do ! is_std "$it" || die "bad crate name $it"; done
+  for it in "${PICKED[@]}"; do [[ $mode == std ]] || ! is_std "$it" || die "bad crate name $it"; done
   closure "${PICKED[@]}"
   crates=("${BELOW[@]}")
   find_compiler || die "$WHY"
@@ -594,6 +594,8 @@ case ${1:-} in
   build | test) build "$@" ;;
   fmt) format "${@:2}" ;;
   pack) pack ;;
+  std) build std ;;
+  key) find_compiler || die "$WHY"; std_key; echo "$KEY" ;;
   compiler) if find_compiler; then echo "$COMPILER"; else note "$WHY"; exit 2; fi ;;
   *) sed -n '3,/^set /{/^#/p}' "$SELF" >&2; exit 2 ;;
 esac
