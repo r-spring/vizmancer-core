@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+//! biquad tests.
+
+use dsp::{design, Biquad, Coeffs, Kind};
+
+const RATE: u32 = 48000;
+const F0: f32 = 1000.0;
+
+fn ok<T, E>(r: Result<T, E>) -> T {
+    match r {
+        Ok(v) => v,
+        Err(_) => panic!("unexpected Err"),
+    }
+}
+
+fn code<T>(r: Result<T, dsp::Fail>) -> i32 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => e.code,
+    }
+}
+
+fn near(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+fn check_params() {
+    let k = Kind::Peak;
+    let e = dsp::E_PARAM;
+    let nan = f32::NAN;
+    let inf = f32::INFINITY;
+    assert!(code(design(k, 0, F0, 1.0, 0.0)) == e);
+    assert!(code(design(k, dsp::MAX_RATE + 1, F0, 1.0, 0.0)) == e);
+    assert!(code(design(k, dsp::MAX_RATE, F0, 1.0, 0.0)) == 0);
+    assert!(code(design(k, RATE, 0.0, 1.0, 0.0)) == e);
+    assert!(code(design(k, RATE, -1.0, 1.0, 0.0)) == e);
+    assert!(code(design(k, RATE, 24000.0, 1.0, 0.0)) == e);
+    assert!(code(design(k, RATE, 23999.0, 1.0, 0.0)) == 0);
+    assert!(code(design(k, RATE, nan, 1.0, 0.0)) == e);
+    assert!(code(design(k, RATE, inf, 1.0, 0.0)) == e);
+    assert!(code(design(k, RATE, F0, 0.0, 0.0)) == e);
+    assert!(code(design(k, RATE, F0, -1.0, 0.0)) == e);
+    assert!(code(design(k, RATE, F0, nan, 0.0)) == e);
+    assert!(code(design(k, RATE, F0, inf, 0.0)) == e);
+    assert!(code(design(k, RATE, F0, 1.0, 120.0)) == 0);
+    assert!(code(design(k, RATE, F0, 1.0, -120.0)) == 0);
+    assert!(code(design(k, RATE, F0, 1.0, 120.5)) == e);
+    assert!(code(design(k, RATE, F0, 1.0, -120.5)) == e);
+    assert!(code(design(k, RATE, F0, 1.0, nan)) == e);
+    // gain is validated for kinds that ignore it
+    assert!(code(design(Kind::Lowpass, RATE, F0, 1.0, nan)) == e);
+}
+
+fn identity() -> Coeffs {
+    Coeffs { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 }
+}
+
+fn check_shape() {
+    let e = dsp::E_SHAPE;
+    assert!(code(Biquad::new(identity(), 0)) == e);
+    assert!(code(Biquad::new(identity(), dsp::MAX_CH + 1)) == e);
+    assert!(code(Biquad::new(identity(), 1)) == 0);
+    assert!(code(Biquad::new(identity(), dsp::MAX_CH)) == 0);
+
+    // bad length: pcm and state untouched
+    let delay = Coeffs { b0: 0.0, b1: 1.0, b2: 0.0, a1: 0.0, a2: 0.0 };
+    let mut f = ok(Biquad::new(delay, 2));
+    let mut first = [3.0f32, 4.0];
+    ok(f.process(&mut first));
+    let mut bad = [7.0f32, 8.0, 9.0];
+    assert!(code(f.process(&mut bad)) == e);
+    assert!(bad[0] == 7.0 && bad[1] == 8.0 && bad[2] == 9.0);
+    let mut next = [0.0f32, 0.0];
+    ok(f.process(&mut next));
+    assert!(next[0] == 3.0 && next[1] == 4.0);
+    let mut empty: [f32; 0] = [];
+    ok(f.process(&mut empty));
+}
+
+/// |H(e^jw)|
+fn mag(c: Coeffs, w: f64) -> f64 {
+    let c1 = w.cos();
+    let s1 = w.sin();
+    let c2 = (2.0 * w).cos();
+    let s2 = (2.0 * w).sin();
+    let nr = c.b0 + c.b1 * c1 + c.b2 * c2;
+    let ni = c.b1 * s1 + c.b2 * s2;
+    let dr = 1.0 + c.a1 * c1 + c.a2 * c2;
+    let di = c.a1 * s1 + c.a2 * s2;
+    ((nr * nr + ni * ni) / (dr * dr + di * di)).sqrt()
+}
+
+/// measured gain. which: 0 DC, 1 Nyquist, 2 sine at F0
+fn measure(c: Coeffs, which: u32) -> f64 {
+    let mut pcm: Vec<f32> = Vec::new();
+    let w = 2.0 * std::f64::consts::PI * (F0 as f64) / (RATE as f64);
+    let mut i = 0;
+    while i < 9600 {
+        let v = if which == 0 {
+            0.5
+        } else if which == 1 {
+            if i % 2 == 0 { 0.5 } else { -0.5 }
+        } else {
+            0.5 * (w * (i as f64)).sin()
+        };
+        pcm.push(v as f32);
+        i += 1;
+    }
+    let mut f = ok(Biquad::new(c, 1));
+    ok(f.process(&mut pcm));
+    // RMS over the last 100 periods of F0
+    let mut sum = 0.0f64;
+    let mut j = 4800;
+    while j < 9600 {
+        let y = pcm[j] as f64;
+        sum += y * y;
+        j += 1;
+    }
+    let rms = (sum / 4800.0).sqrt();
+    let rms_in = if which == 2 { 0.5 / 2.0f64.sqrt() } else { 0.5 };
+    rms / rms_in
+}
+
+fn check_kind(kind: Kind, q: f32, db: f32, dc: f64, ny: f64, mid: f64) {
+    let c = ok(design(kind, RATE, F0, q, db));
+    let pi = std::f64::consts::PI;
+    let w0 = 2.0 * pi * (F0 as f64) / (RATE as f64);
+    assert!(near(mag(c, 0.0), dc, 1e-9));
+    assert!(near(mag(c, pi), ny, 1e-9));
+    assert!(near(mag(c, w0), mid, 1e-9));
+    assert!(near(measure(c, 0), dc, 1e-5));
+    assert!(near(measure(c, 1), ny, 1e-5));
+    assert!(near(measure(c, 2), mid, 1e-5));
+}
+
+fn check_gains() {
+    let q = 2.0f32;
+    let db = 12.0f32;
+    let g = 10.0f64.powf(12.0 / 20.0);
+    let a = 10.0f64.powf(12.0 / 40.0);
+    check_kind(Kind::Lowpass, q, db, 1.0, 0.0, 2.0);
+    check_kind(Kind::Highpass, q, db, 0.0, 1.0, 2.0);
+    check_kind(Kind::Bandpass, q, db, 0.0, 0.0, 1.0);
+    check_kind(Kind::Notch, q, db, 1.0, 1.0, 0.0);
+    check_kind(Kind::Allpass, q, db, 1.0, 1.0, 1.0);
+    check_kind(Kind::Peak, q, db, 1.0, 1.0, g);
+    check_kind(Kind::LowShelf, q, db, g, 1.0, a);
+    check_kind(Kind::HighShelf, q, db, 1.0, g, a);
+    check_kind(Kind::Peak, q, -12.0, 1.0, 1.0, 1.0 / g);
+    check_kind(Kind::LowShelf, q, -12.0, 1.0 / g, 1.0, 1.0 / a);
+    check_kind(Kind::HighShelf, q, -12.0, 1.0, 1.0 / g, 1.0 / a);
+}
+
+fn noise(n: usize, seed: u32) -> Vec<f32> {
+    let mut v: Vec<f32> = Vec::new();
+    let mut s = seed;
+    let mut i = 0;
+    while i < n {
+        s = (s % 65537) * 75 % 65537;
+        v.push((s as f32) / 65537.0 - 0.5);
+        i += 1;
+    }
+    v
+}
+
+fn check_split() {
+    let c = ok(design(Kind::Peak, RATE, F0, 2.0, 9.0));
+    let mut whole = noise(300, 1);
+    let mut parts = noise(300, 1);
+    let mut f = ok(Biquad::new(c, 3));
+    ok(f.process(&mut whole));
+    let mut g = ok(Biquad::new(c, 3));
+    ok(g.process(&mut parts[0..3]));
+    ok(g.process(&mut parts[3..3]));
+    ok(g.process(&mut parts[3..150]));
+    // same coefficients again: state kept
+    g.set(c);
+    ok(g.process(&mut parts[150..300]));
+    let mut i = 0;
+    while i < 300 {
+        assert!(whole[i] == parts[i]);
+        i += 1;
+    }
+}
+
+fn check_channels() {
+    let c = ok(design(Kind::Lowpass, RATE, F0, 0.707, 0.0));
+    let left = noise(100, 2);
+    let right = noise(100, 3);
+    let mut both: Vec<f32> = Vec::new();
+    let mut i = 0;
+    while i < 100 {
+        both.push(left[i]);
+        both.push(right[i]);
+        i += 1;
+    }
+    let mut f = ok(Biquad::new(c, 2));
+    ok(f.process(&mut both));
+    let mut l = noise(100, 2);
+    let mut r = noise(100, 3);
+    let mut fl = ok(Biquad::new(c, 1));
+    ok(fl.process(&mut l));
+    let mut fr = ok(Biquad::new(c, 1));
+    ok(fr.process(&mut r));
+    let mut k = 0;
+    while k < 100 {
+        assert!(both[2 * k] == l[k]);
+        assert!(both[2 * k + 1] == r[k]);
+        k += 1;
+    }
+}
+
+fn check_non_finite() {
+    let c = ok(design(Kind::Lowpass, RATE, F0, 0.707, 0.0));
+    let mut dirty = noise(100, 4);
+    let mut clean = noise(100, 4);
+    dirty[10] = f32::NAN;
+    dirty[20] = f32::INFINITY;
+    dirty[30] = f32::NEG_INFINITY;
+    clean[10] = 0.0;
+    clean[20] = 0.0;
+    clean[30] = 0.0;
+    let mut f = ok(Biquad::new(c, 1));
+    ok(f.process(&mut dirty));
+    let mut g = ok(Biquad::new(c, 1));
+    ok(g.process(&mut clean));
+    let mut i = 0;
+    while i < 100 {
+        assert!(dirty[i].is_finite());
+        assert!(dirty[i] == clean[i]);
+        i += 1;
+    }
+}
+
+fn check_state() {
+    // set keeps state, reset zeroes it
+    let delay = Coeffs { b0: 0.0, b1: 1.0, b2: 0.0, a1: 0.0, a2: 0.0 };
+    let mut f = ok(Biquad::new(delay, 1));
+    let mut a = [5.0f32];
+    ok(f.process(&mut a));
+    f.set(identity());
+    let mut b = [1.0f32];
+    ok(f.process(&mut b));
+    assert!(b[0] == 6.0);
+    f.set(delay);
+    let mut d = [5.0f32];
+    ok(f.process(&mut d));
+    f.reset();
+    let mut e = [0.0f32];
+    ok(f.process(&mut e));
+    assert!(e[0] == 0.0);
+
+    // integrator holding 1e-31: flushed
+    let tiny = Coeffs { b0: 1e-31, b1: 0.0, b2: 0.0, a1: -1.0, a2: 0.0 };
+    let mut g = ok(Biquad::new(tiny, 1));
+    let mut h = [1.0f32, 0.0];
+    ok(g.process(&mut h));
+    assert!(h[0] > 0.0);
+    assert!(h[1] == 0.0);
+}
+
+fn main() {
+    check_params();
+    check_shape();
+    check_gains();
+    check_split();
+    check_channels();
+    check_non_finite();
+    check_state();
+}
