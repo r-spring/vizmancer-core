@@ -1,11 +1,234 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![dialect(Rust)]
 
-use crate::err::{fail, Fail, TODO};
+// Wrong type, missing field, bad enum => SCHEMA; index or number out of range => RANGE.
+use crate::err::{fail, Fail, RANGE, SCHEMA};
+use crate::field;
+use crate::j;
 use crate::j::Val;
-use crate::model::{Camera, Material, Sampler, Texture};
+use crate::model::{Alpha, Camera, Material, Proj, Sampler, TexRef, Texture};
 
-pub fn materials(root: &Val, ntex: usize) -> Result<Vec<Material>, Fail> { Err(fail(TODO, "materials")) }
-pub fn textures(root: &Val, nimg: usize, nsamp: usize) -> Result<Vec<Texture>, Fail> { Err(fail(TODO, "textures")) }
-pub fn samplers(root: &Val) -> Result<Vec<Sampler>, Fail> { Err(fail(TODO, "samplers")) }
-pub fn cameras(root: &Val) -> Result<Vec<Camera>, Fail> { Err(fail(TODO, "cameras")) }
+#[never_panics]
+fn need_obj(v: &Val, what: &str) -> Result<(), Fail> {
+    if j::is_obj(v) { Ok(()) } else { Err(fail(SCHEMA, what)) }
+}
+
+/// textureInfo object, already checked to be an object.
+#[never_panics]
+fn tex_info(t: &Val, ntex: usize) -> Result<TexRef, Fail> {
+    let tex = match field::index(t, "index", ntex)? { Some(i) => i, None => return Err(fail(SCHEMA, "index")) };
+    let set = match field::uint(t, "texCoord")? { Some(s) => s, None => 0 };
+    if set > u32::MAX as usize { return Err(fail(RANGE, "texCoord")); }
+    Ok(TexRef { tex: tex, set: set as u32 })
+}
+
+#[never_panics]
+fn tex_ref(v: &Val, key: &str, ntex: usize) -> Result<Option<TexRef>, Fail> {
+    match field::obj(v, key)? { None => Ok(None), Some(t) => Ok(Some(tex_info(t, ntex)?)) }
+}
+
+#[never_panics]
+fn unit(x: f32, what: &str) -> Result<f32, Fail> {
+    if x >= 0.0 && x <= 1.0 { Ok(x) } else { Err(fail(RANGE, what)) }
+}
+
+#[never_panics]
+fn alpha_mode(m: &Val) -> Result<Alpha, Fail> {
+    let x = match j::get(m, "alphaMode") { None => return Ok(Alpha::Opaque), Some(x) => x };
+    let s = match j::text(x) { Some(s) => s, None => return Err(fail(SCHEMA, "alphaMode")) };
+    if s == "OPAQUE" { Ok(Alpha::Opaque) }
+    else if s == "MASK" { Ok(Alpha::Mask) }
+    else if s == "BLEND" { Ok(Alpha::Blend) }
+    else { Err(fail(SCHEMA, "alphaMode")) }
+}
+
+#[never_panics]
+fn material(m: &Val, ntex: usize) -> Result<Material, Fail> {
+    need_obj(m, "material")?;
+    let mut base: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+    let mut metal: f32 = 1.0;
+    let mut rough: f32 = 1.0;
+    let mut base_tex = None;
+    let mut mr_tex = None;
+    match field::obj(m, "pbrMetallicRoughness")? {
+        None => {}
+        Some(p) => {
+            base = field::floats_n(p, "baseColorFactor", base)?;
+            let mut i = 0;
+            while i < base.len() {
+                unit(base[i], "baseColorFactor")?;
+                i += 1;
+            }
+            metal = unit(field::float(p, "metallicFactor", 1.0)?, "metallicFactor")?;
+            rough = unit(field::float(p, "roughnessFactor", 1.0)?, "roughnessFactor")?;
+            base_tex = tex_ref(p, "baseColorTexture", ntex)?;
+            mr_tex = tex_ref(p, "metallicRoughnessTexture", ntex)?;
+        }
+    }
+    let mut normal_tex = None;
+    let mut normal_scale: f32 = 1.0;
+    match field::obj(m, "normalTexture")? {
+        None => {}
+        Some(t) => {
+            normal_tex = Some(tex_info(t, ntex)?);
+            normal_scale = field::float(t, "scale", 1.0)?;
+        }
+    }
+    let mut occ_tex = None;
+    let mut occ_strength: f32 = 1.0;
+    match field::obj(m, "occlusionTexture")? {
+        None => {}
+        Some(t) => {
+            occ_tex = Some(tex_info(t, ntex)?);
+            occ_strength = unit(field::float(t, "strength", 1.0)?, "strength")?;
+        }
+    }
+    let zero: [f32; 3] = [0.0, 0.0, 0.0];
+    let emissive = field::floats_n(m, "emissiveFactor", zero)?;
+    let mut i = 0;
+    while i < emissive.len() {
+        unit(emissive[i], "emissiveFactor")?;
+        i += 1;
+    }
+    let cutoff = field::float(m, "alphaCutoff", 0.5)?;
+    if cutoff < 0.0 { return Err(fail(RANGE, "alphaCutoff")); }
+    Ok(Material {
+        name: field::text(m, "name")?, base: base, base_tex: base_tex,
+        metal: metal, rough: rough, mr_tex: mr_tex,
+        normal_tex: normal_tex, normal_scale: normal_scale,
+        occ_tex: occ_tex, occ_strength: occ_strength,
+        emissive: emissive, emissive_tex: tex_ref(m, "emissiveTexture", ntex)?,
+        alpha: alpha_mode(m)?, cutoff: cutoff, double_sided: field::flag(m, "doubleSided")?,
+    })
+}
+
+#[never_panics]
+pub fn materials(root: &Val, ntex: usize) -> Result<Vec<Material>, Fail> {
+    let a = field::list(root, "materials")?;
+    let mut out = Vec::new();
+    for m in a {
+        out.push(material(m, ntex)?);
+    }
+    Ok(out)
+}
+
+#[never_panics]
+pub fn textures(root: &Val, nimg: usize, nsamp: usize) -> Result<Vec<Texture>, Fail> {
+    let a = field::list(root, "textures")?;
+    let mut out = Vec::new();
+    for t in a {
+        need_obj(t, "texture")?;
+        let image = field::index(t, "source", nimg)?;
+        let sampler = field::index(t, "sampler", nsamp)?;
+        out.push(Texture { image: image, sampler: sampler });
+    }
+    Ok(out)
+}
+
+/// 0 = absent.
+#[never_panics]
+fn filter(s: &Val, key: &str, mipmaps: bool) -> Result<u32, Fail> {
+    match field::uint(s, key)? {
+        None => Ok(0),
+        Some(f) => {
+            if f == 9728 || f == 9729 || (mipmaps && f >= 9984 && f <= 9987) { Ok(f as u32) }
+            else { Err(fail(SCHEMA, key)) }
+        }
+    }
+}
+
+#[never_panics]
+fn wrap(s: &Val, key: &str) -> Result<u32, Fail> {
+    match field::uint(s, key)? {
+        None => Ok(10497), // REPEAT
+        Some(w) => {
+            if w == 10497 || w == 33071 || w == 33648 { Ok(w as u32) }
+            else { Err(fail(SCHEMA, key)) }
+        }
+    }
+}
+
+#[never_panics]
+pub fn samplers(root: &Val) -> Result<Vec<Sampler>, Fail> {
+    let a = field::list(root, "samplers")?;
+    let mut out = Vec::new();
+    for s in a {
+        need_obj(s, "sampler")?;
+        let mag = filter(s, "magFilter", false)?;
+        let min = filter(s, "minFilter", true)?;
+        let wrap_s = wrap(s, "wrapS")?;
+        let wrap_t = wrap(s, "wrapT")?;
+        out.push(Sampler { mag: mag, min: min, wrap_s: wrap_s, wrap_t: wrap_t });
+    }
+    Ok(out)
+}
+
+#[never_panics]
+fn req_float(v: &Val, key: &str) -> Result<f32, Fail> {
+    if j::get(v, key).is_none() { return Err(fail(SCHEMA, key)); }
+    field::float(v, key, 0.0)
+}
+
+/// Optional, > 0 if present; 0 = absent.
+#[never_panics]
+fn opt_positive(v: &Val, key: &str) -> Result<f32, Fail> {
+    if j::get(v, key).is_none() { return Ok(0.0); }
+    let x = field::float(v, key, 0.0)?;
+    if x > 0.0 { Ok(x) } else { Err(fail(RANGE, key)) }
+}
+
+#[never_panics]
+fn perspective(p: &Val) -> Result<Proj, Fail> {
+    let yfov = req_float(p, "yfov")?;
+    let znear = req_float(p, "znear")?;
+    if !(yfov > 0.0) { return Err(fail(RANGE, "yfov")); }
+    if !(znear > 0.0) { return Err(fail(RANGE, "znear")); }
+    let aspect = opt_positive(p, "aspectRatio")?;
+    let zfar = opt_positive(p, "zfar")?;
+    if zfar != 0.0 && !(zfar > znear) { return Err(fail(RANGE, "zfar")); }
+    Ok(Proj::Persp { yfov: yfov, aspect: aspect, znear: znear, zfar: zfar })
+}
+
+#[never_panics]
+fn orthographic(o: &Val) -> Result<Proj, Fail> {
+    let xmag = req_float(o, "xmag")?;
+    let ymag = req_float(o, "ymag")?;
+    let znear = req_float(o, "znear")?;
+    let zfar = req_float(o, "zfar")?;
+    if xmag == 0.0 { return Err(fail(RANGE, "xmag")); }
+    if ymag == 0.0 { return Err(fail(RANGE, "ymag")); }
+    if !(znear >= 0.0) { return Err(fail(RANGE, "znear")); }
+    if !(zfar > znear) { return Err(fail(RANGE, "zfar")); }
+    Ok(Proj::Ortho { xmag: xmag, ymag: ymag, znear: znear, zfar: zfar })
+}
+
+#[never_panics]
+fn projection(c: &Val) -> Result<Proj, Fail> {
+    let kind = field::text(c, "type")?; // absent => "" => bad
+    if kind.as_str() == "perspective" {
+        match field::obj(c, "perspective")? {
+            Some(p) => perspective(p),
+            None => Err(fail(SCHEMA, "perspective")),
+        }
+    } else if kind.as_str() == "orthographic" {
+        match field::obj(c, "orthographic")? {
+            Some(o) => orthographic(o),
+            None => Err(fail(SCHEMA, "orthographic")),
+        }
+    } else {
+        Err(fail(SCHEMA, "type"))
+    }
+}
+
+#[never_panics]
+pub fn cameras(root: &Val) -> Result<Vec<Camera>, Fail> {
+    let a = field::list(root, "cameras")?;
+    let mut out = Vec::new();
+    for c in a {
+        need_obj(c, "camera")?;
+        let name = field::text(c, "name")?;
+        let proj = projection(c)?;
+        out.push(Camera { name: name, proj: proj });
+    }
+    Ok(out)
+}

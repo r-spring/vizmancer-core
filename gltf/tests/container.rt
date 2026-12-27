@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+
+use gltf::b64;
+use gltf::glb;
+use gltf::uri;
+use gltf::uri::Uri;
+
+fn eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn dec(s: &[u8], want: &[u8]) -> bool {
+    match b64::decode(s) {
+        Some(v) => eq(&v, want),
+        None => false,
+    }
+}
+
+fn pct(s: &[u8], want: &[u8]) -> bool {
+    match uri::percent_decode(s) {
+        Some(v) => eq(&v, want),
+        None => false,
+    }
+}
+
+fn data(s: &str, mime: &[u8], want: &[u8]) -> bool {
+    match uri::classify(s) {
+        Ok(Uri::Data { mime: m, data: d }) => eq(m.as_bytes(), mime) && eq(&d, want),
+        _ => false,
+    }
+}
+
+fn external(s: &str, want: &[u8]) -> bool {
+    match uri::classify(s) {
+        Ok(Uri::External(p)) => eq(p.as_bytes(), want),
+        _ => false,
+    }
+}
+
+fn split_is(b: &[u8], json: &[u8], bin: &[u8], has_bin: bool) -> bool {
+    match glb::split(b) {
+        Ok((j, Some(x))) => has_bin && eq(j, json) && eq(x, bin),
+        Ok((j, None)) => !has_bin && eq(j, json),
+        Err(_) => false,
+    }
+}
+
+fn split_fails(b: &[u8]) -> bool {
+    match glb::split(b) {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+fn main() -> u8 {
+    // RFC 4648 §10
+    if !dec(b"", b"") { return 1; }
+    if !dec(b"Zg==", b"f") { return 2; }
+    if !dec(b"Zm8=", b"fo") { return 3; }
+    if !dec(b"Zm9v", b"foo") { return 4; }
+    if !dec(b"Zm9vYg", b"foob") { return 5; }
+    if !dec(b"Zm9vYmE=", b"fooba") { return 6; }
+    if !dec(b"Zm9vYmFy", b"foobar") { return 7; }
+    if !dec(b"+/8=", &[0xFB, 0xFF]) { return 8; }
+    if b64::decode(b"Z").is_some() { return 9; }
+    if b64::decode(b"Zg=").is_some() { return 10; }
+    if b64::decode(b"Z=g=").is_some() { return 11; }
+    if b64::decode(b"Zm9!").is_some() { return 12; }
+
+    if !pct(b"a%20b%2f%2F", b"a b//") { return 20; }
+    if uri::percent_decode(b"%2").is_some() { return 21; }
+    if uri::percent_decode(b"%zz").is_some() { return 22; }
+
+    if !data("data:application/octet-stream;base64,Zm9v", b"application/octet-stream", b"foo") { return 30; }
+    if !data("data:;base64,", b"", b"") { return 31; }
+    if !external("tex%20a.png", b"tex a.png") { return 32; }
+    if !external("dir/b.bin", b"dir/b.bin") { return 33; }
+    if uri::classify("http://example.com/a.bin").is_ok() { return 34; }
+    if uri::classify("data:text/plain,hi").is_ok() { return 35; }
+    if uri::classify("a%ff").is_ok() { return 36; }
+
+    // header(12) + JSON(8+4) + BIN(8+4) = 36
+    let full: [u8; 36] = [
+        b'g', b'l', b'T', b'F', 2, 0, 0, 0, 36, 0, 0, 0,
+        4, 0, 0, 0, b'J', b'S', b'O', b'N', b'{', b'}', b' ', b' ',
+        4, 0, 0, 0, b'B', b'I', b'N', 0, 1, 2, 3, 4,
+    ];
+    if !split_is(&full, b"{}  ", &[1, 2, 3, 4], true) { return 40; }
+    // unknown second chunk is skipped
+    let other: [u8; 36] = [
+        b'g', b'l', b'T', b'F', 2, 0, 0, 0, 36, 0, 0, 0,
+        4, 0, 0, 0, b'J', b'S', b'O', b'N', b'{', b'}', b' ', b' ',
+        4, 0, 0, 0, b'X', b'X', b'X', b'X', 1, 2, 3, 4,
+    ];
+    if !split_is(&other, b"{}  ", b"", false) { return 41; }
+    if !split_is(b"{}", b"{}", b"", false) { return 42; }
+    // declared length beyond input
+    if !split_fails(&full[0..35]) { return 43; }
+    if !split_fails(b"glTF") { return 44; }
+    let bin_first: [u8; 24] = [
+        b'g', b'l', b'T', b'F', 2, 0, 0, 0, 24, 0, 0, 0,
+        4, 0, 0, 0, b'B', b'I', b'N', 0, 1, 2, 3, 4,
+    ];
+    if !split_fails(&bin_first) { return 45; }
+    let huge: [u8; 20] = [
+        b'g', b'l', b'T', b'F', 2, 0, 0, 0, 20, 0, 0, 0,
+        0xFF, 0xFF, 0xFF, 0xFF, b'J', b'S', b'O', b'N',
+    ];
+    if !split_fails(&huge) { return 46; }
+    0
+}

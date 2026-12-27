@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+
+// buffers/accessors/nodes/scenes/meshes through gltf::load. Exit 0 = pass, else case number.
+use gltf::err::{MISSING, RANGE};
+use gltf::Gltf;
+
+fn add(out: &mut Vec<u8>, s: &[u8]) {
+    for &x in s { out.push(x); }
+}
+
+fn le32(out: &mut Vec<u8>, x: usize) {
+    out.push((x % 256) as u8);
+    out.push((x / 256 % 256) as u8);
+    out.push((x / 65536 % 256) as u8);
+    out.push((x / 16777216 % 256) as u8);
+}
+
+// one triangle; `buffer` is the sole buffers[] entry
+fn doc(buffer: &[u8], nodes: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    add(&mut out, br#"{"asset":{"version":"2.0"},"buffers":["#);
+    add(&mut out, buffer);
+    add(&mut out, br#"],"bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":6}],
+"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}],
+"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],"scene":0,"scenes":[{"nodes":[0]}],"nodes":"#);
+    add(&mut out, nodes);
+    add(&mut out, b"}");
+    out
+}
+
+// (0,0,0) (1,0,0) (0,1,0), indices 0 1 2
+fn raw() -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for k in 0..9 {
+        add(&mut out, &[0, 0]);
+        if k == 3 || k == 7 { add(&mut out, &[128, 63]); } else { add(&mut out, &[0, 0]); }
+    }
+    add(&mut out, &[0, 0, 1, 0, 2, 0]);
+    out
+}
+
+fn glb(json: &[u8], bin: &[u8]) -> Vec<u8> {
+    let mut js: Vec<u8> = Vec::new();
+    add(&mut js, json);
+    while js.len() % 4 != 0 { js.push(b' '); }
+    let mut bn: Vec<u8> = Vec::new();
+    add(&mut bn, bin);
+    while bn.len() % 4 != 0 { bn.push(0); }
+    let mut out: Vec<u8> = Vec::new();
+    add(&mut out, b"glTF");
+    le32(&mut out, 2);
+    le32(&mut out, 28 + js.len() + bn.len());
+    le32(&mut out, js.len());
+    add(&mut out, b"JSON");
+    add(&mut out, &js);
+    le32(&mut out, bn.len());
+    add(&mut out, b"BIN\0");
+    add(&mut out, &bn);
+    out
+}
+
+fn triangle(g: &Gltf) -> bool {
+    if g.meshes.len() != 1 || g.nodes.len() != 1 || g.scenes.len() != 1 { return false; }
+    if g.scene != Some(0) || g.meshes[0].prims.len() != 1 { return false; }
+    let p = &g.meshes[0].prims[0];
+    p.mode == 4 && p.verts == 3 && p.pos.len() == 9 && p.pos[3] == 1.0 && p.pos[7] == 1.0
+        && p.idx.len() == 3 && p.idx[0] == 0 && p.idx[1] == 1 && p.idx[2] == 2 && p.nrm.is_empty()
+}
+
+fn rejects(b: &[u8], ext: &[Vec<u8>], code: i32) -> bool {
+    match gltf::load(b, ext) { Ok(_) => false, Err(f) => f.code == code }
+}
+
+fn main() -> u8 {
+    let none: Vec<Vec<u8>> = Vec::new();
+    let one: &[u8] = br#"[{"mesh":0}]"#;
+    let data: &[u8] = br#"{"byteLength":42,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAABAAIA"}"#;
+    let file: &[u8] = br#"{"byteLength":42,"uri":"a%20b.bin"}"#;
+
+    let a = doc(data, one);
+    match gltf::load(&a, &none) { Ok(g) => if !triangle(&g) { return 1; }, Err(_) => return 2 }
+
+    let b = glb(&doc(br#"{"byteLength":42}"#, one), &raw());
+    match gltf::load(&b, &none) { Ok(g) => if !triangle(&g) { return 3; }, Err(_) => return 4 }
+
+    let c = doc(file, one);
+    match gltf::uris(&c) { Ok(u) => if u.len() != 1 || u[0].as_str() != "a b.bin" { return 5; }, Err(_) => return 6 }
+    let mut ext: Vec<Vec<u8>> = Vec::new();
+    ext.push(raw());
+    match gltf::load(&c, &ext) { Ok(g) => if !triangle(&g) { return 7; }, Err(_) => return 8 }
+    if !rejects(&c, &none, MISSING) { return 9; }
+    let mut short = raw();
+    short.truncate(41);
+    let mut bad: Vec<Vec<u8>> = Vec::new();
+    bad.push(short);
+    if !rejects(&c, &bad, MISSING) { return 10; }
+
+    // index 3 of 3 vertices
+    let d = doc(br#"{"byteLength":42,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAABAAMA"}"#, one);
+    if !rejects(&d, &none, RANGE) { return 11; }
+    if !rejects(&doc(data, br#"[{"mesh":1}]"#), &none, RANGE) { return 12; }
+    if !rejects(&doc(data, br#"[{"children":[1]},{"children":[0]}]"#), &none, RANGE) { return 13; }
+    if !rejects(&doc(data, br#"[{"children":[0]}]"#), &none, RANGE) { return 14; }
+
+    let mut cut: Vec<u8> = Vec::new();
+    for &x in &b { cut.push(x); }
+    cut.truncate(b.len() - 8);
+    match gltf::load(&cut, &none) { Ok(_) => return 15, Err(_) => {} }
+    let mut half: Vec<u8> = Vec::new();
+    for &x in &a { half.push(x); }
+    half.truncate(a.len() / 2);
+    match gltf::load(&half, &none) { Ok(_) => return 16, Err(_) => {} }
+    0
+}

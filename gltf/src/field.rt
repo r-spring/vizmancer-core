@@ -2,17 +2,117 @@
 #![dialect(Rust)]
 
 // Typed field access. Absent key => default/None; present with wrong type => Err(SCHEMA).
-use crate::err::{fail, Fail, TODO};
+use crate::err::{fail, Fail, RANGE, SCHEMA};
+use crate::j;
 use crate::j::Val;
 
-pub fn list<'a>(v: &'a Val, key: &str) -> Result<Vec<&'a Val>, Fail> { Err(fail(TODO, "list")) } // absent => empty
-pub fn obj<'a>(v: &'a Val, key: &str) -> Result<Option<&'a Val>, Fail> { Err(fail(TODO, "obj")) }
-pub fn uint(v: &Val, key: &str) -> Result<Option<usize>, Fail> { Err(fail(TODO, "uint")) }
-pub fn req_uint(v: &Val, key: &str) -> Result<usize, Fail> { Err(fail(TODO, "req_uint")) }
-pub fn index(v: &Val, key: &str, n: usize) -> Result<Option<usize>, Fail> { Err(fail(TODO, "index")) } // >= n => RANGE
-pub fn indices(v: &Val, key: &str, n: usize) -> Result<Vec<usize>, Fail> { Err(fail(TODO, "indices")) }
-pub fn float(v: &Val, key: &str, def: f32) -> Result<f32, Fail> { Err(fail(TODO, "float")) } // non-finite => SCHEMA
-pub fn floats(v: &Val, key: &str) -> Result<Option<Vec<f32>>, Fail> { Err(fail(TODO, "floats")) }
-pub fn floats_n<const N: usize>(v: &Val, key: &str, def: [f32; N]) -> Result<[f32; N], Fail> { Err(fail(TODO, "floats_n")) }
-pub fn text(v: &Val, key: &str) -> Result<String, Fail> { Err(fail(TODO, "text")) } // absent => ""
-pub fn flag(v: &Val, key: &str) -> Result<bool, Fail> { Err(fail(TODO, "flag")) } // absent => false
+#[never_panics]
+pub fn list<'a>(v: &'a Val, key: &str) -> Result<Vec<&'a Val>, Fail> { // absent => empty
+    let mut out = Vec::new();
+    let a = match j::get(v, key) { None => return Ok(out), Some(a) => a };
+    let n = match j::len(a) { None => return Err(fail(SCHEMA, key)), Some(n) => n };
+    for i in 0..n {
+        match j::at(a, i) {
+            Some(x) => out.push(x),
+            None => return Err(fail(SCHEMA, key)),
+        }
+    }
+    Ok(out)
+}
+
+#[never_panics]
+pub fn obj<'a>(v: &'a Val, key: &str) -> Result<Option<&'a Val>, Fail> {
+    match j::get(v, key) {
+        None => Ok(None),
+        Some(x) => if j::is_obj(x) { Ok(Some(x)) } else { Err(fail(SCHEMA, key)) },
+    }
+}
+
+#[never_panics]
+fn as_uint(x: &Val, key: &str) -> Result<usize, Fail> {
+    match j::uint(x) { Some(n) => Ok(n as usize), None => Err(fail(SCHEMA, key)) }
+}
+
+#[never_panics]
+pub fn uint(v: &Val, key: &str) -> Result<Option<usize>, Fail> {
+    match j::get(v, key) { None => Ok(None), Some(x) => Ok(Some(as_uint(x, key)?)) }
+}
+
+#[never_panics]
+pub fn req_uint(v: &Val, key: &str) -> Result<usize, Fail> {
+    match uint(v, key)? { Some(n) => Ok(n), None => Err(fail(SCHEMA, key)) }
+}
+
+#[never_panics]
+pub fn index(v: &Val, key: &str, n: usize) -> Result<Option<usize>, Fail> { // >= n => RANGE
+    let i = uint(v, key)?;
+    match i {
+        Some(k) => if k >= n { return Err(fail(RANGE, key)); },
+        None => {}
+    }
+    Ok(i)
+}
+
+#[never_panics]
+pub fn indices(v: &Val, key: &str, n: usize) -> Result<Vec<usize>, Fail> {
+    let a = list(v, key)?;
+    let mut out = Vec::new();
+    for x in a {
+        let k = as_uint(x, key)?;
+        if k >= n { return Err(fail(RANGE, key)); }
+        out.push(k);
+    }
+    Ok(out)
+}
+
+#[never_panics]
+fn as_float(x: &Val, key: &str) -> Result<f32, Fail> {
+    let d = match j::num(x) { Some(d) => d, None => return Err(fail(SCHEMA, key)) };
+    let f = d as f32; // too large => inf
+    if f.is_finite() { Ok(f) } else { Err(fail(SCHEMA, key)) }
+}
+
+#[never_panics]
+pub fn float(v: &Val, key: &str, def: f32) -> Result<f32, Fail> { // non-finite => SCHEMA
+    match j::get(v, key) { None => Ok(def), Some(x) => as_float(x, key) }
+}
+
+#[never_panics]
+pub fn floats(v: &Val, key: &str) -> Result<Option<Vec<f32>>, Fail> {
+    if j::get(v, key).is_none() { return Ok(None); }
+    let a = list(v, key)?;
+    let mut out = Vec::new();
+    for x in a {
+        out.push(as_float(x, key)?);
+    }
+    Ok(Some(out))
+}
+
+#[never_panics]
+pub fn floats_n<const N: usize>(v: &Val, key: &str, def: [f32; N]) -> Result<[f32; N], Fail> {
+    let a = match floats(v, key)? { None => return Ok(def), Some(a) => a };
+    if a.len() != N { return Err(fail(SCHEMA, key)); }
+    let mut out = def;
+    let mut i = 0;
+    while i < out.len() && i < a.len() {
+        out[i] = a[i];
+        i += 1;
+    }
+    Ok(out)
+}
+
+#[never_panics]
+pub fn text(v: &Val, key: &str) -> Result<String, Fail> { // absent => ""
+    match j::get(v, key) {
+        None => Ok(String::new()),
+        Some(x) => match j::text(x) { Some(s) => Ok(String::from(s)), None => Err(fail(SCHEMA, key)) },
+    }
+}
+
+#[never_panics]
+pub fn flag(v: &Val, key: &str) -> Result<bool, Fail> { // absent => false
+    match j::get(v, key) {
+        None => Ok(false),
+        Some(x) => match j::boolean(x) { Some(b) => Ok(b), None => Err(fail(SCHEMA, key)) },
+    }
+}

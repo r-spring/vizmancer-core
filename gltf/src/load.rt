@@ -2,11 +2,449 @@
 #![dialect(Rust)]
 
 // asset.version, extensionsRequired (none supported), buffers, bufferViews, accessors, images, nodes, scenes; calls material/geom.
-use crate::err::{fail, Fail, TODO};
-use crate::model::Gltf;
+use crate::acc::{Acc, Bin, Shape, Sparse, View, MAX_COUNT};
+use crate::err::{fail, Fail, CONTAINER, LIMIT, MISSING, RANGE, SCHEMA, UNSUPPORTED};
+use crate::field;
+use crate::geom;
+use crate::glb;
+use crate::j;
+use crate::j::Val;
+use crate::material;
+use crate::model::{Gltf, Image, Mesh, Node, Scene, Skin};
+use crate::uri;
+use crate::uri::Uri;
+
+const MAX_IMAGE_BYTES: usize = 1 << 28; // total copied out of bufferViews
 
 #[never_panics]
-pub fn uris(b: &[u8]) -> Result<Vec<String>, Fail> { Err(fail(TODO, "uris")) }
+pub fn uris(b: &[u8]) -> Result<Vec<String>, Fail> {
+    let (root, _) = document(b)?;
+    let mut out: Vec<String> = Vec::new();
+    for o in objects(&root, "buffers")? {
+        match source(o)? { Some(Uri::External(p)) => out.push(p), _ => {} }
+    }
+    for o in objects(&root, "images")? {
+        match source(o)? { Some(Uri::External(p)) => out.push(p), _ => {} }
+    }
+    Ok(out)
+}
 
 #[never_panics]
-pub fn load(b: &[u8], ext: &[Vec<u8>]) -> Result<Gltf, Fail> { Err(fail(TODO, "load")) }
+pub fn load(b: &[u8], ext: &[Vec<u8>]) -> Result<Gltf, Fail> {
+    let (root, chunk) = document(b)?;
+    asset(&root)?;
+    let required = field::list(&root, "extensionsRequired")?;
+    if required.len() != 0 { return Err(fail(UNSUPPORTED, "extensionsRequired")); }
+
+    let mut used: usize = 0; // ext consumed
+    let bufs = buffers(&root, chunk, ext, &mut used)?;
+    let views = buffer_views(&root, &bufs)?;
+    let accs = accessors(&root, views.len())?;
+    let bin = Bin { bufs: bufs, views: views, accs: accs };
+    let images = images(&root, &bin, ext, &mut used)?;
+    if used != ext.len() { return Err(fail(MISSING, "resource count")); }
+
+    let samplers = material::samplers(&root)?;
+    let textures = material::textures(&root, images.len(), samplers.len())?;
+    let materials = material::materials(&root, textures.len())?;
+    let cameras = material::cameras(&root)?;
+    let meshes = geom::meshes(&root, &bin, materials.len())?;
+    let nskin = field::list(&root, "skins")?.len();
+    let mut nodes = nodes(&root, meshes.len(), cameras.len(), nskin)?;
+    forest(&mut nodes)?;
+    let skins = geom::skins(&root, &bin, nodes.len())?;
+    instances(&nodes, &meshes, &skins)?;
+    let animations = geom::animations(&root, &bin, &nodes, &meshes)?;
+    let scenes = scenes(&root, &nodes)?;
+    let scene = field::index(&root, "scene", scenes.len())?;
+    Ok(Gltf {
+        scenes: scenes, scene: scene, nodes: nodes, meshes: meshes, materials: materials, textures: textures,
+        samplers: samplers, images: images, cameras: cameras, skins: skins, animations: animations,
+    })
+}
+
+#[never_panics]
+fn document<'a>(b: &'a [u8]) -> Result<(Val, Option<&'a [u8]>), Fail> {
+    let (json, bin) = glb::split(b)?;
+    let root = j::parse(json)?;
+    if !j::is_obj(&root) { return Err(fail(SCHEMA, "root")); }
+    Ok((root, bin))
+}
+
+#[never_panics]
+fn objects<'a>(v: &'a Val, key: &str) -> Result<Vec<&'a Val>, Fail> {
+    let l = field::list(v, key)?;
+    for o in &l {
+        if !j::is_obj(o) { return Err(fail(SCHEMA, "not an object")); }
+    }
+    Ok(l)
+}
+
+#[never_panics]
+fn source(o: &Val) -> Result<Option<Uri>, Fail> {
+    match j::get(o, "uri") {
+        None => Ok(None),
+        Some(u) => match j::text(u) {
+            Some(s) => Ok(Some(uri::classify(s)?)),
+            None => Err(fail(SCHEMA, "uri")),
+        },
+    }
+}
+
+/// Decimal without leading zeros, at most 9 digits, from position i; (value, end).
+#[never_panics]
+fn number(s: &[u8], i: usize) -> Option<(u64, usize)> {
+    let mut k = i;
+    let mut v: u64 = 0;
+    let mut digits: usize = 0;
+    while k < s.len() {
+        let c = match s.get(k) { Some(c) => *c, None => return None };
+        if c < b'0' || c > b'9' { break; }
+        if digits >= 9 || (digits > 0 && v == 0) { return None; }
+        v = v.saturating_mul(10).saturating_add(c.saturating_sub(b'0') as u64);
+        digits = digits.saturating_add(1);
+        k += 1;
+    }
+    if digits == 0 { return None; }
+    Some((v, k))
+}
+
+/// "major.minor"
+#[never_panics]
+fn version(v: &Val) -> Option<(u64, u64)> {
+    let s = match j::text(v) { Some(s) => s.as_bytes(), None => return None };
+    let (major, dot) = match number(s, 0) { Some(p) => p, None => return None };
+    match s.get(dot) { Some(c) => if *c != b'.' { return None; }, None => return None }
+    let start = match dot.checked_add(1) { Some(x) => x, None => return None };
+    let (minor, end) = match number(s, start) { Some(p) => p, None => return None };
+    if end != s.len() { return None; }
+    Some((major, minor))
+}
+
+#[never_panics]
+fn asset(root: &Val) -> Result<(), Fail> {
+    let a = match field::obj(root, "asset")? { Some(a) => a, None => return Err(fail(SCHEMA, "asset")) };
+    let v = match j::get(a, "version") { Some(v) => version(v), None => None };
+    let (major, _) = match v { Some(p) => p, None => return Err(fail(SCHEMA, "asset.version")) };
+    if major != 2 { return Err(fail(SCHEMA, "asset.version")); }
+    match j::get(a, "minVersion") {
+        None => {}
+        Some(m) => {
+            let (hi, lo) = match version(m) { Some(p) => p, None => return Err(fail(SCHEMA, "asset.minVersion")) };
+            if hi > 2 || (hi == 2 && lo > 0) { return Err(fail(SCHEMA, "asset.minVersion")); }
+        }
+    }
+    Ok(())
+}
+
+/// First n bytes of s.
+#[never_panics]
+fn prefix(s: &[u8], n: usize) -> Option<Vec<u8>> {
+    let head = match s.get(..n) { Some(h) => h, None => return None };
+    let mut out: Vec<u8> = Vec::new();
+    for &x in head { out.push(x); }
+    Some(out)
+}
+
+#[never_panics]
+fn buffers(root: &Val, chunk: Option<&[u8]>, ext: &[Vec<u8>], used: &mut usize) -> Result<Vec<Vec<u8>>, Fail> {
+    let list = objects(root, "buffers")?;
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for i in 0..list.len() {
+        let o = match list.get(i) { Some(o) => *o, None => return Err(fail(RANGE, "buffer")) };
+        let need = field::req_uint(o, "byteLength")?;
+        if need == 0 { return Err(fail(SCHEMA, "buffer.byteLength")); }
+        let data = match source(o)? {
+            None => {
+                if i != 0 { return Err(fail(SCHEMA, "buffer.uri")); }
+                let c = match chunk { Some(c) => c, None => return Err(fail(SCHEMA, "buffer.uri")) };
+                match prefix(c, need) { Some(d) => d, None => return Err(fail(RANGE, "BIN chunk short")) }
+            }
+            Some(Uri::Data { mime: _, data }) => {
+                match prefix(&data, need) { Some(d) => d, None => return Err(fail(RANGE, "data uri short")) }
+            }
+            Some(Uri::External(_)) => {
+                let e = match ext.get(*used) { Some(e) => e, None => return Err(fail(MISSING, "buffer")) };
+                *used = used.saturating_add(1);
+                match prefix(e, need) { Some(d) => d, None => return Err(fail(MISSING, "buffer short")) }
+            }
+        };
+        out.push(data);
+    }
+    Ok(out)
+}
+
+#[never_panics]
+fn buffer_views(root: &Val, bufs: &[Vec<u8>]) -> Result<Vec<View>, Fail> {
+    let mut out: Vec<View> = Vec::new();
+    for o in objects(root, "bufferViews")? {
+        let buf = field::req_uint(o, "buffer")?;
+        let size = match bufs.get(buf) { Some(b) => b.len(), None => return Err(fail(RANGE, "bufferView.buffer")) };
+        let off = match field::uint(o, "byteOffset")? { Some(x) => x, None => 0 };
+        let len = field::req_uint(o, "byteLength")?;
+        if len == 0 { return Err(fail(SCHEMA, "bufferView.byteLength")); }
+        match off.checked_add(len) {
+            Some(end) => if end > size { return Err(fail(RANGE, "bufferView")); },
+            None => return Err(fail(RANGE, "bufferView")),
+        }
+        let stride = match field::uint(o, "byteStride")? {
+            Some(s) => {
+                if s < 4 || s > 252 || s % 4 != 0 || s > len { return Err(fail(SCHEMA, "bufferView.byteStride")); }
+                s
+            }
+            None => 0,
+        };
+        out.push(View { buf: buf, off: off, len: len, stride: stride });
+    }
+    Ok(out)
+}
+
+#[never_panics]
+fn view_index(o: &Val, nviews: usize) -> Result<usize, Fail> {
+    match field::index(o, "bufferView", nviews)? { Some(v) => Ok(v), None => Err(fail(SCHEMA, "bufferView")) }
+}
+
+#[never_panics]
+fn offset(o: &Val) -> Result<usize, Fail> {
+    match field::uint(o, "byteOffset")? { Some(x) => Ok(x), None => Ok(0) }
+}
+
+#[never_panics]
+fn count(o: &Val) -> Result<usize, Fail> {
+    let n = field::req_uint(o, "count")?;
+    if n == 0 { return Err(fail(SCHEMA, "count")); }
+    if n > MAX_COUNT { return Err(fail(LIMIT, "count")); }
+    Ok(n)
+}
+
+#[never_panics]
+fn shape(o: &Val) -> Result<Shape, Fail> {
+    let t = field::text(o, "type")?;
+    match t.as_str() {
+        "SCALAR" => Ok(Shape::Scalar),
+        "VEC2" => Ok(Shape::Vec2),
+        "VEC3" => Ok(Shape::Vec3),
+        "VEC4" => Ok(Shape::Vec4),
+        "MAT2" => Ok(Shape::Mat2),
+        "MAT3" => Ok(Shape::Mat3),
+        "MAT4" => Ok(Shape::Mat4),
+        _ => Err(fail(SCHEMA, "accessor.type")),
+    }
+}
+
+#[never_panics]
+fn sparse(o: &Val, total: usize, nviews: usize) -> Result<Sparse, Fail> {
+    let n = count(o)?;
+    if n > total { return Err(fail(RANGE, "sparse.count")); }
+    let ix = match field::obj(o, "indices")? { Some(x) => x, None => return Err(fail(SCHEMA, "sparse.indices")) };
+    let vals = match field::obj(o, "values")? { Some(x) => x, None => return Err(fail(SCHEMA, "sparse.values")) };
+    let ctype = field::req_uint(ix, "componentType")?;
+    if ctype != 5121 && ctype != 5123 && ctype != 5125 { return Err(fail(SCHEMA, "sparse.componentType")); }
+    Ok(Sparse {
+        count: n, idx_view: view_index(ix, nviews)?, idx_off: offset(ix)?, idx_ctype: ctype as u32,
+        val_view: view_index(vals, nviews)?, val_off: offset(vals)?,
+    })
+}
+
+#[never_panics]
+fn accessors(root: &Val, nviews: usize) -> Result<Vec<Acc>, Fail> {
+    let mut out: Vec<Acc> = Vec::new();
+    for o in objects(root, "accessors")? {
+        let ctype = field::req_uint(o, "componentType")?;
+        if ctype < 5120 || ctype > 5126 || ctype == 5124 { return Err(fail(SCHEMA, "componentType")); }
+        let normalized = field::flag(o, "normalized")?;
+        if normalized && ctype >= 5125 { return Err(fail(SCHEMA, "normalized")); }
+        let n = count(o)?;
+        let view = field::index(o, "bufferView", nviews)?;
+        let off = offset(o)?;
+        if view.is_none() && j::get(o, "byteOffset").is_some() { return Err(fail(SCHEMA, "accessor.byteOffset")); }
+        let shape = shape(o)?;
+        let sp = match field::obj(o, "sparse")? { Some(s) => Some(sparse(s, n, nviews)?), None => None };
+        out.push(Acc { view: view, off: off, ctype: ctype as u32, normalized: normalized, count: n, shape: shape, sparse: sp });
+    }
+    Ok(out)
+}
+
+/// Bytes of a whole bufferView, charged against `left`.
+#[never_panics]
+fn view_bytes(bin: &Bin, i: usize, left: &mut usize) -> Result<Vec<u8>, Fail> {
+    let v = match bin.views.get(i) { Some(v) => v, None => return Err(fail(RANGE, "image.bufferView")) };
+    if v.stride != 0 { return Err(fail(SCHEMA, "image byteStride")); }
+    if v.len > *left { return Err(fail(LIMIT, "image bytes")); }
+    *left = left.saturating_sub(v.len);
+    let buf = match bin.bufs.get(v.buf) { Some(b) => b, None => return Err(fail(RANGE, "bufferView.buffer")) };
+    let end = match v.off.checked_add(v.len) { Some(e) => e, None => return Err(fail(RANGE, "bufferView")) };
+    let part = match buf.get(v.off..end) { Some(p) => p, None => return Err(fail(RANGE, "bufferView")) };
+    let mut out: Vec<u8> = Vec::new();
+    for &x in part { out.push(x); }
+    Ok(out)
+}
+
+#[never_panics]
+fn images(root: &Val, bin: &Bin, ext: &[Vec<u8>], used: &mut usize) -> Result<Vec<Image>, Fail> {
+    let mut out: Vec<Image> = Vec::new();
+    let mut left = MAX_IMAGE_BYTES;
+    for o in objects(root, "images")? {
+        let name = field::text(o, "name")?;
+        let mime = field::text(o, "mimeType")?;
+        let view = field::index(o, "bufferView", bin.views.len())?;
+        let src = source(o)?;
+        let image = match view {
+            Some(v) => {
+                if src.is_some() || mime.is_empty() { return Err(fail(SCHEMA, "image")); }
+                let data = view_bytes(bin, v, &mut left)?;
+                Image { name: name, mime: mime, data: data }
+            }
+            None => match src {
+                Some(Uri::Data { mime: inner, data }) => {
+                    let m = if mime.is_empty() { inner } else { mime };
+                    Image { name: name, mime: m, data: data }
+                }
+                Some(Uri::External(_)) => {
+                    let e = match ext.get(*used) { Some(e) => e, None => return Err(fail(MISSING, "image")) };
+                    *used = used.saturating_add(1);
+                    let data = match prefix(e, e.len()) { Some(d) => d, None => return Err(fail(CONTAINER, "image")) };
+                    Image { name: name, mime: mime, data: data }
+                }
+                None => return Err(fail(SCHEMA, "image source")),
+            },
+        };
+        out.push(image);
+    }
+    Ok(out)
+}
+
+/// Nodes with parent unset.
+#[never_panics]
+fn nodes(root: &Val, nmesh: usize, ncam: usize, nskin: usize) -> Result<Vec<Node>, Fail> {
+    let list = objects(root, "nodes")?;
+    let n = list.len();
+    let mut out: Vec<Node> = Vec::new();
+    for o in list {
+        let matrix = if j::get(o, "matrix").is_some() {
+            if j::get(o, "translation").is_some() || j::get(o, "rotation").is_some() || j::get(o, "scale").is_some() {
+                return Err(fail(SCHEMA, "node matrix and TRS"));
+            }
+            Some(field::floats_n::<16>(o, "matrix", [0.0; 16])?)
+        } else {
+            None
+        };
+        let weights = match field::floats(o, "weights")? { Some(w) => w, None => Vec::new() };
+        out.push(Node {
+            name: field::text(o, "name")?, parent: None, children: field::indices(o, "children", n)?,
+            mesh: field::index(o, "mesh", nmesh)?, camera: field::index(o, "camera", ncam)?,
+            skin: field::index(o, "skin", nskin)?,
+            t: field::floats_n::<3>(o, "translation", [0.0, 0.0, 0.0])?,
+            r: field::floats_n::<4>(o, "rotation", [0.0, 0.0, 0.0, 1.0])?,
+            s: field::floats_n::<3>(o, "scale", [1.0, 1.0, 1.0])?,
+            matrix: matrix, weights: weights,
+        });
+    }
+    Ok(out)
+}
+
+/// Sets parents; rejects shared children and cycles.
+#[never_panics]
+fn forest(nodes: &mut Vec<Node>) -> Result<(), Fail> {
+    for i in 0..nodes.len() {
+        let kids = match nodes.get(i) { Some(x) => x.children.clone(), None => return Err(fail(RANGE, "node")) };
+        for &c in &kids {
+            if c == i { return Err(fail(RANGE, "node cycle")); }
+            match nodes.get_mut(c) {
+                Some(child) => {
+                    if child.parent.is_some() { return Err(fail(RANGE, "node has two parents")); }
+                    child.parent = Some(i);
+                }
+                None => return Err(fail(RANGE, "node child")),
+            }
+        }
+    }
+    // breadth first from the roots; a node on a cycle is never reached
+    let mut order: Vec<usize> = Vec::new();
+    for i in 0..nodes.len() {
+        match nodes.get(i) { Some(x) => if x.parent.is_none() { order.push(i); }, None => {} }
+    }
+    let mut k: usize = 0;
+    while k < order.len() {
+        let at = match order.get(k) { Some(x) => *x, None => return Err(fail(RANGE, "node")) };
+        match nodes.get(at) {
+            Some(x) => for &c in &x.children { order.push(c); },
+            None => return Err(fail(RANGE, "node")),
+        }
+        k += 1;
+    }
+    if order.len() != nodes.len() { return Err(fail(RANGE, "node cycle")); }
+    Ok(())
+}
+
+/// Per mesh: joint slots needed (max joint + 1); None if some primitive is unskinned.
+#[never_panics]
+fn joint_needs(meshes: &[Mesh]) -> Vec<Option<usize>> {
+    let mut out: Vec<Option<usize>> = Vec::new();
+    for m in meshes {
+        let mut need: usize = 0;
+        let mut all = true;
+        for p in &m.prims {
+            if p.joints.is_empty() { all = false; }
+            for &x in &p.joints {
+                let top = (x as usize).saturating_add(1);
+                if top > need { need = top; }
+            }
+        }
+        out.push(if all { Some(need) } else { None });
+    }
+    out
+}
+
+/// Node weights and skins against the instantiated mesh.
+#[never_panics]
+fn instances(nodes: &[Node], meshes: &[Mesh], skins: &[Skin]) -> Result<(), Fail> {
+    let needs = joint_needs(meshes);
+    for n in nodes {
+        if !n.weights.is_empty() {
+            let m = match n.mesh { Some(m) => m, None => return Err(fail(SCHEMA, "weights without mesh")) };
+            let want = match meshes.get(m) { Some(x) => x.weights.len(), None => return Err(fail(RANGE, "node.mesh")) };
+            if n.weights.len() != want { return Err(fail(SCHEMA, "node.weights length")); }
+        }
+        match n.skin {
+            None => {}
+            Some(s) => {
+                let m = match n.mesh { Some(m) => m, None => return Err(fail(SCHEMA, "skin without mesh")) };
+                let need = match needs.get(m) {
+                    Some(x) => match x { Some(v) => *v, None => return Err(fail(SCHEMA, "skinned mesh without joints")) },
+                    None => return Err(fail(RANGE, "node.mesh")),
+                };
+                let have = match skins.get(s) { Some(x) => x.joints.len(), None => return Err(fail(RANGE, "node.skin")) };
+                if need > have { return Err(fail(RANGE, "joint index")); }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Scene roots must be distinct root nodes.
+#[never_panics]
+fn scenes(root: &Val, nodes: &[Node]) -> Result<Vec<Scene>, Fail> {
+    let mut seen: Vec<usize> = Vec::new(); // 1 + last scene listing the node
+    for _ in 0..nodes.len() { seen.push(0); }
+    let mut out: Vec<Scene> = Vec::new();
+    for o in objects(root, "scenes")? {
+        let stamp = out.len().saturating_add(1);
+        let roots = field::indices(o, "nodes", nodes.len())?;
+        for &r in &roots {
+            match nodes.get(r) {
+                Some(x) => if x.parent.is_some() { return Err(fail(SCHEMA, "scene node is not a root")); },
+                None => return Err(fail(RANGE, "scene node")),
+            }
+            match seen.get_mut(r) {
+                Some(s) => {
+                    if *s == stamp { return Err(fail(SCHEMA, "scene node repeated")); }
+                    *s = stamp;
+                }
+                None => return Err(fail(RANGE, "scene node")),
+            }
+        }
+        out.push(Scene { name: field::text(o, "name")?, nodes: roots });
+    }
+    Ok(out)
+}

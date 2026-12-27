@@ -1,12 +1,449 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![dialect(Rust)]
 
-use crate::acc::Bin;
-use crate::err::{fail, Fail, TODO};
+use crate::acc::{ncomp, read_f32, read_u32, Acc, Bin, Shape};
+use crate::err::{fail, Fail, LIMIT, RANGE, SCHEMA};
+use crate::field;
+use crate::j;
 use crate::j::Val;
-use crate::model::{Animation, Mesh, Node, Skin};
+use crate::model::{Animation, Channel, Interp, Mesh, Node, Path, Prim, Skin, Target};
 
-pub fn meshes(root: &Val, bin: &Bin, nmat: usize) -> Result<Vec<Mesh>, Fail> { Err(fail(TODO, "meshes")) }
-pub fn skins(root: &Val, bin: &Bin, nnodes: usize) -> Result<Vec<Skin>, Fail> { Err(fail(TODO, "skins")) }
+// decoded elements per entry point; accessors may be reused or zero-filled, so input size doesn't bound them
+const MAX_TOTAL: usize = 1 << 25;
+const MAX_ATTRS: usize = 64;
+
+#[never_panics]
+pub fn meshes(root: &Val, bin: &Bin, nmat: usize) -> Result<Vec<Mesh>, Fail> {
+    let mut left = MAX_TOTAL;
+    let mut out: Vec<Mesh> = Vec::new();
+    for m in objects(root, "meshes")? {
+        let list = objects(m, "primitives")?;
+        if list.is_empty() { return Err(fail(SCHEMA, "primitives")); }
+        let mut prims: Vec<Prim> = Vec::new();
+        let mut morphs: usize = 0;
+        for p in list {
+            let prim = primitive(p, bin, nmat, &mut left)?;
+            let n = prim.targets.len();
+            if n != 0 {
+                if morphs != 0 && n != morphs { return Err(fail(SCHEMA, "morph target count")); }
+                morphs = n;
+            }
+            prims.push(prim);
+        }
+        let weights = match field::floats(m, "weights")? {
+            Some(w) => {
+                if w.len() != morphs { return Err(fail(SCHEMA, "mesh.weights length")); }
+                w
+            }
+            None => {
+                charge(&mut left, morphs)?;
+                let mut w: Vec<f32> = Vec::new();
+                for _ in 0..morphs { w.push(0.0); }
+                w
+            }
+        };
+        out.push(Mesh { name: field::text(m, "name")?, prims: prims, weights: weights });
+    }
+    Ok(out)
+}
+
+#[never_panics]
+pub fn skins(root: &Val, bin: &Bin, nnodes: usize) -> Result<Vec<Skin>, Fail> {
+    let list = objects(root, "skins")?;
+    let mut out: Vec<Skin> = Vec::new();
+    if list.is_empty() { return Ok(out); }
+    let mut left = MAX_TOTAL;
+    let mut seen: Vec<usize> = Vec::new(); // 1 + last skin listing the node
+    for _ in 0..nnodes { seen.push(0); }
+    for s in list {
+        let stamp = out.len().saturating_add(1);
+        let joints = field::indices(s, "joints", nnodes)?;
+        if joints.is_empty() { return Err(fail(SCHEMA, "joints")); }
+        for &node in &joints {
+            match seen.get_mut(node) {
+                Some(x) => {
+                    if *x == stamp { return Err(fail(SCHEMA, "joint repeated")); }
+                    *x = stamp;
+                }
+                None => return Err(fail(RANGE, "joint")),
+            }
+        }
+        let skeleton = field::index(s, "skeleton", nnodes)?;
+        let size = match joints.len().checked_mul(16) { Some(x) => x, None => return Err(fail(LIMIT, "joints")) };
+        let inverse_bind = match field::index(s, "inverseBindMatrices", bin.accs.len())? {
+            Some(i) => {
+                let a = accessor(bin, i)?;
+                if !is_mat4(&a.shape) || a.ctype != 5126 || a.count < joints.len() {
+                    return Err(fail(SCHEMA, "inverseBindMatrices"));
+                }
+                tight(bin, a)?;
+                let mut v = floats(bin, i, &mut left)?;
+                if v.len() < size { return Err(fail(RANGE, "inverseBindMatrices")); }
+                v.truncate(size);
+                v
+            }
+            None => {
+                charge(&mut left, size)?;
+                let mut v: Vec<f32> = Vec::new();
+                for k in 0..size { v.push(if k % 16 % 5 == 0 { 1.0 } else { 0.0 }); }
+                v
+            }
+        };
+        out.push(Skin { name: field::text(s, "name")?, joints: joints, inverse_bind: inverse_bind, skeleton: skeleton });
+    }
+    Ok(out)
+}
+
 /// nodes+meshes: weights-path width = morph target count of the node's mesh. Channel without target.node skipped.
-pub fn animations(root: &Val, bin: &Bin, nodes: &[Node], meshes: &[Mesh]) -> Result<Vec<Animation>, Fail> { Err(fail(TODO, "animations")) }
+#[never_panics]
+pub fn animations(root: &Val, bin: &Bin, nodes: &[Node], meshes: &[Mesh]) -> Result<Vec<Animation>, Fail> {
+    let mut left = MAX_TOTAL;
+    let mut out: Vec<Animation> = Vec::new();
+    for a in objects(root, "animations")? {
+        let samplers = objects(a, "samplers")?;
+        let list = objects(a, "channels")?;
+        if samplers.is_empty() || list.is_empty() { return Err(fail(SCHEMA, "animation")); }
+        let mut channels: Vec<Channel> = Vec::new();
+        for c in list {
+            let target = match field::obj(c, "target")? { Some(t) => t, None => return Err(fail(SCHEMA, "target")) };
+            let s = match field::index(c, "sampler", samplers.len())? {
+                Some(s) => s,
+                None => return Err(fail(SCHEMA, "channel.sampler")),
+            };
+            let sampler = match samplers.get(s) { Some(x) => *x, None => return Err(fail(RANGE, "sampler")) };
+            let node = match field::index(target, "node", nodes.len())? { Some(n) => n, None => continue };
+            channels.push(channel(bin, sampler, target, node, nodes, meshes, &mut left)?);
+        }
+        out.push(Animation { name: field::text(a, "name")?, channels: channels });
+    }
+    Ok(out)
+}
+
+#[never_panics]
+fn channel(
+    bin: &Bin, sampler: &Val, target: &Val, node: usize, nodes: &[Node], meshes: &[Mesh], left: &mut usize,
+) -> Result<Channel, Fail> {
+    let n = match nodes.get(node) { Some(n) => n, None => return Err(fail(RANGE, "target.node")) };
+    let name = field::text(target, "path")?;
+    let path = match name.as_str() {
+        "translation" => Path::Translation,
+        "rotation" => Path::Rotation,
+        "scale" => Path::Scale,
+        "weights" => Path::Weights,
+        _ => return Err(fail(SCHEMA, "target.path")),
+    };
+    let weights = match &path { Path::Weights => true, _ => false };
+    let rotation = match &path { Path::Rotation => true, _ => false };
+    let width: usize = if weights {
+        let m = match n.mesh { Some(m) => m, None => return Err(fail(SCHEMA, "weights target without mesh")) };
+        match meshes.get(m) { Some(x) => x.weights.len(), None => return Err(fail(RANGE, "node.mesh")) }
+    } else {
+        if n.matrix.is_some() { return Err(fail(SCHEMA, "animated matrix node")); }
+        if rotation { 4 } else { 3 }
+    };
+    if width == 0 { return Err(fail(SCHEMA, "no morph targets")); }
+
+    let mode = match j::get(sampler, "interpolation") {
+        None => Interp::Linear,
+        Some(v) => match j::text(v) {
+            Some(t) => match t {
+                "LINEAR" => Interp::Linear,
+                "STEP" => Interp::Step,
+                "CUBICSPLINE" => Interp::CubicSpline,
+                _ => return Err(fail(SCHEMA, "interpolation")),
+            },
+            None => return Err(fail(SCHEMA, "interpolation")),
+        },
+    };
+    let cubic = match &mode { Interp::CubicSpline => true, _ => false };
+
+    let input = match field::index(sampler, "input", bin.accs.len())? {
+        Some(i) => i,
+        None => return Err(fail(SCHEMA, "sampler.input")),
+    };
+    let ia = accessor(bin, input)?;
+    if !is_scalar(&ia.shape) || ia.ctype != 5126 { return Err(fail(SCHEMA, "sampler.input type")); }
+    tight(bin, ia)?;
+    let times = floats(bin, input, left)?;
+    if times.is_empty() || (cubic && times.len() < 2) { return Err(fail(SCHEMA, "keyframe count")); }
+    increasing(&times)?;
+
+    let output = match field::index(sampler, "output", bin.accs.len())? {
+        Some(i) => i,
+        None => return Err(fail(SCHEMA, "sampler.output")),
+    };
+    let oa = accessor(bin, output)?;
+    let shape_ok = if weights {
+        is_scalar(&oa.shape)
+    } else if rotation {
+        is_vec4(&oa.shape)
+    } else {
+        is_vec3(&oa.shape)
+    };
+    let type_ok = oa.ctype == 5126 || ((weights || rotation) && oa.normalized && oa.ctype <= 5123);
+    if !shape_ok || !type_ok { return Err(fail(SCHEMA, "sampler.output type")); }
+    tight(bin, oa)?;
+    let per: usize = if cubic { 3 } else { 1 };
+    let need = match times.len().checked_mul(width) {
+        Some(x) => match x.checked_mul(per) { Some(y) => y, None => return Err(fail(LIMIT, "output")) },
+        None => return Err(fail(LIMIT, "output")),
+    };
+    if oa.count.checked_mul(ncomp(&oa.shape)) != Some(need) { return Err(fail(SCHEMA, "output count")); }
+    let values = floats(bin, output, left)?;
+    if values.len() != need { return Err(fail(RANGE, "output count")); }
+    Ok(Channel { node: node, path: path, interp: mode, times: times, values: values })
+}
+
+/// Finite (read_f32), non-negative, strictly increasing.
+#[never_panics]
+fn increasing(times: &[f32]) -> Result<(), Fail> {
+    let mut prev: f32 = 0.0;
+    let mut first = true;
+    for &t in times {
+        let ok = if first { t >= 0.0 } else { t > prev };
+        if !ok { return Err(fail(SCHEMA, "keyframe times")); }
+        prev = t;
+        first = false;
+    }
+    Ok(())
+}
+
+#[never_panics]
+fn objects<'a>(v: &'a Val, key: &str) -> Result<Vec<&'a Val>, Fail> {
+    let l = field::list(v, key)?;
+    for o in &l {
+        if !j::is_obj(o) { return Err(fail(SCHEMA, "not an object")); }
+    }
+    Ok(l)
+}
+
+#[never_panics]
+fn accessor<'a>(bin: &'a Bin, i: usize) -> Result<&'a Acc, Fail> {
+    match bin.accs.get(i) { Some(a) => Ok(a), None => Err(fail(RANGE, "accessor")) }
+}
+
+#[never_panics]
+fn is_scalar(s: &Shape) -> bool { match s { Shape::Scalar => true, _ => false } }
+#[never_panics]
+fn is_vec2(s: &Shape) -> bool { match s { Shape::Vec2 => true, _ => false } }
+#[never_panics]
+fn is_vec3(s: &Shape) -> bool { match s { Shape::Vec3 => true, _ => false } }
+#[never_panics]
+fn is_vec4(s: &Shape) -> bool { match s { Shape::Vec4 => true, _ => false } }
+#[never_panics]
+fn is_mat4(s: &Shape) -> bool { match s { Shape::Mat4 => true, _ => false } }
+
+/// float32, unorm8 or unorm16
+#[never_panics]
+fn float_or_unorm(a: &Acc) -> bool {
+    a.ctype == 5126 || (a.normalized && (a.ctype == 5121 || a.ctype == 5123))
+}
+
+/// The accessor's bufferView has no byteStride.
+#[never_panics]
+fn tight(bin: &Bin, a: &Acc) -> Result<(), Fail> {
+    match a.view {
+        None => Ok(()),
+        Some(v) => match bin.views.get(v) {
+            Some(x) => if x.stride == 0 { Ok(()) } else { Err(fail(SCHEMA, "unexpected byteStride")) },
+            None => Err(fail(RANGE, "bufferView")),
+        },
+    }
+}
+
+#[never_panics]
+fn charge(left: &mut usize, n: usize) -> Result<(), Fail> {
+    if n > *left { return Err(fail(LIMIT, "too many elements")); }
+    *left = left.saturating_sub(n);
+    Ok(())
+}
+
+#[never_panics]
+fn size_of(a: &Acc) -> Result<usize, Fail> {
+    match a.count.checked_mul(ncomp(&a.shape)) { Some(n) => Ok(n), None => Err(fail(LIMIT, "accessor size")) }
+}
+
+#[never_panics]
+fn floats(bin: &Bin, i: usize, left: &mut usize) -> Result<Vec<f32>, Fail> {
+    let n = size_of(accessor(bin, i)?)?;
+    charge(left, n)?;
+    read_f32(bin, i)
+}
+
+#[never_panics]
+fn uints(bin: &Bin, i: usize, left: &mut usize) -> Result<Vec<u32>, Fail> {
+    let n = size_of(accessor(bin, i)?)?;
+    charge(left, n)?;
+    read_u32(bin, i)
+}
+
+/// Accessor index of a semantic, if present.
+#[never_panics]
+fn find(bin: &Bin, attrs: &Val, key: &str) -> Result<Option<usize>, Fail> {
+    field::index(attrs, key, bin.accs.len())
+}
+
+/// Every entry of an attribute map is an accessor with `verts` elements (0 = take the first); returns verts.
+#[never_panics]
+fn same_count(bin: &Bin, attrs: &Val, verts: usize) -> Result<usize, Fail> {
+    let keys = j::keys(attrs);
+    if keys.len() > MAX_ATTRS { return Err(fail(LIMIT, "attributes")); }
+    let mut n = verts;
+    for k in keys {
+        let i = match find(bin, attrs, k)? { Some(i) => i, None => return Err(fail(SCHEMA, "attribute")) };
+        let c = accessor(bin, i)?.count;
+        if n == 0 { n = c; }
+        if c != n { return Err(fail(SCHEMA, "attribute counts differ")); }
+    }
+    Ok(n)
+}
+
+/// Float vectors of a semantic; absent => empty. want: 2 uv, 3 xyz, 4 tangent.
+#[never_panics]
+fn attribute(bin: &Bin, attrs: &Val, key: &str, want: u32, left: &mut usize) -> Result<Vec<f32>, Fail> {
+    let i = match find(bin, attrs, key)? { Some(i) => i, None => return Ok(Vec::new()) };
+    let a = accessor(bin, i)?;
+    let ok = if want == 2 {
+        is_vec2(&a.shape) && float_or_unorm(a)
+    } else if want == 3 {
+        is_vec3(&a.shape) && a.ctype == 5126
+    } else {
+        is_vec4(&a.shape) && a.ctype == 5126
+    };
+    if !ok { return Err(fail(SCHEMA, "attribute type")); }
+    floats(bin, i, left)
+}
+
+/// COLOR_0 as rgba.
+#[never_panics]
+fn color(bin: &Bin, attrs: &Val, left: &mut usize) -> Result<Vec<f32>, Fail> {
+    let i = match find(bin, attrs, "COLOR_0")? { Some(i) => i, None => return Ok(Vec::new()) };
+    let a = accessor(bin, i)?;
+    let rgb = is_vec3(&a.shape);
+    if !(rgb || is_vec4(&a.shape)) || !float_or_unorm(a) { return Err(fail(SCHEMA, "COLOR_0 type")); }
+    let v = floats(bin, i, left)?;
+    if !rgb { return Ok(v); }
+    charge(left, v.len())?;
+    let mut out: Vec<f32> = Vec::new();
+    let mut k: usize = 0;
+    for &x in &v {
+        out.push(x);
+        if k >= 2 {
+            out.push(1.0);
+            k = 0;
+        } else {
+            k = k.saturating_add(1);
+        }
+    }
+    Ok(out)
+}
+
+#[never_panics]
+fn joints(bin: &Bin, attrs: &Val, left: &mut usize) -> Result<Vec<u16>, Fail> {
+    let i = match find(bin, attrs, "JOINTS_0")? { Some(i) => i, None => return Ok(Vec::new()) };
+    let a = accessor(bin, i)?;
+    if !is_vec4(&a.shape) || a.normalized || !(a.ctype == 5121 || a.ctype == 5123) {
+        return Err(fail(SCHEMA, "JOINTS_0 type"));
+    }
+    let v = uints(bin, i, left)?;
+    let mut out: Vec<u16> = Vec::new();
+    for &x in &v {
+        if x > 65535 { return Err(fail(RANGE, "joint")); }
+        out.push(x as u16);
+    }
+    Ok(out)
+}
+
+#[never_panics]
+fn weights(bin: &Bin, attrs: &Val, left: &mut usize) -> Result<Vec<f32>, Fail> {
+    let i = match find(bin, attrs, "WEIGHTS_0")? { Some(i) => i, None => return Ok(Vec::new()) };
+    let a = accessor(bin, i)?;
+    if !is_vec4(&a.shape) || !float_or_unorm(a) { return Err(fail(SCHEMA, "WEIGHTS_0 type")); }
+    floats(bin, i, left)
+}
+
+#[never_panics]
+fn indices(bin: &Bin, p: &Val, verts: usize, left: &mut usize) -> Result<Vec<u32>, Fail> {
+    match field::index(p, "indices", bin.accs.len())? {
+        Some(i) => {
+            let a = accessor(bin, i)?;
+            if !is_scalar(&a.shape) || a.normalized || !(a.ctype == 5121 || a.ctype == 5123 || a.ctype == 5125) {
+                return Err(fail(SCHEMA, "indices type"));
+            }
+            tight(bin, a)?;
+            // the largest value of the type is reserved
+            let top: u32 = if a.ctype == 5121 { 255 } else if a.ctype == 5123 { 65535 } else { 4294967295 };
+            let v = uints(bin, i, left)?;
+            for &x in &v {
+                if x == top || x as usize >= verts { return Err(fail(RANGE, "vertex index")); }
+            }
+            Ok(v)
+        }
+        None => {
+            charge(left, verts)?;
+            let mut v: Vec<u32> = Vec::new();
+            for k in 0..verts { v.push(k as u32); }
+            Ok(v)
+        }
+    }
+}
+
+/// A morph target may only displace semantics that the primitive has.
+#[never_panics]
+fn target(bin: &Bin, t: &Val, attrs: &Val, verts: usize, left: &mut usize) -> Result<Target, Fail> {
+    if !j::is_obj(t) { return Err(fail(SCHEMA, "target")); }
+    same_count(bin, t, verts)?;
+    for k in j::keys(t) {
+        if j::get(attrs, k).is_none() { return Err(fail(SCHEMA, "target semantic")); }
+    }
+    Ok(Target {
+        pos: attribute(bin, t, "POSITION", 3, left)?,
+        nrm: attribute(bin, t, "NORMAL", 3, left)?,
+        tan: attribute(bin, t, "TANGENT", 3, left)?,
+    })
+}
+
+#[never_panics]
+fn primitive(p: &Val, bin: &Bin, nmat: usize, left: &mut usize) -> Result<Prim, Fail> {
+    let attrs = match field::obj(p, "attributes")? { Some(a) => a, None => return Err(fail(SCHEMA, "attributes")) };
+    let verts = same_count(bin, attrs, 0)?;
+    if verts == 0 { return Err(fail(SCHEMA, "attributes")); }
+    if j::get(attrs, "TEXCOORD_1").is_some() && j::get(attrs, "TEXCOORD_0").is_none() {
+        return Err(fail(SCHEMA, "TEXCOORD gap"));
+    }
+    if j::get(attrs, "JOINTS_0").is_some() != j::get(attrs, "WEIGHTS_0").is_some() {
+        return Err(fail(SCHEMA, "JOINTS_0 without WEIGHTS_0"));
+    }
+    let mode = match field::uint(p, "mode")? { Some(m) => m, None => 4 };
+    if mode > 6 { return Err(fail(SCHEMA, "mode")); }
+    let idx = indices(bin, p, verts, left)?;
+    let n = idx.len();
+    let ok = if mode == 1 {
+        n % 2 == 0
+    } else if mode == 2 || mode == 3 {
+        n >= 2
+    } else if mode == 4 {
+        n % 3 == 0
+    } else if mode == 5 || mode == 6 {
+        n >= 3
+    } else {
+        true
+    };
+    if !ok { return Err(fail(SCHEMA, "vertex count for mode")); }
+    let mut targets: Vec<Target> = Vec::new();
+    for t in field::list(p, "targets")? {
+        targets.push(target(bin, t, attrs, verts, left)?);
+    }
+    Ok(Prim {
+        mode: mode as u32, verts: verts,
+        pos: attribute(bin, attrs, "POSITION", 3, left)?,
+        nrm: attribute(bin, attrs, "NORMAL", 3, left)?,
+        tan: attribute(bin, attrs, "TANGENT", 4, left)?,
+        uv0: attribute(bin, attrs, "TEXCOORD_0", 2, left)?,
+        uv1: attribute(bin, attrs, "TEXCOORD_1", 2, left)?,
+        col: color(bin, attrs, left)?,
+        joints: joints(bin, attrs, left)?,
+        weights: weights(bin, attrs, left)?,
+        idx: idx, material: field::index(p, "material", nmat)?, targets: targets,
+    })
+}
