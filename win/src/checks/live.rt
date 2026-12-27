@@ -3,15 +3,12 @@
 
 #![dialect(Rust)]
 
-use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::Duration;
 
 use crate::wire::{put_padded, put_u16, put_u32, put_zeros, u16_at, u32_at, u8_at};
 use crate::{Event, Window};
 
-/// One server has one pointer, one keyboard focus and one screen, so the tests take turns.
-static SEAT: Mutex<()> = Mutex::new(());
 
 const KEY_PRESS: u8 = 2;
 const KEY_RELEASE: u8 = 3;
@@ -140,7 +137,6 @@ fn events_until(w: &mut Window, done: fn(&[Event]) -> bool) -> Vec<Event> {
 
 #[test]
 fn an_opened_window_has_the_size_asked_for() {
-    let _seat = SEAT.lock();
     if no_display() {
         return;
     }
@@ -170,7 +166,6 @@ fn wheel_turned(seen: &[Event]) -> bool {
 
 #[test]
 fn motion_clicks_and_the_wheel_arrive_where_they_happen() {
-    let _seat = SEAT.lock();
     if no_display() {
         return;
     }
@@ -258,7 +253,6 @@ fn text_of(seen: &[Event]) -> String {
 
 #[test]
 fn a_key_gives_its_keysym_and_text_with_and_without_shift() {
-    let _seat = SEAT.lock();
     if no_display() {
         return;
     }
@@ -311,7 +305,6 @@ fn a_key_gives_its_keysym_and_text_with_and_without_shift() {
 
 #[test]
 fn a_held_key_repeats_without_releases() {
-    let _seat = SEAT.lock();
     if no_display() {
         return;
     }
@@ -398,7 +391,6 @@ fn check_shown(shown: &[u8], w: usize, px: &[u8], pw: usize, ph: usize, cw: usiz
 
 #[test]
 fn a_presented_picture_reads_back_and_is_clipped_to_the_window() {
-    let _seat = SEAT.lock();
     if no_display() {
         return;
     }
@@ -424,7 +416,6 @@ fn a_presented_picture_reads_back_and_is_clipped_to_the_window() {
 
 #[test]
 fn a_picture_larger_than_one_request_arrives_whole() {
-    let _seat = SEAT.lock();
     if no_display() {
         return;
     }
@@ -447,7 +438,6 @@ fn resized(seen: &[Event]) -> bool {
 
 #[test]
 fn a_resize_is_reported_and_changes_the_size() {
-    let _seat = SEAT.lock();
     if no_display() {
         return;
     }
@@ -484,7 +474,6 @@ fn client_message(w: &mut Window, kind: u32, first: u32) {
 
 #[test]
 fn a_delete_window_message_asks_to_close() {
-    let _seat = SEAT.lock();
     if no_display() {
         return;
     }

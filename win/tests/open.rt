@@ -1,4 +1,4 @@
-//! Opens a window through the public API and shows a moving gradient, or says why it can't.
+//! Opens a window through the public API, checks its size and its errors, and shows 30 pictures. Without DISPLAY it prints SKIP.
 
 #![dialect(Rust)]
 
@@ -7,8 +7,19 @@ use win::{Event, Window};
 const W: u32 = 320;
 const H: u32 = 240;
 
-fn run() -> Result<(), win::Fail> {
+fn run() -> Result<bool, win::Fail> {
+    match Window::open("win", 0, H) {
+        Ok(_) => return Ok(false),
+        Err(error) => {
+            if error.code != 3 {
+                return Err(error);
+            }
+        }
+    }
     let mut window = Window::open("win", W, H)?;
+    if window.size() != (W, H) || window.present(W, H, &[0; 4]).is_ok() {
+        return Ok(false);
+    }
     let mut px = Vec::new();
     for frame in 0..30u32 {
         px.clear();
@@ -23,29 +34,35 @@ fn run() -> Result<(), win::Fail> {
         window.present(W, H, &px)?;
         for event in window.poll()? {
             if let Event::Close = event {
-                return Ok(());
+                return Ok(false);
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(16));
     }
-    Ok(())
+    Ok(true)
 }
 
-#[unconfined]
-fn main() {
+fn main() -> u8 {
     let unset = match std::env::var("DISPLAY") {
         Ok(name) => name.is_empty(),
         Err(_) => true,
     };
     if unset {
         println!("SKIP DISPLAY is unset");
-        return;
+        return 0;
     }
     match run() {
-        Ok(()) => println!("ok"),
+        Ok(true) => {
+            println!("ok");
+            0
+        }
+        Ok(false) => {
+            println!("failed: a wrong size, a missing error or an unasked close");
+            1
+        }
         Err(error) => {
             println!("failed: code {}: {}", error.code, error.msg);
-            std::process::exit(1);
+            1
         }
     }
 }

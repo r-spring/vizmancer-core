@@ -12,7 +12,7 @@ use crate::wire::{self, put_padded, put_u16, u16_at, u32_at, u8_at};
 use crate::{BROKEN, Fail, X_ERROR, fail};
 
 /// A server that takes longer than this to answer or to accept bytes counts as gone.
-const PATIENCE: Duration = Duration::from_secs(10);
+const PATIENCE: u64 = 10; // seconds
 const CHUNK: usize = 65536;
 /// No reply that this crate asks for comes near this.
 const MAX_PACKET: usize = 1 << 28;
@@ -35,7 +35,8 @@ pub(crate) struct Link {
 
 impl Link {
     pub(crate) fn new(stream: UnixStream) -> Result<Link, Fail> {
-        if stream.set_read_timeout(Some(PATIENCE)).is_err() || stream.set_write_timeout(Some(PATIENCE)).is_err() {
+        let patience = Some(Duration::from_secs(PATIENCE));
+        if stream.set_read_timeout(patience).is_err() || stream.set_write_timeout(patience).is_err() {
             return fail(BROKEN, "cannot set timeouts on the X socket");
         }
         Ok(Link {
