@@ -1,0 +1,217 @@
+// enc: encode half. UNCHECKED (no compiler yet).
+// OSC 1.0 spec, http://opensoundcontrol.org/spec-1_0
+
+use crate::{Arg, Fail, Msg, Packet, E_ADDR, E_FMT, E_LIMIT};
+
+// Largest encoded length: i32::MAX.
+const MAX_LEN: usize = 2147483647;
+
+// Builds an E_LIMIT failure.
+#[total]
+fn limit_fail() -> Fail {
+    Fail { code: E_LIMIT, msg: String::from("encoded length exceeds i32 max") }
+}
+
+// Appends every byte of b, unpadded.
+#[total]
+fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    let mut i: usize = 0;
+    while i < b.len() {
+        out.push(b[i]);
+        i += 1;
+    }
+}
+
+// Appends zeros until the total length is a multiple of 4.
+#[total]
+fn put_pad(out: &mut Vec<u8>) {
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+}
+
+// Appends a u32, big-endian.
+#[total]
+fn put_u32_be(out: &mut Vec<u8>, v: u32) {
+    let b = v.to_be_bytes();
+    out.push(b[0]);
+    out.push(b[1]);
+    out.push(b[2]);
+    out.push(b[3]);
+}
+
+// Appends an i32, big-endian two's complement.
+#[total]
+fn put_i32_be(out: &mut Vec<u8>, v: i32) {
+    let b = v.to_be_bytes();
+    out.push(b[0]);
+    out.push(b[1]);
+    out.push(b[2]);
+    out.push(b[3]);
+}
+
+// Appends a u64, big-endian.
+#[total]
+fn put_u64_be(out: &mut Vec<u8>, v: u64) {
+    let b = v.to_be_bytes();
+    let mut i: usize = 0;
+    while i < 8 {
+        out.push(b[i]);
+        i += 1;
+    }
+}
+
+// Appends an OSC-string: bytes, one NUL, then padding. out must be 4-aligned on entry.
+#[total]
+fn put_str_padded(out: &mut Vec<u8>, s: &[u8]) {
+    put_bytes(out, s);
+    out.push(0);
+    put_pad(out);
+}
+
+// True iff a is non-empty, starts with '/', and every byte is in 0x21..0x7E.
+#[total]
+fn addr_ok(a: &[u8]) -> bool {
+    if a.len() == 0 {
+        return false;
+    }
+    if a[0] != 0x2F {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i] < 0x21 || a[i] > 0x7E {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// True iff s contains a NUL byte, which an OSC-string cannot carry.
+#[total]
+fn has_nul(s: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < s.len() {
+        if s[i] == 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// Returns the type tag byte for one argument.
+#[total]
+fn tag_of(a: &Arg) -> u8 {
+    match a {
+        Arg::I(_) => b'i',
+        Arg::F(_) => b'f',
+        Arg::S(_) => b's',
+        Arg::B(_) => b'b',
+        Arg::True => b'T',
+        Arg::False => b'F',
+        Arg::Nil => b'N',
+        Arg::Impulse => b'I',
+    }
+}
+
+// Appends the padded type tag string: ',' then one tag per argument.
+#[total]
+fn put_tags(out: &mut Vec<u8>, args: &Vec<Arg>) {
+    out.push(b',');
+    let mut i: usize = 0;
+    while i < args.len() {
+        out.push(tag_of(&args[i]));
+        i += 1;
+    }
+    out.push(0);
+    put_pad(out);
+}
+
+// Appends the data bytes of one argument. T, F, N, I have none.
+#[total]
+fn put_arg(out: &mut Vec<u8>, a: &Arg) -> Result<(), Fail> {
+    match a {
+        Arg::I(v) => put_i32_be(out, *v),
+        Arg::F(v) => put_u32_be(out, v.to_bits()),
+        Arg::S(s) => {
+            let b = s.as_bytes();
+            if has_nul(b) {
+                return Err(Fail { code: E_FMT, msg: String::from("string argument contains NUL") });
+            }
+            put_str_padded(out, b);
+        }
+        Arg::B(data) => {
+            let n = data.len();
+            if n > MAX_LEN {
+                return Err(limit_fail());
+            }
+            put_i32_be(out, n as i32);
+            put_bytes(out, data);
+            put_pad(out);
+        }
+        Arg::True => {}
+        Arg::False => {}
+        Arg::Nil => {}
+        Arg::Impulse => {}
+    }
+    Ok(())
+}
+
+// Encodes one message: address, type tags, argument data.
+#[total]
+pub fn encode_msg(m: &Msg) -> Result<Vec<u8>, Fail>
+    ensures { specs.EncMsg m.now result }
+{
+    let addr = m.addr.as_bytes();
+    if !addr_ok(addr) {
+        return Err(Fail { code: E_ADDR, msg: String::from("invalid address") });
+    }
+    let mut out: Vec<u8> = Vec::new();
+    put_str_padded(&mut out, addr);
+    put_tags(&mut out, &m.args);
+    let mut i: usize = 0;
+    while i < m.args.len() {
+        put_arg(&mut out, &m.args[i])?;
+        if out.len() > MAX_LEN {
+            return Err(limit_fail());
+        }
+        i += 1;
+    }
+    if out.len() > MAX_LEN {
+        return Err(limit_fail());
+    }
+    Ok(out)
+}
+
+// Encodes a message, or a bundle with each item prefixed by its i32 size.
+#[total]
+pub fn encode_packet(p: &Packet) -> Result<Vec<u8>, Fail>
+    ensures { specs.EncPacket p.now result }
+{
+    match p {
+        Packet::Msg(m) => encode_msg(m),
+        Packet::Bundle(bundle) => {
+            let mut out: Vec<u8> = Vec::new();
+            // "#bundle" and its NUL.
+            put_str_padded(&mut out, "#bundle".as_bytes());
+            put_u64_be(&mut out, bundle.time);
+            let mut i: usize = 0;
+            while i < bundle.items.len() {
+                let item = encode_packet(&bundle.items[i])?;
+                let n = item.len();
+                if n > MAX_LEN {
+                    return Err(limit_fail());
+                }
+                put_i32_be(&mut out, n as i32);
+                put_bytes(&mut out, &item);
+                if out.len() > MAX_LEN {
+                    return Err(limit_fail());
+                }
+                i += 1;
+            }
+            Ok(out)
+        }
+    }
+}

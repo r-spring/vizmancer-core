@@ -4,6 +4,13 @@
 // Contract names prefixed `specs.` are defined in osc/specs/Osc.antt (next PR).
 #![targets("x86_64-linux")]
 
+mod enc;
+mod dec;
+mod pat;
+pub use enc::{encode_msg, encode_packet};
+pub use dec::{decode_msg, decode_packet, is_bundle};
+pub use pat::addr_match;
+
 // Error. Codes:
 // 1 E_TRUNC  input ends before a field is complete
 // 2 E_ADDR   address not '/'-led or has byte outside 0x21..0x7E
@@ -60,55 +67,3 @@ pub struct Bundle {
     pub items: Vec<Packet>,
 }
 
-// Address valid iff non-empty, starts '/', all bytes in 0x21..0x7E.
-// Pattern chars (* ? [ ] { } ,) are allowed here; they are rejected by encode only
-// for addresses (not patterns). Encode rejects invalid addr with E_ADDR.
-#[total]
-pub fn encode_msg(m: &Msg) -> Result<Vec<u8>, Fail>
-    ensures { specs.EncMsg m.now result }
-{
-    Err(Fail { code: E_FMT, msg: String::from("stub") })
-}
-
-#[total]
-pub fn decode_msg(b: &[u8]) -> Result<Msg, Fail>
-    ensures { specs.DecMsg b result }
-{
-    Err(Fail { code: E_FMT, msg: String::from("stub") })
-}
-
-// Bundle encodes as "#bundle\0", u64 BE time, then per item: i32 BE size + bytes.
-#[total]
-pub fn encode_packet(p: &Packet) -> Result<Vec<u8>, Fail>
-    ensures { specs.EncPacket p.now result }
-{
-    Err(Fail { code: E_FMT, msg: String::from("stub") })
-}
-
-// Dispatches on first byte: '/' message, '#' bundle, else E_FMT.
-// Requires no trailing bytes beyond declared sizes (E_FMT).
-#[total]
-pub fn decode_packet(b: &[u8]) -> Result<Packet, Fail>
-    ensures { specs.DecPacket b result }
-{
-    Err(Fail { code: E_FMT, msg: String::from("stub") })
-}
-
-// True iff b starts with "#bundle\0" (8 bytes). Never fails.
-#[total]
-pub fn is_bundle(b: &[u8]) -> bool
-    ensures { result ≡ specs.IsBundleBytes b }
-{
-    false
-}
-
-// OSC 1.0 address pattern match of one full address against a pattern.
-// Operators: ? one char, * zero+ chars, [..] / [!..] class with a-z ranges,
-// {a,b} alternatives. Matching is per '/'-separated part; '*' never crosses '/'.
-// Err E_FMT on unclosed [ or {.
-#[total]
-pub fn addr_match(pat: &str, addr: &str) -> Result<bool, Fail>
-    ensures { specs.PatMatch pat addr result }
-{
-    Err(Fail { code: E_FMT, msg: String::from("stub") })
-}

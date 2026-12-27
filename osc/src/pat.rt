@@ -1,0 +1,313 @@
+// pat: OSC address pattern matcher. UNCHECKED (no compiler yet).
+// Source: OSC 1.0 spec, http://opensoundcontrol.org/spec-1_0, "Address Pattern".
+//
+// Worked examples (same as tests/osc_test.rt):
+//   "/a/*"       vs "/a/xyz"  -> Ok(true)
+//   "/a/*"       vs "/a/x/y"  -> Ok(false)   part counts differ
+//   "/[a-c]x"    vs "/bx"     -> Ok(true)
+//   "/[!a-c]x"   vs "/bx"     -> Ok(false)
+//   "/{foo,bar}" vs "/bar"    -> Ok(true)
+//   "/[a"        vs "/a"      -> Err E_FMT   unclosed [
+//
+// Method: each part keeps the set of address offsets reachable so far and advances
+// that set one pattern token at a time. Last-star backtracking is not enough here:
+// "{a,ab}c" vs "abc" also has to retry alternatives.
+// Every pattern token is visited even after a mismatch, so a malformed pattern is
+// always Err, whatever the address is.
+//
+// Choices where the spec is silent: "[]" and "[!]" are errors; "[c-a]" is an error;
+// '-' first or last in a class is literal; '{' inside {..} is an error; an empty
+// alternative matches the empty string; stray ']' '}' ',' are literal.
+//
+// Proof notes: indexing goes through at/get/set, whose bounds goals are local.
+// "measure:" comments give the termination measure for proofs/Invariants.antt.
+
+use crate::{E_FMT, Fail};
+
+#[total]
+fn bad(msg: &str) -> Fail {
+    Fail { code: E_FMT, msg: String::from(msg) }
+}
+
+// Byte i of b, or 0 past the end. NUL is never a valid address or operator byte.
+#[total]
+fn at(b: &[u8], i: usize) -> u8 {
+    if i < b.len() { b[i] } else { 0 }
+}
+
+#[total]
+fn get(v: &Vec<bool>, i: usize) -> bool {
+    if i < v.len() { v[i] } else { false }
+}
+
+#[total]
+fn set(v: &mut Vec<bool>, i: usize) {
+    if i < v.len() {
+        v[i] = true;
+    }
+}
+
+// n + 1 falses: one slot per offset 0..=n.
+#[total]
+fn no_offsets(n: usize) -> Vec<bool> {
+    let mut v: Vec<bool> = Vec::new();
+    v.push(false);
+    let mut k: usize = 0;
+    // measure: n - k
+    while k < n {
+        v.push(false);
+        k = k + 1;
+    }
+    v
+}
+
+// First index in from..end holding want; end if none; from if from >= end.
+// The ensures says from <= result. Callers' loops need it to terminate.
+#[total]
+fn find(b: &[u8], from: usize, end: usize, want: u8) -> usize
+    ensures { from < result + 1 }
+{
+    let mut i = from;
+    // invariant: from <= i. measure: end - i
+    while i < end {
+        if at(b, i) == want {
+            return i;
+        }
+        i = i + 1;
+    }
+    i
+}
+
+// First class item: skips '[' and an optional '!'. close is the index of ']'.
+#[total]
+fn class_start(p: &[u8], open: usize, close: usize) -> usize {
+    if open < close {
+        let first = open + 1;
+        if first < close && at(p, first) == b'!' { first + 1 } else { first }
+    } else {
+        close
+    }
+}
+
+// p[open] is '['. Checks the class and returns the index of its ']'.
+#[total]
+fn class_close(p: &[u8], open: usize, end: usize) -> Result<usize, Fail> {
+    let close = find(p, open, end, b']');
+    if close >= end {
+        return Err(bad("pattern: unclosed ["));
+    }
+    let mut k = class_start(p, open, close);
+    if k >= close {
+        return Err(bad("pattern: empty []"));
+    }
+    // measure: close - k
+    while k < close {
+        if close - k > 2 && at(p, k + 1) == b'-' {
+            if at(p, k) > at(p, k + 2) {
+                return Err(bad("pattern: empty range in []"));
+            }
+            k = k + 3;
+        } else {
+            k = k + 1;
+        }
+    }
+    Ok(close)
+}
+
+// Does the class p[open..=close] accept byte c?
+#[total]
+fn class_has(p: &[u8], open: usize, close: usize, c: u8) -> bool {
+    let mut k = class_start(p, open, close);
+    let negated = open < close && at(p, open + 1) == b'!';
+    let mut found = false;
+    // measure: close - k
+    while k < close {
+        if close - k > 2 && at(p, k + 1) == b'-' {
+            if at(p, k) <= c && c <= at(p, k + 2) {
+                found = true;
+            }
+            k = k + 3;
+        } else {
+            if at(p, k) == c {
+                found = true;
+            }
+            k = k + 1;
+        }
+    }
+    found != negated
+}
+
+// Is the literal p[from..to] at a[start..], ending at or before end?
+#[total]
+fn literal_at(p: &[u8], from: usize, to: usize, a: &[u8], start: usize, end: usize) -> bool {
+    let mut i = from;
+    let mut j = start;
+    // measure: to - i
+    while i < to {
+        if j >= end || at(p, i) != at(a, j) {
+            return false;
+        }
+        i = i + 1;
+        j = j + 1;
+    }
+    true
+}
+
+// p[open] is '{'. Adds to next every offset reached from cur through one
+// alternative. Offsets count from s; the address part is a[s..e].
+// Returns the index of '}'.
+#[total]
+fn brace_step(
+    p: &[u8],
+    open: usize,
+    end: usize,
+    a: &[u8],
+    s: usize,
+    e: usize,
+    cur: &Vec<bool>,
+    next: &mut Vec<bool>,
+) -> Result<usize, Fail> {
+    let close = find(p, open, end, b'}');
+    if close >= end || open >= close {
+        return Err(bad("pattern: unclosed {"));
+    }
+    let mut from = open + 1;
+    if find(p, from, close, b'{') < close {
+        return Err(bad("pattern: nested {"));
+    }
+    // One alternative p[from..to] per round; from == close is a final empty one.
+    // measure: close + 1 - from
+    while from <= close {
+        let to = find(p, from, close, b',');
+        if to < from {
+            // Excluded by find's ensures.
+            return Ok(close);
+        }
+        let len = to - from;
+        let mut k: usize = 0;
+        // measure: length cur - k
+        while k < cur.len() {
+            if get(cur, k) && s <= e && k <= e - s && len <= e - s - k {
+                if literal_at(p, from, to, a, s + k, e) {
+                    set(next, k + len);
+                }
+            }
+            k = k + 1;
+        }
+        if to >= close {
+            return Ok(close);
+        }
+        from = to + 1;
+    }
+    Ok(close)
+}
+
+// Does the pattern part p[ps..pe] match all of the address part a[s..e]?
+// Neither range contains '/', so no operator can cross one.
+#[total]
+fn glob_part(p: &[u8], ps: usize, pe: usize, a: &[u8], s: usize, e: usize) -> Result<bool, Fail> {
+    let n = if s <= e { e - s } else { 0 };
+    // cur[k]: the tokens so far can match exactly a[s..s + k].
+    let mut cur = no_offsets(n);
+    set(&mut cur, 0);
+    let mut i = ps;
+    // measure: pe - i
+    while i < pe {
+        let c = at(p, i);
+        let mut next = no_offsets(n);
+        // Index of the token's last byte.
+        let mut last = i;
+        if c == b'*' {
+            let mut reached = false;
+            let mut k: usize = 0;
+            // measure: length cur - k
+            while k < cur.len() {
+                if get(&cur, k) {
+                    reached = true;
+                }
+                if reached {
+                    set(&mut next, k);
+                }
+                k = k + 1;
+            }
+        } else if c == b'{' {
+            match brace_step(p, i, pe, a, s, e, &cur, &mut next) {
+                Ok(close) => { last = close; }
+                Err(f) => { return Err(f); }
+            }
+        } else {
+            // Tokens that take exactly one byte: class, '?', literal.
+            if c == b'[' {
+                match class_close(p, i, pe) {
+                    Ok(close) => { last = close; }
+                    Err(f) => { return Err(f); }
+                }
+            }
+            let mut k: usize = 0;
+            // measure: n - k
+            while k < n {
+                if get(&cur, k) {
+                    let x = at(a, s + k);
+                    let hit = if c == b'[' {
+                        class_has(p, i, last, x)
+                    } else {
+                        c == b'?' || c == x
+                    };
+                    if hit {
+                        set(&mut next, k + 1);
+                    }
+                }
+                k = k + 1;
+            }
+        }
+        cur = next;
+        // i <= last < pe always holds; testing it here keeps the measure and
+        // overflow goals local.
+        if last < i || last >= pe {
+            return Err(bad("pattern: internal position error"));
+        }
+        i = last + 1;
+    }
+    Ok(get(&cur, n))
+}
+
+// OSC 1.0 address pattern match of one full address against a pattern.
+// Err E_FMT if pat does not start with '/' or is malformed. addr is assumed valid;
+// one without a leading '/' never matches.
+#[total]
+pub fn addr_match(pat: &str, addr: &str) -> Result<bool, Fail>
+    ensures { specs.PatMatch pat addr result }
+{
+    let p = pat.as_bytes();
+    let a = addr.as_bytes();
+    if at(p, 0) != b'/' {
+        return Err(bad("pattern: must start with /"));
+    }
+    let mut ok = true;
+    // Each is the index of the '/' leading the next part, or the length at the end.
+    let mut pi: usize = 0;
+    let mut ai: usize = 0;
+    // measure: length p - pi (find's ensures gives pi < pe)
+    while pi < p.len() {
+        let ps = pi + 1;
+        let pe = find(p, ps, p.len(), b'/');
+        // False once the address has run out of parts.
+        if at(a, ai) != b'/' {
+            ok = false;
+        }
+        let s = if ai < a.len() { ai + 1 } else { ai };
+        let e = find(a, s, a.len(), b'/');
+        match glob_part(p, ps, pe, a, s, e) {
+            Ok(hit) => {
+                if !hit {
+                    ok = false;
+                }
+            }
+            Err(f) => { return Err(f); }
+        }
+        pi = pe;
+        ai = e;
+    }
+    // Leftover address parts mean the part counts differ.
+    Ok(ok && ai >= a.len())
+}
