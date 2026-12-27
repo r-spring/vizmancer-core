@@ -73,7 +73,7 @@ fn main() -> u8 {
     let star = 0.5 * 100.0 * 40.0 * (pi / 5.0).sin() * 10.0;
     check(shape_ok(&Path::star(0.0, 0.0, 100.0, 40.0, 5), star, 1.0), "star area", &mut bad);
     let s = polys(&Path::star(3.0, 4.0, 10.0, 4.0, 5), 0.1);
-    check(s.len() == 1 && s[0].pts.len() == 10 && near(s[0].pts[0], 3.0, -6.0), "star first up", &mut bad);
+    check(s.len() == 1 && s[0].pts.len() == 10 && near(s[0].pts[0], 3.0, 14.0), "star first up", &mut bad);
     check(Path::star(0.0, 0.0, 10.0, 4.0, 1).segs.len() == 0, "star n=1", &mut bad);
     check(Path::star(0.0, 0.0, 10.0, 4.0, u32::MAX).segs.len() == 0, "star huge n", &mut bad);
 

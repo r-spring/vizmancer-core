@@ -101,7 +101,7 @@ fn unit(a: [f32; 2], b: [f32; 2]) -> [f64; 2] {
     [x / l, y / l]
 }
 
-/// normal on the left of travel direction d (y down)
+/// normal on the outer side of a corner that turns from +x toward +y; "left" below
 fn left(d: [f64; 2]) -> [f64; 2] {
     [d[1], -d[0]]
 }

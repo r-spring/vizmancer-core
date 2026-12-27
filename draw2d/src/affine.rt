@@ -22,7 +22,7 @@ impl Affine {
     pub fn scale(x: f32, y: f32) -> Affine {
         Affine { a: x, b: 0.0, c: 0.0, d: y, e: 0.0, f: 0.0 }
     }
-    /// radians; positive turns +x toward +y (clockwise on screen)
+    /// radians; positive turns +x toward +y (counterclockwise on screen)
     pub fn rotate(r: f32) -> Affine {
         let (s, c) = r.sin_cos();
         Affine { a: c, b: s, c: -s, d: c, e: 0.0, f: 0.0 }

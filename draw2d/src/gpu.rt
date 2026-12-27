@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Scene -> gfx texture in one fullscreen pass; shader = tiles.frag
+#![dialect(Rust)]
+
+use crate::{encode, fail, Fail, Scene, BAD_ARG, GPU};
+use crate::encode::ROW;
+use crate::scene::MAX_IMAGES;
+use gfx::{Fmt, Gpu, Pass, Tex};
+
+const SHADER: &str = include_str!("tiles.frag");
+
+/// keep one per output format and thread; reuses its stream texture between draws
+pub struct Renderer {
+    pass: Pass,
+    data: Tex,
+    /// height of `data`, a power of two
+    rows: u32,
+    /// 1x1, fills unused bindings
+    blank: Tex,
+    bytes: Vec<u8>,
+}
+
+fn gpu<T>(r: Result<T, gfx::Fail>) -> Result<T, Fail> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => fail(GPU, e.msg.as_str()),
+    }
+}
+
+impl Renderer {
+    pub fn new(g: &Gpu, out: Fmt) -> Result<Renderer, Fail> {
+        let m = match shade::compile(SHADER) {
+            Ok(m) => m,
+            Err(d) => return fail(GPU, d.msg.as_str()),
+        };
+        let vs = shade::fullscreen_vs();
+        let pass = gpu(g.pass(&vs, &m.fs, 2 + MAX_IMAGES, 0, out))?;
+        let data = gpu(g.texture(ROW, 1, Fmt::Rgba32f))?;
+        let blank = gpu(g.texture(1, 1, Fmt::Rgba8))?;
+        gpu(g.upload(&blank, &[0, 0, 0, 0]))?;
+        Ok(Renderer { pass, data, rows: 1, blank, bytes: Vec::new() })
+    }
+
+    /// overwrites dst (scene-sized, format given to `new`) with bg or scene.clear plus the ops.
+    /// bg: scene-sized, not dst. images[i] = paint slot i, none may be dst. textures hold premultiplied linear color.
+    /// Err(BAD_ARG): wrong size, > MAX_IMAGES images, a paint names a missing slot
+    pub fn draw(&mut self, g: &Gpu, s: &Scene, dst: &Tex, bg: Option<&Tex>, images: &[&Tex]) -> Result<(), Fail> {
+        if dst.size() != (s.w, s.h) {
+            return fail(BAD_ARG, "target size differs from the scene");
+        }
+        if images.len() > MAX_IMAGES as usize {
+            return fail(BAD_ARG, "too many images");
+        }
+        for op in &s.ops {
+            if let crate::Kind::Image { slot, w: _, h: _, smooth: _ } = op.paint.kind {
+                if slot as usize >= images.len() {
+                    return fail(BAD_ARG, "paint names a missing image");
+                }
+            }
+        }
+        let mut e = encode(s)?;
+        let mut under: &Tex = &self.blank;
+        if let Some(b) = bg {
+            if b.size() != (s.w, s.h) {
+                return fail(BAD_ARG, "background size differs from the scene");
+            }
+            e.data[1][0] = 1.0;
+            under = b;
+        }
+
+        // encode caps the stream at ROW * ROW texels
+        let row = ROW as usize;
+        let need = ((e.data.len() + row - 1) / row) as u32;
+        if need > self.rows {
+            let rows = need.next_power_of_two();
+            self.data = gpu(g.texture(ROW, rows, Fmt::Rgba32f))?;
+            self.rows = rows;
+        }
+        self.bytes.clear();
+        for t in &e.data {
+            for c in 0..4 {
+                self.bytes.extend_from_slice(&t[c].to_le_bytes());
+            }
+        }
+        self.bytes.resize(row * self.rows as usize * 16, 0);
+        gpu(g.upload(&self.data, &self.bytes))?;
+
+        let mut src: Vec<&Tex> = Vec::new();
+        src.push(&self.data);
+        src.push(under);
+        for i in 0..MAX_IMAGES as usize {
+            src.push(if i < images.len() { images[i] } else { &self.blank });
+        }
+        // the shader reads sizes from the stream, so the shared push block stays zero
+        gpu(g.run(&self.pass, dst, &src, &[], &[0u8; 32]))
+    }
+}

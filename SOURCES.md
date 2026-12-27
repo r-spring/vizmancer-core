@@ -8,3 +8,4 @@ draw2d|exact pixel area of a line by integrating a clamped linear function, wind
 draw2d|16px tile lists, winding carried from the left per pixel row, one fullscreen pass|own derivation|draw2d/STREAM.md
 draw2d|over, multiply, screen, plus on premultiplied color|W3C Compositing and Blending Level 1|https://www.w3.org/TR/compositing-1/
 draw2d|sRGB transfer function|IEC 61966-2-1 values as restated by W3C CSS Color 4|https://www.w3.org/TR/css-color-4/
+draw2d|tiles.frag language|GLSL 4.60 specification|https://registry.khronos.org/OpenGL/specs/gl/GLSLangSpec.4.60.html

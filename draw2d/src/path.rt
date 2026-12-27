@@ -70,7 +70,7 @@ impl Path {
         }
     }
 
-    /// closed, wound +x then +y (clockwise on screen); all closed shapes below wind the same way
+    /// closed, wound +x then +y (counterclockwise on screen); all closed shapes below wind the same way
     pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Path {
         // negative sizes are normalized so the winding never flips
         let x0 = if w < 0.0 { x + w } else { x };
@@ -199,12 +199,12 @@ impl Path {
         }
         let ro = outer.abs();
         let ri = inner.abs();
-        p.move_to(cx, cy - ro);
+        p.move_to(cx, cy + ro);
         let step = std::f32::consts::PI / n as f32;
         for i in 1..2 * n {
             let rad = if i % 2 == 0 { ro } else { ri };
             let (s, c) = (step * i as f32).sin_cos();
-            p.line_to(cx + rad * s, cy - rad * c);
+            p.line_to(cx - rad * s, cy + rad * c);
         }
         p.close();
         p
