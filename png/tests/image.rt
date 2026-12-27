@@ -347,6 +347,11 @@ fn bad_data(c: &mut Checks) {
 }
 
 fn huge(c: &mut Checks) {
+    // Over the pixel cap by the header alone; at the cap, only the data is too short
+    for (w, h, code) in [(16385u32, 16384u32, 3), (268_435_457, 1, 3), (1, 268_435_457, 3), (16384, 16384, 1)] {
+        let f = file(&[(b"IHDR", &ihdr(w, h, 8, 6, 0)), (b"IDAT", &gray_data()), (b"IEND", &[])]);
+        expect(c, &format!("cap {w}x{h}"), &f, code);
+    }
     for (w, h) in [(HUGE, HUGE), (HUGE, 1), (1, HUGE), (65535, 65535)] {
         for (depth, color) in [(1u8, 0u8), (8, 0), (16, 6)] {
             for interlace in [0u8, 1] {

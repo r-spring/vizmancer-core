@@ -21,6 +21,9 @@ static ADAM7: [(usize, usize, usize, usize); 7] =
     [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)];
 static WHOLE: [(usize, usize, usize, usize); 1] = [(0, 0, 1, 1)];
 
+/// 16384 x 16384; 1 GiB as RGBA8. Keeps every size below far from overflow.
+const MAX_PIXELS: u64 = 268_435_456;
+
 struct Chunk<'a> {
     kind: [u8; 4],
     data: &'a [u8],
@@ -120,14 +123,14 @@ impl Header {
         (cols, rows, (cols * self.bits_per_pixel()).div_ceil(8))
     }
 
-    /// Bytes of filtered rows in all passes; None on overflow.
-    fn raw_len(&self) -> Option<usize> {
+    /// Bytes of filtered rows in all passes.
+    fn raw_len(&self) -> usize {
         let mut total = 0usize;
         for &pass in self.passes() {
             let (_, rows, stride) = self.pass_size(pass);
-            total = total.checked_add(rows.checked_mul(stride + 1)?)?;
+            total += rows * (stride + 1);
         }
-        Some(total)
+        total
     }
 }
 
@@ -186,6 +189,9 @@ pub fn decode(b: &[u8]) -> Result<Image, Fail> {
         return Err(fail(MALFORMED, "png: IHDR is not first"));
     }
     let head = Header::read(first.data)?;
+    if head.w as u64 * head.h as u64 > MAX_PIXELS {
+        return Err(fail(LIMIT, "png: image has more than 268435456 pixels (16384 x 16384), the most this reads"));
+    }
     let mut colors = Colors { palette: Vec::new(), clear: None };
     let mut packed: Vec<u8> = Vec::new();
     let mut seen_data = false;
@@ -225,16 +231,13 @@ pub fn decode(b: &[u8]) -> Result<Image, Fail> {
         return Err(fail(MALFORMED, "png: no PLTE"));
     }
     let (w, h) = (head.w as usize, head.h as usize);
-    let sizes = (head.raw_len(), w.checked_mul(h).and_then(|n| n.checked_mul(4)));
-    let (Some(raw_len), Some(px_len)) = sizes else {
-        return Err(fail(LIMIT, "png: image too large"));
-    };
+    let raw_len = head.raw_len();
     let mut raw = zlib_unpack(&packed, raw_len)?;
     // `px` is allocated only once the rows exist, so a false header claims nothing; real rows can still expand 32x (1 bit gray)
     if raw.len() != raw_len {
         return Err(fail(MALFORMED, "png: too little image data"));
     }
-    let mut px = vec![0u8; px_len];
+    let mut px = vec![0u8; w * h * 4];
     let bpp = head.bits_per_pixel().div_ceil(8);
     let mut row = 0;
     for &pass in head.passes() {
