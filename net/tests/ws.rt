@@ -66,7 +66,6 @@ const MASKED_HELLO: [u8; 11] = [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 
 const PING: [u8; 7] = [0x89, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f];
 const MASKED_PONG: [u8; 11] = [0x8a, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58];
 
-#[test]
 fn parses_rfc_examples() {
     assert!(is_frame(&whole(&HELLO, false), true, Op::Text, b"Hello"));
     assert!(is_frame(&whole(&MASKED_HELLO, true), true, Op::Text, b"Hello"));
@@ -76,7 +75,6 @@ fn parses_rfc_examples() {
     assert!(is_frame(&whole(&MASKED_PONG, true), true, Op::Pong, b"Hello"));
 }
 
-#[test]
 fn writes_rfc_examples() {
     assert!(write_frame(&frame(true, Op::Text, b"Hello"), None).as_slice() == &HELLO);
     assert!(write_frame(&frame(true, Op::Text, b"Hello"), Some(KEY)).as_slice() == &MASKED_HELLO);
@@ -97,7 +95,6 @@ fn check_length(len: usize, head: &[u8]) {
     assert!(back.op == Op::Binary && back.data.len() == len);
 }
 
-#[test]
 fn lengths() {
     check_length(0, &[0x82, 0]);
     check_length(125, &[0x82, 125]);
@@ -107,7 +104,6 @@ fn lengths() {
     check_length(65536, &[0x82, 0x7f, 0, 0, 0, 0, 0, 1, 0, 0]); // section 5.7
 }
 
-#[test]
 fn every_prefix_is_incomplete() {
     let mut n = 0;
     while n < MASKED_HELLO.len() {
@@ -122,7 +118,6 @@ fn every_prefix_is_incomplete() {
     }
 }
 
-#[test]
 fn leaves_the_next_frame() {
     let mut two = HELLO.to_vec();
     two.extend_from_slice(&PING);
@@ -132,7 +127,6 @@ fn leaves_the_next_frame() {
     }
 }
 
-#[test]
 fn refuses_bad_frames() {
     // Reserved bits and opcodes.
     assert!(parse_code(&[0xc1, 0x00], false) == net::E_PROTO);
@@ -152,7 +146,6 @@ fn refuses_bad_frames() {
     assert!(parse_code(&[0x82, 127, 0x80, 0, 0, 0, 0, 1, 0, 0], false) == net::E_PROTO);
 }
 
-#[test]
 fn limits_the_declared_length() {
     assert!(code(parse_frame(&HELLO, false, 5)) == 0);
     assert!(code(parse_frame(&HELLO[..2], false, 4)) == net::E_LIMIT);
@@ -190,12 +183,10 @@ fn has(res: &Response, name: &str, value: &str) -> bool {
     false
 }
 
-#[test]
 fn accept_key_of_the_rfc() {
     assert!(accept_key(SAMPLE_KEY).as_str() == SAMPLE_ACCEPT);
 }
 
-#[test]
 fn accepts_an_upgrade() {
     let res = good(upgrade_response(&upgrade()));
     assert!(res.status == 101);
@@ -210,7 +201,6 @@ fn accepts_an_upgrade() {
     assert!(code(upgrade_response(&listed)) == 0);
 }
 
-#[test]
 fn refuses_other_requests() {
     let mut post = upgrade();
     post.method = String::from("POST");
@@ -340,7 +330,6 @@ fn is_text(msg: &Msg, want: &str) -> bool {
     }
 }
 
-#[test]
 #[unconfined]
 fn reassembles_around_a_ping() {
     let (mut raw, mut ws) = raw_pair(1000, LIM);
@@ -355,7 +344,6 @@ fn reassembles_around_a_ping() {
     assert!(is_frame(&reply(&mut raw, &mut ws), true, Op::Pong, b"now"));
 }
 
-#[test]
 #[unconfined]
 fn answers_a_close() {
     let (mut raw, mut ws) = raw_pair(1000, LIM);
@@ -371,7 +359,6 @@ fn answers_a_close() {
     assert!(ws.is_closed());
 }
 
-#[test]
 #[unconfined]
 fn close_without_a_code() {
     let (mut raw, mut ws) = raw_pair(1000, LIM);
@@ -393,7 +380,6 @@ fn fails_with(max_msg: usize, lim: Limits, fin: bool, op: Op, data: &[u8], close
     assert!(code(ws.next()) == net::E_CLOSED);
 }
 
-#[test]
 #[unconfined]
 fn fails_the_connection() {
     let protocol = [0x03, 0xea]; // 1002
@@ -408,7 +394,6 @@ fn fails_the_connection() {
     fails_with(1000, Limits { recv: 64, send: 4096 }, true, Op::Binary, &[1; 100], too_big, net::E_LIMIT);
 }
 
-#[test]
 #[unconfined]
 fn limits_the_sum_of_fragments() {
     let (mut raw, mut ws) = raw_pair(10, LIM);
@@ -425,7 +410,6 @@ fn limits_the_sum_of_fragments() {
     }
 }
 
-#[test]
 #[unconfined]
 fn ends_without_a_close() {
     let (mut raw, mut ws) = raw_pair(1000, LIM);
@@ -436,7 +420,6 @@ fn ends_without_a_close() {
     assert!(code(wait(&mut ws)) == net::E_CLOSED);
 }
 
-#[test]
 #[unconfined]
 fn send_checks_its_message() {
     let (_raw, mut ws) = raw_pair(1000, LIM);
@@ -488,7 +471,6 @@ fn serve(l: Listener) {
     assert!(ws.is_closed());
 }
 
-#[test]
 #[unconfined]
 fn client_and_server() {
     let l = listen();
@@ -549,7 +531,6 @@ fn connect_code(response: &'static str) -> i32 {
     got
 }
 
-#[test]
 #[unconfined]
 fn connect_refuses_bad_answers() {
     // The accept value of another key.
@@ -559,7 +540,6 @@ fn connect_refuses_bad_answers() {
     assert!(connect_code("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n") == net::E_PROTO);
 }
 
-#[test]
 #[unconfined]
 fn connect_checks_arguments_and_time() {
     let l = listen();
@@ -569,4 +549,49 @@ fn connect_checks_arguments_and_time() {
     assert!(code(Ws::connect(addr, "h", "chat", 1000, LIM, 100)) == net::E_ARG);
     // The kernel accepts the connection, but nobody answers.
     assert!(code(Ws::connect(addr, "h", "/", 1000, LIM, 50)) == net::E_TIMEOUT);
+}
+
+#[unconfined]
+fn main() -> u8 {
+    println!("parses_rfc_examples");
+    parses_rfc_examples();
+    println!("writes_rfc_examples");
+    writes_rfc_examples();
+    println!("lengths");
+    lengths();
+    println!("every_prefix_is_incomplete");
+    every_prefix_is_incomplete();
+    println!("leaves_the_next_frame");
+    leaves_the_next_frame();
+    println!("refuses_bad_frames");
+    refuses_bad_frames();
+    println!("limits_the_declared_length");
+    limits_the_declared_length();
+    println!("accept_key_of_the_rfc");
+    accept_key_of_the_rfc();
+    println!("accepts_an_upgrade");
+    accepts_an_upgrade();
+    println!("refuses_other_requests");
+    refuses_other_requests();
+    println!("reassembles_around_a_ping");
+    reassembles_around_a_ping();
+    println!("answers_a_close");
+    answers_a_close();
+    println!("close_without_a_code");
+    close_without_a_code();
+    println!("fails_the_connection");
+    fails_the_connection();
+    println!("limits_the_sum_of_fragments");
+    limits_the_sum_of_fragments();
+    println!("ends_without_a_close");
+    ends_without_a_close();
+    println!("send_checks_its_message");
+    send_checks_its_message();
+    println!("client_and_server");
+    client_and_server();
+    println!("connect_refuses_bad_answers");
+    connect_refuses_bad_answers();
+    println!("connect_checks_arguments_and_time");
+    connect_checks_arguments_and_time();
+    0
 }

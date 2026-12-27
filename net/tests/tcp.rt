@@ -58,7 +58,6 @@ fn pump(c: &mut Conn) {
     }
 }
 
-#[test]
 #[unconfined]
 fn accept_without_peer_and_zero_limits() {
     let l = listen();
@@ -72,7 +71,6 @@ fn accept_without_peer_and_zero_limits() {
     }
 }
 
-#[test]
 #[unconfined]
 fn connect_rejects_bad_arguments() {
     let l = listen();
@@ -90,7 +88,6 @@ fn connect_rejects_bad_arguments() {
     }
 }
 
-#[test]
 #[unconfined]
 fn send_is_all_or_nothing() {
     let (mut c, _s) = pair(Limits { recv: 4, send: 4 });
@@ -104,7 +101,6 @@ fn send_is_all_or_nothing() {
     assert!(c.space() == 0);
 }
 
-#[test]
 #[unconfined]
 fn full_receive_queue_loses_nothing() {
     let (mut c, mut s) = pair(Limits { recv: 4, send: 16 });
@@ -127,7 +123,6 @@ fn full_receive_queue_loses_nothing() {
     assert!(got.as_slice() == b"0123456789");
 }
 
-#[test]
 #[unconfined]
 fn close_flushes_then_both_sides_finish() {
     let (mut c, mut s) = pair(Limits { recv: 64, send: 64 });
@@ -160,4 +155,19 @@ fn close_flushes_then_both_sides_finish() {
     assert!(c.state() == State::Closed);
     assert!(s.state() == State::Closed);
     assert!(c.received() == b"ok");
+}
+
+#[unconfined]
+fn main() -> u8 {
+    println!("accept_without_peer_and_zero_limits");
+    accept_without_peer_and_zero_limits();
+    println!("connect_rejects_bad_arguments");
+    connect_rejects_bad_arguments();
+    println!("send_is_all_or_nothing");
+    send_is_all_or_nothing();
+    println!("full_receive_queue_loses_nothing");
+    full_receive_queue_loses_nothing();
+    println!("close_flushes_then_both_sides_finish");
+    close_flushes_then_both_sides_finish();
+    0
 }

@@ -71,7 +71,6 @@ fn wait_dropped(udp: &mut Udp, count: u64) {
     assert!(udp.dropped() == count);
 }
 
-#[test]
 #[unconfined]
 fn zero_limits_are_refused() {
     let mut i = 0;
@@ -94,7 +93,6 @@ fn zero_limits_are_refused() {
     }
 }
 
-#[test]
 #[unconfined]
 fn boundaries_order_and_peer_are_kept() {
     let mut a = open(wide());
@@ -119,7 +117,6 @@ fn boundaries_order_and_peer_are_kept() {
     assert!(b.dropped() == 0);
 }
 
-#[test]
 #[unconfined]
 fn largest_datagram_passes_and_one_more_is_refused() {
     let mut a = open(wide());
@@ -136,7 +133,6 @@ fn largest_datagram_passes_and_one_more_is_refused() {
     assert!(got.data[65506] == 7);
 }
 
-#[test]
 #[unconfined]
 fn send_caps_give_full() {
     let mut a = open(UdpLimits { recv_msgs: 4, recv_bytes: 64, send_msgs: 2, send_bytes: 8 });
@@ -152,7 +148,6 @@ fn send_caps_give_full() {
     queue(&mut a, to, b"12345678");
 }
 
-#[test]
 #[unconfined]
 fn receive_byte_cap_drops_and_counts() {
     let mut a = open(wide());
@@ -168,7 +163,6 @@ fn receive_byte_cap_drops_and_counts() {
     assert!(got.data.len() == 4);
 }
 
-#[test]
 #[unconfined]
 fn receive_count_cap_drops_and_counts() {
     let mut a = open(wide());
@@ -186,7 +180,6 @@ fn receive_count_cap_drops_and_counts() {
     assert!(b.recv().is_none());
 }
 
-#[test]
 #[unconfined]
 fn refused_datagram_leaves_the_queue() {
     let mut a = open(wide());
@@ -201,10 +194,30 @@ fn refused_datagram_leaves_the_queue() {
     assert!(got.data.len() == 4);
 }
 
-#[test]
 #[unconfined]
 fn broadcast_can_be_switched() {
     let a = open(wide());
     assert!(a.set_broadcast(true).is_ok());
     assert!(a.set_broadcast(false).is_ok());
+}
+
+#[unconfined]
+fn main() -> u8 {
+    println!("zero_limits_are_refused");
+    zero_limits_are_refused();
+    println!("boundaries_order_and_peer_are_kept");
+    boundaries_order_and_peer_are_kept();
+    println!("largest_datagram_passes_and_one_more_is_refused");
+    largest_datagram_passes_and_one_more_is_refused();
+    println!("send_caps_give_full");
+    send_caps_give_full();
+    println!("receive_byte_cap_drops_and_counts");
+    receive_byte_cap_drops_and_counts();
+    println!("receive_count_cap_drops_and_counts");
+    receive_count_cap_drops_and_counts();
+    println!("refused_datagram_leaves_the_queue");
+    refused_datagram_leaves_the_queue();
+    println!("broadcast_can_be_switched");
+    broadcast_can_be_switched();
+    0
 }

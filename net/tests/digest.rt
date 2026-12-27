@@ -33,27 +33,23 @@ fn repeat(byte: u8, n: usize) -> Vec<u8> {
     v
 }
 
-#[test]
 fn sha1_rfc3174_test1() {
     // RFC 3174 7.3 TEST1
     assert!(hex(&sha1(b"abc")).as_str() == "a9993e364706816aba3e25717850c26c9cd0d89d");
 }
 
-#[test]
 fn sha1_rfc3174_test2() {
     // RFC 3174 7.3 TEST2 (448-bit message)
     let msg = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
     assert!(hex(&sha1(msg)).as_str() == "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
 }
 
-#[test]
 fn sha1_rfc3174_test3_million_a() {
     // RFC 3174 7.3 TEST3: one million repetitions of "a"
     let msg: Vec<u8> = repeat(b'a', 1000000);
     assert!(hex(&sha1(&msg[..])).as_str() == "34aa973cd4c4daa4f61eeb2bdbad27316534016f");
 }
 
-#[test]
 fn sha1_rfc3174_test4_repeated_digits() {
     // RFC 3174 7.3 TEST4: "01234567" repeated 80 times
     let mut msg: Vec<u8> = Vec::new();
@@ -70,14 +66,12 @@ fn sha1_rfc3174_test4_repeated_digits() {
     assert!(hex(&sha1(&msg[..])).as_str() == "dea356a2cddd90c7a7ecedc5ebb563934f460452");
 }
 
-#[test]
 fn sha1_empty() {
     // Not in RFC 3174; reference value from sha1sum.
     let msg: Vec<u8> = Vec::new();
     assert!(hex(&sha1(&msg[..])).as_str() == "da39a3ee5e6b4b0d3255bfef95601890afd80709");
 }
 
-#[test]
 fn sha1_padding_boundaries() {
     // Lengths around the 56-byte padding threshold and the 64-byte block size; reference: sha1sum.
     let msg55: Vec<u8> = repeat(b'a', 55);
@@ -92,7 +86,6 @@ fn sha1_padding_boundaries() {
     assert!(hex(&sha1(&msg65[..])).as_str() == "11655326c708d70319be2610e8a57d9a5b959d3b");
 }
 
-#[test]
 fn base64_rfc4648_vectors() {
     // RFC 4648 section 10
     assert!(encode(b"").as_str() == "");
@@ -104,10 +97,30 @@ fn base64_rfc4648_vectors() {
     assert!(encode(b"foobar").as_str() == "Zm9vYmFy");
 }
 
-#[test]
 fn base64_high_bits() {
     // Bytes that map to '+' and '/' and to the high sextet range; reference: coreutils base64.
     assert!(encode(&[0xfb, 0xff, 0xbf][..]).as_str() == "+/+/");
     assert!(encode(&[0xfb, 0xff][..]).as_str() == "+/8=");
     assert!(encode(&[0xff][..]).as_str() == "/w==");
+}
+
+#[unconfined]
+fn main() -> u8 {
+    println!("sha1_rfc3174_test1");
+    sha1_rfc3174_test1();
+    println!("sha1_rfc3174_test2");
+    sha1_rfc3174_test2();
+    println!("sha1_rfc3174_test3_million_a");
+    sha1_rfc3174_test3_million_a();
+    println!("sha1_rfc3174_test4_repeated_digits");
+    sha1_rfc3174_test4_repeated_digits();
+    println!("sha1_empty");
+    sha1_empty();
+    println!("sha1_padding_boundaries");
+    sha1_padding_boundaries();
+    println!("base64_rfc4648_vectors");
+    base64_rfc4648_vectors();
+    println!("base64_high_bits");
+    base64_high_bits();
+    0
 }
