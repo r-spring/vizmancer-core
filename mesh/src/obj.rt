@@ -5,7 +5,7 @@
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
-use crate::{valid, Fail, Mesh};
+use crate::all::{valid, Fail, Mesh};
 
 /// One face corner, as 0-based indices into the v, vt and vn lists.
 #[derive(Clone, Copy)]
