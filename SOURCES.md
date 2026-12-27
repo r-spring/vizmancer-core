@@ -4,3 +4,7 @@ root|license text|GPL-3.0-or-later|/usr/share/common-licenses/GPL-3 (Debian), sh
 build|foreign link steps imports->cc image->link|rattle 3237c1496|rattle/compiler/backend/abi/ffi/README.md "Building"
 build|unproved build, std crate order|rattle 3237c1496|rattle/README.md "Building without proofs"
 build|compiler bootstrap stages|rattle 3237c1496|rattle/bootstrap/README.md
+midi|messages, running status|MIDI 1.0 Detailed Specification (MIDI Manufacturers Association)|channel/system messages
+midi|file read/write, tempo map|Standard MIDI Files 1.0 (RP-001)|chunks, track events, meta events
+midi|sequencer ioctls, event records, limits|Linux UAPI headers|sound/asequencer.h
+midi|SysEx event flags, constants cross-check|alsa-lib 1.2.11 public headers|seq_event.h, seq.h, seqmid.h
