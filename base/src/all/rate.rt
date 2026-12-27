@@ -1,0 +1,80 @@
+// Exact positive rational rate (per second): sample rate or frame rate. Never through seconds or floats.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Rate {
+    num: u32,
+    den: u32,
+    ghost positive: { (0 < num) × (0 < den) },
+}
+
+// Greatest common divisor, Euclid. gcd(a, 0) = a.
+fn gcd(a: u32, b: u32) -> u32
+    ensures { 0 < a → 0 < result }
+{
+    let mut x = a;
+    let mut y = b;
+    while y != 0 {
+        let r = x % y;
+        x = y;
+        y = r;
+    }
+    x
+}
+
+impl Rate {
+    // Reduced to lowest terms. None only if num == 0 or den == 0.
+    pub fn new(num: u32, den: u32) -> Option<Rate>
+        ensures zero { (num ≡ 0) ⊎ (den ≡ 0) → result ≡ None }
+        ensures nonzero { 0 < num → 0 < den → result ≢ None }
+    {
+        if num == 0 || den == 0 {
+            return None;
+        }
+        let g = gcd(num, den);
+        let n = num / g;
+        let d = den / g;
+        // Always true for a divisor of both; the test keeps the invariant local.
+        if n == 0 || d == 0 {
+            return None;
+        }
+        Some(Rate { num: n, den: d })
+    }
+
+    pub fn num(&self) -> u32
+        ensures { 0 < result }
+    {
+        self.num
+    }
+
+    pub fn den(&self) -> u32
+        ensures { 0 < result }
+    {
+        self.den
+    }
+
+    pub fn as_f64(&self) -> f64 {
+        (self.num as f64) / (self.den as f64)
+    }
+
+    // Last sample of frame n: floor(n * sample / frame + 1/2), halves and negatives round down after +1/2.
+    // n = timeline seconds * frame rate, 0 at timeline frame 1.
+    // A frame `step` frames after the one before covers samples last(n - step) + 1 ..= last(n).
+    // None if an i128 step overflows or the result is outside i64.
+    pub fn last(n: i64, sample: Rate, frame: Rate) -> Option<i64> {
+        // Both products of two u32 fit u64, so twice them fits i128.
+        let up = (sample.num as i128) * (frame.den as i128);
+        let down = (sample.den as i128) * (frame.num as i128);
+        let top = match (2 * (n as i128)).checked_mul(up) {
+            Some(t) => match t.checked_add(down) {
+                Some(s) => s,
+                None => return None,
+            },
+            None => return None,
+        };
+        let q = top.div_euclid(2 * down);
+        if q < (i64::MIN as i128) || q > (i64::MAX as i128) {
+            return None;
+        }
+        Some(q as i64)
+    }
+}
