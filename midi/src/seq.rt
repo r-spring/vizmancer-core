@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The kernel's sequencer: events are read from and written to its device, and
+//! all else is an `ioctl`. Proofs are about regular files, so that this device
+//! acts as one is an assumption.
+
+use std::fs::OpenOptions;
+use std::io::{Error, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+
+use crate::event;
+use crate::event::Event;
+use crate::ffi;
+use crate::{Addr, Dir, Fail, Incoming, Msg, PortInfo, Seq};
+use crate::{E_LIMIT, E_RANGE};
+
+/// Bound on a SysEx payload, either way.
+const MAX_SYSEX: usize = 1_048_576;
+/// SysEx bytes in one event.
+const CHUNK: usize = 256;
+/// Unfinished SysEx messages kept at once.
+const MAX_PARTIAL: usize = 64;
+/// Events that one `recv` looks at.
+const MAX_SKIP: u32 = 65_536;
+/// The kernel's largest input pool, in cells.
+const POOL_CELLS: i32 = 2000;
+/// Bytes of the input buffer. A cell is at most 32, so any event fits. One that
+/// didn't could never be read.
+const BUFFER: usize = 65_536;
+
+/// An `ioctl` failed.
+fn refused(what: &str) -> Fail {
+    Fail { code: -1, msg: format!("the sequencer refused to {}", what) }
+}
+
+fn check(code: i32, what: &str) -> Result<(), Fail> {
+    if code < 0 { Err(refused(what)) } else { Ok(()) }
+}
+
+/// A negative errno.
+fn code_of(e: &Error) -> i32 {
+    match e.raw_os_error() {
+        Some(n) if n > 0 => -n,
+        _ => ffi::EIO,
+    }
+}
+
+fn failed(code: i32, what: &str) -> Fail {
+    Fail { code, msg: format!("{}: error {}", what, code) }
+}
+
+fn c_name(s: &str) -> Result<[u8; 64], Fail> {
+    match ffi::name(s) {
+        Some(n) => Ok(n),
+        None => Err(Fail {
+            code: E_RANGE,
+            msg: String::from("name has a NUL or is over 63 bytes"),
+        }),
+    }
+}
+
+/// Text up to the first NUL.
+fn text(b: &[u8; 64]) -> String {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < 64 {
+        if b[i] == 0 {
+            break;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn open(name: &str) -> Result<Seq, Fail> {
+    let ours = c_name(name)?;
+    let opened = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(ffi::NONBLOCK)
+        .open("/dev/snd/seq");
+    let file = match opened {
+        Ok(f) => f,
+        Err(e) => return Err(failed(code_of(&e), "open /dev/snd/seq")),
+    };
+    let s = Seq { file, input: vec![0u8; BUFFER], at: 0, end: 0, partial: Vec::new() };
+    let id = client(&s)? as i32;
+    let fd = s.file.as_raw_fd();
+    // All but the name is as the kernel sets it for a new client.
+    let mut info = ffi::client_info(id, ours);
+    let code = ffi::set_client_info(fd, ffi::SetClientInfo::Request, &mut info);
+    check(code, "name the client")?;
+    // Best effort: the default pool works, but loses long input sooner.
+    let mut pool = ffi::input_pool(id, POOL_CELLS);
+    let _ = ffi::set_pool(fd, ffi::SetPool::Request, &mut pool);
+    Ok(s)
+}
+
+pub fn client(s: &Seq) -> Result<u8, Fail> {
+    let mut id: i32 = -1;
+    let code = ffi::client_id(s.file.as_raw_fd(), ffi::ClientId::Request, &mut id);
+    check(code, "give the client's number")?;
+    if id < 0 || id > 255 {
+        return Err(Fail { code: E_RANGE, msg: format!("client number {} is not a byte", id) });
+    }
+    Ok(id as u8)
+}
+
+pub fn port(s: &mut Seq, name: &str, dir: Dir) -> Result<u8, Fail> {
+    let n = c_name(name)?;
+    // Capabilities are as others see them: they write to our input.
+    let input = ffi::CAP_WRITE | ffi::CAP_SUBS_WRITE;
+    let output = ffi::CAP_READ | ffi::CAP_SUBS_READ;
+    let caps = match dir {
+        Dir::In => input,
+        Dir::Out => output,
+        Dir::Duplex => input | output | ffi::CAP_DUPLEX,
+    };
+    let id = client(s)?;
+    // With no flag set, the kernel picks the port's number.
+    let mut info = ffi::port_data(id, 0, n, caps);
+    let code = ffi::create_port(s.file.as_raw_fd(), ffi::CreatePort::Request, &mut info);
+    check(code, "create a port")?;
+    Ok(info.port)
+}
+
+pub fn ports(s: &Seq) -> Result<Vec<PortInfo>, Fail> {
+    let ours = client(s)? as i32;
+    let fd = s.file.as_raw_fd();
+    let mut out: Vec<PortInfo> = Vec::new();
+    let mut info = ffi::client_info(-1, [0u8; 64]);
+    let mut last: i32 = -1;
+    let mut listed = false;
+    // Numbers only grow, so this ends within 256 rounds.
+    loop {
+        if ffi::next_client(fd, ffi::NextClient::Request, &mut info) < 0 {
+            break;
+        }
+        let id = info.client;
+        if id <= last || id > 255 {
+            break;
+        }
+        last = id;
+        if id == ours {
+            listed = true;
+        }
+        // Client 0 is the system's.
+        if id != 0 && id != ours {
+            let client_name = text(&info.name);
+            client_ports(fd, id as u8, &client_name, &mut out);
+        }
+    }
+    // The end of the list looks like an error, but a list without us is one.
+    if listed { Ok(out) } else { Err(refused("list the clients")) }
+}
+
+/// Appends the exported ports of one client. Any error ends the list, since the
+/// client may leave at any time.
+fn client_ports(fd: i32, id: u8, client_name: &str, out: &mut Vec<PortInfo>) {
+    // The kernel adds 1 to the port, in a byte.
+    let mut info = ffi::port_data(id, 255, [0u8; 64], 0);
+    let mut last: i32 = -1;
+    loop {
+        if ffi::next_port(fd, ffi::NextPort::Request, &mut info) < 0 {
+            break;
+        }
+        let port = info.port;
+        if port as i32 <= last {
+            break;
+        }
+        last = port as i32;
+        let caps = info.capability;
+        if caps & ffi::CAP_NO_EXPORT == 0 {
+            let read = ffi::CAP_READ | ffi::CAP_SUBS_READ;
+            let write = ffi::CAP_WRITE | ffi::CAP_SUBS_WRITE;
+            out.push(PortInfo {
+                addr: Addr { client: id, port },
+                client_name: String::from(client_name),
+                name: text(&info.name),
+                readable: caps & read == read,
+                writable: caps & write == write,
+            });
+        }
+    }
+}
+
+fn subscribe(s: &Seq, from: Addr, to: Addr) -> Result<(), Fail> {
+    let mut link = ffi::link(from.client, from.port, to.client, to.port);
+    let code = ffi::subscribe(s.file.as_raw_fd(), ffi::Subscribe::Request, &mut link);
+    check(code, "connect the ports")
+}
+
+fn unsubscribe(s: &Seq, from: Addr, to: Addr) -> Result<(), Fail> {
+    let mut link = ffi::link(from.client, from.port, to.client, to.port);
+    let code = ffi::unsubscribe(s.file.as_raw_fd(), ffi::Unsubscribe::Request, &mut link);
+    check(code, "disconnect the ports")
+}
+
+pub fn connect_from(s: &mut Seq, mine: u8, src: Addr) -> Result<(), Fail> {
+    let us = Addr { client: client(s)?, port: mine };
+    subscribe(s, src, us)
+}
+
+pub fn connect_to(s: &mut Seq, mine: u8, dst: Addr) -> Result<(), Fail> {
+    let us = Addr { client: client(s)?, port: mine };
+    subscribe(s, us, dst)
+}
+
+pub fn disconnect_from(s: &mut Seq, mine: u8, src: Addr) -> Result<(), Fail> {
+    let us = Addr { client: client(s)?, port: mine };
+    unsubscribe(s, src, us)
+}
+
+pub fn disconnect_to(s: &mut Seq, mine: u8, dst: Addr) -> Result<(), Fail> {
+    let us = Addr { client: client(s)?, port: mine };
+    unsubscribe(s, us, dst)
+}
+
+pub fn send(s: &mut Seq, mine: u8, m: &Msg) -> Result<(), Fail> {
+    match m {
+        Msg::SysEx(payload) => send_sysex(s, mine, payload),
+        _ => {
+            let e = event::encode(m, mine)?;
+            write_event(s, &e, &[])
+        }
+    }
+}
+
+/// Writes one event, whose record says that `data` follows it.
+fn write_event(s: &mut Seq, e: &Event, data: &[u8]) -> Result<(), Fail> {
+    let mut b: Vec<u8> = Vec::new();
+    event::put(e, &mut b);
+    b.extend_from_slice(data);
+    match s.file.write(b.as_slice()) {
+        // The kernel takes an event whole or not at all.
+        Ok(n) => if n == b.len() { Ok(()) } else { Err(failed(ffi::EIO, "send")) },
+        Err(e) => Err(failed(code_of(&e), "send")),
+    }
+}
+
+/// Sends pieces of at most `CHUNK` bytes. An error leaves the rest unsent. No
+/// piece is tried again, since some subscribers may have it already.
+fn send_sysex(s: &mut Seq, mine: u8, payload: &Vec<u8>) -> Result<(), Fail> {
+    if payload.len() > MAX_SYSEX {
+        return Err(Fail { code: E_LIMIT, msg: String::from("SysEx is over 1 MiB") });
+    }
+    let mut whole: Vec<u8> = Vec::new();
+    whole.push(0xF0);
+    for b in payload.iter() {
+        if *b > 127 {
+            return Err(Fail { code: E_RANGE, msg: String::from("SysEx byte is over 127") });
+        }
+        whole.push(*b);
+    }
+    whole.push(0xF7);
+
+    let mut at: usize = 0;
+    while at < whole.len() {
+        let left = whole.len() - at;
+        let n = if left > CHUNK { CHUNK } else { left };
+        let e = event::sysex(mine, n as u32);
+        write_event(s, &e, &whole[at..at + n])?;
+        at += n;
+    }
+    Ok(())
+}
+
+pub fn recv(s: &mut Seq) -> Result<Option<Incoming>, Fail> {
+    let mut seen: u32 = 0;
+    while seen < MAX_SKIP {
+        seen += 1;
+        if s.at >= s.end && !fill(s)? {
+            return Ok(None);
+        }
+        let (e, data) = match take(s) {
+            Some(it) => it,
+            None => continue,
+        };
+        let from = event::source(&e);
+        let to = event::dest_port(&e);
+        let msg = if event::kind(&e) == event::SYSEX {
+            if data.is_empty() { None } else { join(&mut s.partial, from, to, &data) }
+        } else {
+            event::decode(&e)
+        };
+        if let Some(msg) = msg {
+            return Ok(Some(Incoming { from, to, msg }));
+        }
+    }
+    // A flood of other events; what is left waits for the next call.
+    Ok(None)
+}
+
+/// Reads as many events as wait and fit. False if none waits.
+fn fill(s: &mut Seq) -> Result<bool, Fail> {
+    s.at = 0;
+    s.end = 0;
+    match s.file.read(s.input.as_mut_slice()) {
+        Ok(n) => {
+            s.end = if n > s.input.len() { s.input.len() } else { n };
+            Ok(s.end > 0)
+        }
+        Err(e) => {
+            let code = code_of(&e);
+            if code == ffi::EAGAIN {
+                return Ok(false);
+            }
+            if code == ffi::ENOSPC {
+                // The lost events may be pieces of these.
+                s.partial.clear();
+            }
+            Err(failed(code, "receive"))
+        }
+    }
+}
+
+/// The next event of the buffer, with its variable data. `None` drops the rest
+/// of the buffer, which holds no whole event; the kernel never leaves that.
+fn take(s: &mut Seq) -> Option<(Event, Vec<u8>)> {
+    let at = s.at;
+    let end = s.end;
+    s.at = end;
+    let rest = s.input.get(at..end)?;
+    let e = event::get(rest)?;
+    let mut data: Vec<u8> = Vec::new();
+    let mut used = event::RECORD;
+    if let Some(len) = event::data_len(&e) {
+        // Under 2^33, so neither sum overflows.
+        data.extend_from_slice(rest.get(used..used + len)?);
+        used += event::padded(len);
+    }
+    if used < rest.len() {
+        s.at = at + used;
+    }
+    Some((e, data))
+}
+
+/// Adds a piece of a SysEx, and returns the message that it ends. Drops one
+/// that is too long, has a stray status byte or lacks its start.
+fn join(
+    partial: &mut Vec<(Addr, u8, Vec<u8>)>,
+    from: Addr,
+    to: u8,
+    piece: &[u8],
+) -> Option<Msg> {
+    let mut have: Option<Vec<u8>> = None;
+    let mut i: usize = 0;
+    while i < partial.len() {
+        if partial[i].0 == from && partial[i].1 == to {
+            let (_, _, v) = partial.remove(i);
+            have = Some(v);
+            break;
+        }
+        i += 1;
+    }
+
+    let starts = piece.len() > 0 && piece[0] == 0xF0;
+    // Holds the payload alone, without F0.
+    let mut data: Vec<u8> = if starts {
+        Vec::new()
+    } else {
+        match have {
+            Some(v) => v,
+            None => return None,
+        }
+    };
+
+    let mut k: usize = if starts { 1 } else { 0 };
+    while k < piece.len() {
+        let b = piece[k];
+        k += 1;
+        if b == 0xF7 {
+            // Nothing may follow the end.
+            return if k == piece.len() { Some(Msg::SysEx(data)) } else { None };
+        }
+        if b > 127 || data.len() >= MAX_SYSEX {
+            return None;
+        }
+        data.push(b);
+    }
+
+    if partial.len() >= MAX_PARTIAL {
+        // The one that has waited longest for a piece.
+        let _ = partial.remove(0);
+    }
+    partial.push((from, to, data));
+    None
+}

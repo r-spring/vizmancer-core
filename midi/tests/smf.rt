@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use midi::{Body, Division, Ev, Msg, Smf, Track, smf_read, smf_write, timeline};
+use midi::{E_FORMAT, E_LIMIT, E_RANGE, E_TRUNCATED};
+
+fn load(b: &[u8]) -> Smf {
+    match smf_read(b) {
+        Ok(s) => s,
+        Err(e) => panic!("read: {}", e.msg),
+    }
+}
+
+fn read_code(b: &[u8]) -> i32 {
+    match smf_read(b) {
+        Ok(_) => 0,
+        Err(e) => e.code,
+    }
+}
+
+fn save(s: &Smf) -> Vec<u8> {
+    match smf_write(s) {
+        Ok(b) => b,
+        Err(e) => panic!("write: {}", e.msg),
+    }
+}
+
+fn write_code(s: &Smf) -> i32 {
+    match smf_write(s) {
+        Ok(_) => 0,
+        Err(e) => e.code,
+    }
+}
+
+fn play(s: &Smf, track: usize) -> Vec<(u64, Msg)> {
+    match timeline(s, track) {
+        Ok(v) => v,
+        Err(e) => panic!("timeline: {}", e.msg),
+    }
+}
+
+fn play_code(s: &Smf, track: usize) -> i32 {
+    match timeline(s, track) {
+        Ok(_) => 0,
+        Err(e) => e.code,
+    }
+}
+
+fn put(out: &mut Vec<u8>, b: &[u8]) {
+    for x in b.iter() {
+        out.push(*x);
+    }
+}
+
+/// A header and one MTrk chunk per body; bodies are under 256 bytes.
+fn file(format: u8, division: [u8; 2], bodies: &[Vec<u8>]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    put(&mut out, b"MThd");
+    put(&mut out, &[0, 0, 0, 6, 0, format, 0, bodies.len() as u8]);
+    put(&mut out, &division);
+    for body in bodies.iter() {
+        put(&mut out, b"MTrk");
+        put(&mut out, &[0, 0, 0, body.len() as u8]);
+        put(&mut out, body);
+    }
+    out
+}
+
+fn on(key: u8, vel: u8) -> Msg {
+    Msg::NoteOn { ch: 0, key: key, vel: vel }
+}
+
+fn ev(tick: u64, m: Msg) -> Ev {
+    Ev { tick: tick, body: Body::Midi(m) }
+}
+
+fn tempo(tick: u64, a: u8, b: u8, c: u8) -> Ev {
+    Ev { tick: tick, body: Body::Meta { kind: 0x51, data: vec![a, b, c] } }
+}
+
+fn one(division: Division, events: Vec<Ev>, end: u64) -> Smf {
+    Smf { format: 0, division: division, tracks: vec![Track { events: events, end: end }] }
+}
+
+fn sample() -> Vec<u8> {
+    let body: Vec<u8> = vec![
+        0x00, 0xFF, 0x51, 0x03, 0x07, 0xA1, 0x20, // tempo
+        0x00, 0x90, 0x3C, 0x40, // note on
+        0x81, 0x00, 0x3C, 0x00, // running status, delta 128
+        0x00, 0xF0, 0x03, 0x7E, 0x09, 0xF7, // whole SysEx
+        0x00, 0xF0, 0x02, 0x43, 0x10, // SysEx start only
+        0x00, 0xF7, 0x02, 0x11, 0xF7, // continuation
+        0x02, 0xFF, 0x2F, 0x00,
+    ];
+    file(0, [0x00, 0x60], &[body])
+}
+
+#[test]
+fn reads_hand_built_file() {
+    let s = load(&sample());
+    assert_eq!(s.format, 0);
+    assert_eq!(s.division, Division::Ppq(96));
+    assert_eq!(s.tracks.len(), 1);
+    let want: Vec<Ev> = vec![
+        tempo(0, 0x07, 0xA1, 0x20),
+        ev(0, on(60, 64)),
+        ev(128, on(60, 0)),
+        ev(128, Msg::SysEx(vec![0x7E, 0x09])),
+        Ev { tick: 128, body: Body::Raw { status: 0xF0, data: vec![0x43, 0x10] } },
+        Ev { tick: 128, body: Body::Raw { status: 0xF7, data: vec![0x11, 0xF7] } },
+    ];
+    assert_eq!(s.tracks[0].events, want);
+    assert_eq!(s.tracks[0].end, 130);
+}
+
+#[test]
+fn skips_unknown_chunks() {
+    let mut b: Vec<u8> = Vec::new();
+    put(&mut b, b"MThd");
+    put(&mut b, &[0, 0, 0, 7, 0, 0, 0, 1, 0, 96, 0xAA]);
+    put(&mut b, b"Xtra");
+    put(&mut b, &[0, 0, 0, 2, 1, 2]);
+    put(&mut b, b"MTrk");
+    put(&mut b, &[0, 0, 0, 4, 0, 0xFF, 0x2F, 0]);
+    let s = load(&b);
+    assert_eq!(s.tracks.len(), 1);
+    assert_eq!(s.tracks[0].events.len(), 0);
+}
+
+#[test]
+fn meta_and_sysex_cancel_running_status() {
+    let meta: Vec<u8> = vec![0, 0x90, 60, 1, 0, 0xFF, 0x01, 0, 0, 60, 0, 0, 0xFF, 0x2F, 0];
+    assert_eq!(read_code(&file(0, [0, 96], &[meta])), E_FORMAT);
+    let sysex: Vec<u8> = vec![0, 0x90, 60, 1, 0, 0xF0, 1, 0xF7, 0, 60, 0, 0, 0xFF, 0x2F, 0];
+    assert_eq!(read_code(&file(0, [0, 96], &[sysex])), E_FORMAT);
+}
+
+#[test]
+fn rejects_bad_files() {
+    assert_eq!(read_code(b"RIFF0000"), E_FORMAT);
+    assert_eq!(read_code(b"MThd"), E_TRUNCATED);
+    let no_end: Vec<u8> = vec![0, 0x90, 60, 1];
+    assert_eq!(read_code(&file(0, [0, 96], &[no_end])), E_FORMAT);
+    let long_delta: Vec<u8> = vec![0x80, 0x80, 0x80, 0x80, 0, 0xFF, 0x2F, 0];
+    assert_eq!(read_code(&file(0, [0, 96], &[long_delta])), E_FORMAT);
+    let long_meta: Vec<u8> = vec![0, 0xFF, 0x01, 0xFF, 0xFF, 0xFF, 0x7F];
+    assert_eq!(read_code(&file(0, [0, 96], &[long_meta])), E_TRUNCATED);
+    let end: Vec<u8> = vec![0, 0xFF, 0x2F, 0];
+    assert_eq!(read_code(&file(0, [0, 0], &[end.clone()])), E_FORMAT);
+    assert_eq!(read_code(&file(3, [0, 96], &[end.clone()])), E_FORMAT);
+    assert_eq!(read_code(&file(0, [0x80, 40], &[end.clone()])), E_FORMAT);
+    assert_eq!(read_code(&file(0, [0, 96], &[end.clone(), end])), E_FORMAT);
+}
+
+#[test]
+fn round_trip() {
+    let first = load(&sample());
+    assert_eq!(load(&save(&first)), first);
+    let events: Vec<Ev> = vec![
+        ev(0, Msg::PitchBend { ch: 15, val: -8192 }),
+        ev(127, Msg::Program { ch: 1, num: 5 }),
+        ev(255, Msg::ChannelPressure { ch: 2, val: 9 }),
+        ev(16639, Msg::Control { ch: 3, ctl: 7, val: 127 }),
+        ev(2113791, Msg::KeyPressure { ch: 4, key: 1, val: 2 }),
+        ev(270549246, Msg::NoteOff { ch: 5, key: 127, vel: 0 }),
+    ];
+    let s = Smf {
+        format: 1,
+        division: Division::Smpte { fps: 29, tpf: 80 },
+        tracks: vec![
+            Track { events: events, end: 270549246 },
+            Track { events: Vec::new(), end: 3 },
+        ],
+    };
+    assert_eq!(load(&save(&s)), s);
+}
+
+#[test]
+fn write_checks() {
+    let d = Division::Ppq(96);
+    assert_eq!(write_code(&one(d, vec![ev(2, on(1, 1)), ev(1, on(1, 1))], 2)), E_RANGE);
+    assert_eq!(write_code(&one(d, vec![ev(2, on(1, 1))], 1)), E_RANGE);
+    assert_eq!(write_code(&one(d, vec![ev(0, Msg::Clock)], 0)), E_RANGE);
+    assert_eq!(write_code(&one(d, vec![ev(0, on(128, 1))], 0)), E_RANGE);
+    assert_eq!(write_code(&one(d, Vec::new(), 0x1000_0000)), E_LIMIT);
+    assert_eq!(write_code(&one(Division::Ppq(0), Vec::new(), 0)), E_RANGE);
+}
+
+#[test]
+fn tempo_changes_across_tracks() {
+    let s = Smf {
+        format: 1,
+        division: Division::Ppq(96),
+        tracks: vec![
+            Track {
+                events: vec![ev(0, on(1, 1)), ev(96, on(2, 1)), ev(192, on(3, 1))],
+                end: 192,
+            },
+            Track {
+                events: vec![tempo(0, 0x0F, 0x42, 0x40), tempo(96, 0x03, 0xD0, 0x90)],
+                end: 96,
+            },
+        ],
+    };
+    let want: Vec<(u64, Msg)> = vec![(0, on(1, 1)), (1_000_000, on(2, 1)), (1_250_000, on(3, 1))];
+    assert_eq!(play(&s, 0), want);
+}
+
+#[test]
+fn equal_ticks_keep_track_then_file_order() {
+    let s = Smf {
+        format: 1,
+        division: Division::Ppq(1),
+        tracks: vec![
+            Track { events: vec![ev(1, on(1, 1)), ev(1, on(2, 1))], end: 1 },
+            Track { events: vec![ev(0, on(3, 1)), ev(1, on(4, 1))], end: 1 },
+        ],
+    };
+    let want: Vec<(u64, Msg)> = vec![
+        (0, on(3, 1)),
+        (500_000, on(1, 1)),
+        (500_000, on(2, 1)),
+        (500_000, on(4, 1)),
+    ];
+    assert_eq!(play(&s, 0), want);
+}
+
+#[test]
+fn format_2_plays_one_track() {
+    let s = Smf {
+        format: 2,
+        division: Division::Ppq(2),
+        tracks: vec![
+            Track { events: vec![tempo(0, 0x0F, 0x42, 0x40)], end: 0 },
+            Track { events: vec![ev(2, on(1, 1))], end: 2 },
+        ],
+    };
+    let want: Vec<(u64, Msg)> = vec![(500_000, on(1, 1))];
+    assert_eq!(play(&s, 1), want);
+    assert_eq!(play_code(&s, 2), E_RANGE);
+}
+
+#[test]
+fn smpte_timing_ignores_tempo() {
+    let s = one(
+        Division::Smpte { fps: 25, tpf: 40 },
+        vec![tempo(0, 0x0F, 0x42, 0x40), ev(1, on(1, 1))],
+        1,
+    );
+    let want: Vec<(u64, Msg)> = vec![(1000, on(1, 1))];
+    assert_eq!(play(&s, 0), want);
+    let drop_frame = load(&file(0, [0xE3, 100], &[vec![0x97, 0x38, 0x90, 1, 1, 0, 0xFF, 0x2F, 0]]));
+    assert_eq!(drop_frame.division, Division::Smpte { fps: 29, tpf: 100 });
+    let late: Vec<(u64, Msg)> = vec![(1_001_000, on(1, 1))];
+    assert_eq!(play(&drop_frame, 0), late);
+}
+
+#[test]
+fn time_overflow_is_an_error() {
+    let s = one(Division::Ppq(1), vec![ev(u64::MAX, on(1, 1))], u64::MAX);
+    assert_eq!(play_code(&s, 0), E_LIMIT);
+}
+
+/// Reading must return; what it accepts must play or fail cleanly.
+fn survive(b: &[u8]) {
+    if let Ok(s) = smf_read(b) {
+        let _played = timeline(&s, 0);
+        let _written = smf_write(&s);
+    }
+}
+
+#[test]
+fn truncated_input() {
+    let b = sample();
+    for n in 0..b.len() {
+        assert!(read_code(&b[..n]) != 0);
+        survive(&b[..n]);
+    }
+}
+
+#[test]
+fn garbage_input() {
+    let good = sample();
+    for i in 0..good.len() {
+        for x in [0x00u8, 0x2F, 0x7F, 0x80, 0xF0, 0xF7, 0xFF] {
+            let mut b = good.clone();
+            b[i] = x;
+            survive(&b);
+        }
+    }
+    let mut seed: u32 = 1;
+    for round in 0..2000 {
+        let mut body: Vec<u8> = Vec::new();
+        for _i in 0..(round % 64) {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            body.push((seed >> 16) as u8);
+        }
+        survive(&body);
+        survive(&file(0, [0, 96], &[body]));
+    }
+}

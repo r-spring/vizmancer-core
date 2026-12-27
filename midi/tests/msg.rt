@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use midi::{E_FORMAT, E_RANGE, E_TRUNCATED, Msg, Parser, data_len, decode, encode};
+
+fn bytes_of(m: &Msg) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    assert!(encode(m, &mut out).is_ok());
+    out
+}
+
+/// 0 if `b` decodes.
+fn decode_code(b: &[u8]) -> i32 {
+    match decode(b) {
+        Ok(_) => 0,
+        Err(e) => e.code,
+    }
+}
+
+fn round(m: Msg, wire: &[u8]) {
+    let b = bytes_of(&m);
+    assert_eq!(b.len(), wire.len());
+    let mut i: usize = 0;
+    while i < wire.len() {
+        assert_eq!(b[i], wire[i]);
+        i += 1;
+    }
+    match decode(wire) {
+        Ok(d) => assert_eq!(d, m),
+        Err(_) => panic!("decode failed"),
+    }
+    let mut p = Parser::new(16);
+    let got = p.feed(wire);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0], m);
+}
+
+fn refused(m: Msg) {
+    let mut out: Vec<u8> = Vec::new();
+    out.push(1);
+    match encode(&m, &mut out) {
+        Ok(_) => panic!("encoded"),
+        Err(e) => assert_eq!(e.code, E_RANGE),
+    }
+    assert_eq!(out.len(), 1);
+}
+
+#[test]
+fn round_trip_channel() {
+    round(Msg::NoteOff { ch: 0, key: 0, vel: 0 }, &[0x80, 0, 0]);
+    round(Msg::NoteOn { ch: 15, key: 127, vel: 0 }, &[0x9F, 127, 0]);
+    round(Msg::KeyPressure { ch: 1, key: 60, val: 5 }, &[0xA1, 60, 5]);
+    round(Msg::Control { ch: 2, ctl: 7, val: 100 }, &[0xB2, 7, 100]);
+    round(Msg::Program { ch: 3, num: 9 }, &[0xC3, 9]);
+    round(Msg::ChannelPressure { ch: 4, val: 127 }, &[0xD4, 127]);
+    round(Msg::PitchBend { ch: 5, val: -8192 }, &[0xE5, 0, 0]);
+    round(Msg::PitchBend { ch: 5, val: 0 }, &[0xE5, 0, 64]);
+    round(Msg::PitchBend { ch: 5, val: 8191 }, &[0xE5, 127, 127]);
+}
+
+#[test]
+fn round_trip_system() {
+    round(Msg::SysEx(Vec::new()), &[0xF0, 0xF7]);
+    let mut data: Vec<u8> = Vec::new();
+    data.push(1);
+    data.push(127);
+    round(Msg::SysEx(data), &[0xF0, 1, 127, 0xF7]);
+    round(Msg::QuarterFrame(0x35), &[0xF1, 0x35]);
+    round(Msg::SongPosition(16383), &[0xF2, 127, 127]);
+    round(Msg::SongPosition(130), &[0xF2, 2, 1]);
+    round(Msg::SongSelect(3), &[0xF3, 3]);
+    round(Msg::TuneRequest, &[0xF6]);
+    round(Msg::Clock, &[0xF8]);
+    round(Msg::Start, &[0xFA]);
+    round(Msg::Continue, &[0xFB]);
+    round(Msg::Stop, &[0xFC]);
+    round(Msg::ActiveSensing, &[0xFE]);
+    round(Msg::Reset, &[0xFF]);
+}
+
+#[test]
+fn data_lengths() {
+    assert_eq!(data_len(0x00), 0);
+    assert_eq!(data_len(0x80), 2);
+    assert_eq!(data_len(0xC0), 1);
+    assert_eq!(data_len(0xDF), 1);
+    assert_eq!(data_len(0xE0), 2);
+    assert_eq!(data_len(0xF0), 0);
+    assert_eq!(data_len(0xF1), 1);
+    assert_eq!(data_len(0xF2), 2);
+    assert_eq!(data_len(0xF3), 1);
+    assert_eq!(data_len(0xF4), 0);
+    assert_eq!(data_len(0xFF), 0);
+}
+
+#[test]
+fn range_errors() {
+    refused(Msg::NoteOn { ch: 16, key: 0, vel: 0 });
+    refused(Msg::NoteOff { ch: 0, key: 128, vel: 0 });
+    refused(Msg::KeyPressure { ch: 0, key: 0, val: 128 });
+    refused(Msg::Control { ch: 0, ctl: 128, val: 0 });
+    refused(Msg::Program { ch: 0, num: 128 });
+    refused(Msg::ChannelPressure { ch: 16, val: 0 });
+    refused(Msg::PitchBend { ch: 0, val: -8193 });
+    refused(Msg::PitchBend { ch: 0, val: 8192 });
+    refused(Msg::PitchBend { ch: 16, val: 0 });
+    let mut data: Vec<u8> = Vec::new();
+    data.push(0);
+    data.push(128);
+    refused(Msg::SysEx(data));
+    refused(Msg::QuarterFrame(128));
+    refused(Msg::SongPosition(16384));
+    refused(Msg::SongSelect(128));
+}
+
+#[test]
+fn truncated_and_malformed() {
+    assert_eq!(decode_code(&[]), E_TRUNCATED);
+    assert_eq!(decode_code(&[0x90]), E_TRUNCATED);
+    assert_eq!(decode_code(&[0x90, 1]), E_TRUNCATED);
+    assert_eq!(decode_code(&[0xF2, 1]), E_TRUNCATED);
+    assert_eq!(decode_code(&[0xF0]), E_TRUNCATED);
+    assert_eq!(decode_code(&[0xF0, 1, 2]), E_TRUNCATED);
+    assert_eq!(decode_code(&[0x40]), E_FORMAT);
+    assert_eq!(decode_code(&[0x90, 0x80, 0]), E_FORMAT);
+    assert_eq!(decode_code(&[0x90, 1, 2, 3]), E_FORMAT);
+    assert_eq!(decode_code(&[0xF8, 0]), E_FORMAT);
+    assert_eq!(decode_code(&[0xF4]), E_FORMAT);
+    assert_eq!(decode_code(&[0xF7]), E_FORMAT);
+    assert_eq!(decode_code(&[0xF0, 0xF8, 0xF7]), E_FORMAT);
+    assert_eq!(decode_code(&[0xF0, 0xF7, 0]), E_FORMAT);
+}
+
+#[test]
+fn running_status() {
+    let mut p = Parser::new(16);
+    let got = p.feed(&[0x90, 1, 2, 3, 4, 0xC0, 5, 6]);
+    assert_eq!(got.len(), 4);
+    assert_eq!(got[0], Msg::NoteOn { ch: 0, key: 1, vel: 2 });
+    assert_eq!(got[1], Msg::NoteOn { ch: 0, key: 3, vel: 4 });
+    assert_eq!(got[2], Msg::Program { ch: 0, num: 5 });
+    assert_eq!(got[3], Msg::Program { ch: 0, num: 6 });
+}
+
+#[test]
+fn system_common_cancels_running_status() {
+    let mut p = Parser::new(16);
+    let got = p.feed(&[0x90, 1, 2, 0xF3, 3, 4, 5, 0x90, 1, 0xF6, 2, 3]);
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[0], Msg::NoteOn { ch: 0, key: 1, vel: 2 });
+    assert_eq!(got[1], Msg::SongSelect(3));
+    assert_eq!(got[2], Msg::TuneRequest);
+}
+
+#[test]
+fn realtime_inside_messages() {
+    let mut p = Parser::new(16);
+    let got = p.feed(&[0xF0, 1, 0xF8, 2, 0xFD, 0xF7, 0x90, 3, 0xFA, 4]);
+    let mut data: Vec<u8> = Vec::new();
+    data.push(1);
+    data.push(2);
+    assert_eq!(got.len(), 4);
+    assert_eq!(got[0], Msg::Clock);
+    assert_eq!(got[1], Msg::SysEx(data));
+    assert_eq!(got[2], Msg::Start);
+    assert_eq!(got[3], Msg::NoteOn { ch: 0, key: 3, vel: 4 });
+}
+
+#[test]
+fn oversize_sysex() {
+    let mut p = Parser::new(2);
+    let got = p.feed(&[0xF0, 1, 2, 3, 4, 0xF7, 0xF0, 5, 6, 0xF7]);
+    let mut data: Vec<u8> = Vec::new();
+    data.push(5);
+    data.push(6);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0], Msg::SysEx(data));
+}
+
+#[test]
+fn truncated_stream() {
+    let mut p = Parser::new(16);
+    assert_eq!(p.push(0x90), None);
+    assert_eq!(p.push(1), None);
+    // A new status drops the partial message.
+    assert_eq!(p.push(0x80), None);
+    assert_eq!(p.push(2), None);
+    assert_eq!(p.push(3), Some(Msg::NoteOff { ch: 0, key: 2, vel: 3 }));
+    // A status inside SysEx drops the SysEx.
+    let got = p.feed(&[0xF0, 1, 0xC1, 7, 0xF7, 8]);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0], Msg::Program { ch: 1, num: 7 });
+}
