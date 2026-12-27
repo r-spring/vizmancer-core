@@ -24,10 +24,12 @@ pub struct Dir {
     pub gpos: Range, // optional
 }
 
+#[never_panics]
 fn bad(msg: &str) -> Fail {
     fail(ERR_FORMAT, msg)
 }
 
+#[never_panics]
 fn be16(b: &[u8], at: usize) -> Result<u16, Fail> {
     match read::u16at(b, at) {
         Some(v) => Ok(v),
@@ -35,6 +37,7 @@ fn be16(b: &[u8], at: usize) -> Result<u16, Fail> {
     }
 }
 
+#[never_panics]
 fn be32(b: &[u8], at: usize) -> Result<u32, Fail> {
     match read::u32at(b, at) {
         Some(v) => Ok(v),
@@ -42,6 +45,7 @@ fn be32(b: &[u8], at: usize) -> Result<u32, Fail> {
     }
 }
 
+#[never_panics]
 fn need(r: Option<Range>) -> Result<Range, Fail> {
     match r {
         Some(v) => Ok(v),
@@ -50,6 +54,7 @@ fn need(r: Option<Range>) -> Result<Range, Fail> {
 }
 
 /// bytes of a required table, at least `min` long
+#[never_panics]
 fn body(b: &[u8], r: Option<Range>, min: usize) -> Result<&[u8], Fail> {
     let r = need(r)?;
     match b.get(r.start..r.end) {
@@ -64,6 +69,7 @@ fn body(b: &[u8], r: Option<Range>, min: usize) -> Result<&[u8], Fail> {
 }
 
 /// required: head maxp hhea hmtx cmap loca glyf
+#[never_panics]
 pub fn parse(b: &[u8]) -> Result<Dir, Fail> {
     let version = be32(b, 0)?;
     // 'OTTO', 'ttcf'

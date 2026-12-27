@@ -62,6 +62,7 @@ pub struct Font {
 
 impl Font {
     /// sfnt with glyf outlines. copies `b`.
+    #[never_panics]
     pub fn parse(b: &[u8]) -> Result<Font, Fail> {
         let dir = sfnt::parse(b)?;
         Ok(Font { data: b.to_vec(), dir })
@@ -110,6 +111,7 @@ impl Font {
     }
 
     /// no-outline glyph (space) => empty Vec. g out of range => ERR_RANGE.
+    #[never_panics]
     pub fn outline(&self, g: u16) -> Result<Vec<Seg>, Fail> {
         if g >= self.dir.num_glyphs {
             return Err(fail(ERR_RANGE, "glyph id out of range"));
@@ -141,6 +143,7 @@ impl Font {
 
 /// scale = pixels per font unit, finite and > 0, else ERR_RANGE.
 /// side > MAX_SIDE => ERR_RANGE. antialiased by area coverage, nonzero winding.
+#[never_panics]
 pub fn raster(segs: &[Seg], scale: f32) -> Result<Bitmap, Fail> {
     raster::raster(segs, scale)
 }

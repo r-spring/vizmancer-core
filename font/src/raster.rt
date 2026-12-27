@@ -18,6 +18,7 @@ struct Bounds {
 
 impl Bounds {
     /// false if the scaled point is unusable
+    #[never_panics]
     fn add(&mut self, x: f32, y: f32, scale: f32) -> bool {
         if !x.is_finite() || !y.is_finite() {
             return false;
@@ -53,24 +54,31 @@ struct Canvas {
     scale: f32,
 }
 
-impl Canvas {
-    fn add(&mut self, i: usize, v: f32) {
-        if let Some(a) = self.acc.get_mut(i) {
-            *a += v;
-        }
+#[never_panics]
+fn bump(cells: &mut [f32], i: usize, v: f32) {
+    if let Some(a) = cells.get_mut(i) {
+        *a += v;
     }
+}
 
+impl Canvas {
     /// part of an edge inside one row: x spans lo..hi, signed height d
+    #[never_panics]
     fn span(&mut self, row: usize, lo: f32, hi: f32, d: f32) {
         if self.w == 0 {
             return;
         }
-        let base = row * (self.w + 1);
+        // never saturates: raster allocated (w+1)*h cells
+        let base = row.saturating_mul(self.w.saturating_add(1));
         let c0 = (lo.floor() as usize).min(self.w - 1);
         let mut c1 = (hi.ceil() as usize).min(self.w);
         if c1 <= c0 {
             c1 = c0 + 1;
         }
+        let cells = match self.acc.get_mut(base..) {
+            Some(s) => s,
+            None => return,
+        };
         for c in c0..c1 {
             let cx = c as f32;
             let l = lo.max(cx);
@@ -78,13 +86,14 @@ impl Canvas {
             let part = if hi > lo { d * ((r - l) / (hi - lo)) } else { d };
             // trapezoid right of the edge, within this cell
             let area = part * (1.0 - ((l + r) * 0.5 - cx));
-            self.add(base + c, area);
+            bump(cells, c, area);
             // remainder of the signed height carries to all cells further right
-            self.add(base + c + 1, part - area);
+            bump(cells, c + 1, part - area);
         }
     }
 
     /// edge in pixel space, y up (row index grows with y)
+    #[never_panics]
     fn line(&mut self, px0: f32, py0: f32, px1: f32, py1: f32) {
         if py0 == py1 {
             return;
@@ -112,6 +121,7 @@ impl Canvas {
     }
 
     /// edge in font units
+    #[never_panics]
     fn edge(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
         let s = self.scale;
         let l = self.left;
@@ -120,13 +130,14 @@ impl Canvas {
     }
 
     /// uniform chords; max chord error = |p0 - 2c + p1| / (4 n^2) <= 0.2px
+    #[never_panics]
     fn quad(&mut self, x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32) {
         let dx = x0 * self.scale - 2.0 * (cx * self.scale) + x1 * self.scale;
         let dy = y0 * self.scale - 2.0 * (cy * self.scale) + y1 * self.scale;
         // L1 >= L2, so conservative
         let dev = dx.abs() + dy.abs();
         let mut n: u32 = 1;
-        for _ in 1..MAX_STEPS {
+        while n < MAX_STEPS {
             if 0.8 * (n as f32) * (n as f32) >= dev {
                 break;
             }
@@ -148,6 +159,7 @@ impl Canvas {
 
     /// Move/Close handling: a contour is always closed back to its start.
     /// Line/Quad before any point acts as a Move to its end.
+    #[never_panics]
     fn draw(&mut self, segs: &[Seg]) {
         let mut any = false;
         let mut sx: f32 = 0.0;
@@ -197,11 +209,13 @@ impl Canvas {
     }
 }
 
+#[never_panics]
 fn empty() -> Bitmap {
     Bitmap { w: 0, h: 0, left: 0, bottom: 0, cov: Vec::new() }
 }
 
 /// see crate::raster
+#[never_panics]
 pub fn raster(segs: &[Seg], scale: f32) -> Result<Bitmap, Fail> {
     if !scale.is_finite() || !(scale > 0.0) {
         return Err(fail(ERR_RANGE, "bad scale"));
@@ -233,15 +247,20 @@ pub fn raster(segs: &[Seg], scale: f32) -> Result<Bitmap, Fail> {
     if w == 0 || h == 0 {
         return Ok(empty());
     }
-    let mut canvas = Canvas { acc: vec![0.0f32; (w + 1) * h], w, h, left, bottom, scale };
+    // w, h <= MAX_SIDE, so nothing below saturates
+    let stride = w.saturating_add(1);
+    let mut canvas = Canvas { acc: vec![0.0f32; stride.saturating_mul(h)], w, h, left, bottom, scale };
     canvas.draw(segs);
 
-    let mut cov: Vec<u8> = Vec::with_capacity(w * h);
+    let mut cov: Vec<u8> = Vec::with_capacity(w.saturating_mul(h));
     for row in 0..h {
-        let base = row * (w + 1);
+        let cells: &[f32] = match canvas.acc.get(row.saturating_mul(stride)..) {
+            Some(s) => s,
+            None => &[],
+        };
         let mut sum: f32 = 0.0;
         for c in 0..w {
-            sum += match canvas.acc.get(base + c) {
+            sum += match cells.get(c) {
                 Some(&v) => v,
                 None => 0.0,
             };

@@ -45,6 +45,7 @@ struct Loader<'a> {
 }
 
 /// g < num_glyphs. empty glyph => empty Vec. composites resolved, depth and size bounded.
+#[never_panics]
 pub fn outline(glyf: &[u8], loca: &[u8], long_loca: bool, num_glyphs: u16, g: u16) -> Result<Vec<Seg>, Fail> {
     let mut l = Loader { glyf, loca, long_loca, num_glyphs, pts: Vec::new(), ends: Vec::new(), components: 0 };
     l.glyph(g, 0)?;
@@ -63,10 +64,12 @@ pub fn outline(glyf: &[u8], loca: &[u8], long_loca: bool, num_glyphs: u16, g: u1
     Ok(out)
 }
 
+#[never_panics]
 fn bad() -> Fail {
     fail(ERR_FORMAT, "bad glyf/loca")
 }
 
+#[never_panics]
 fn need<T>(v: Option<T>) -> Result<T, Fail> {
     match v {
         Some(x) => Ok(x),
@@ -74,16 +77,18 @@ fn need<T>(v: Option<T>) -> Result<T, Fail> {
     }
 }
 
+#[never_panics]
 fn f2dot14(d: &[u8], at: usize) -> Result<f32, Fail> {
     let v = need(i16at(d, at))?;
     Ok(v as f32 / 16384.0)
 }
 
 /// one coordinate delta; advances `at`
+#[never_panics]
 fn delta(d: &[u8], at: &mut usize, flag: u8, short: u8, same_or_pos: u8) -> Result<i32, Fail> {
     if flag & short != 0 {
         let v = need(u8at(d, *at))? as i32;
-        *at += 1;
+        *at = at.saturating_add(1);
         if flag & same_or_pos != 0 {
             Ok(v)
         } else {
@@ -93,13 +98,14 @@ fn delta(d: &[u8], at: &mut usize, flag: u8, short: u8, same_or_pos: u8) -> Resu
         Ok(0)
     } else {
         let v = need(i16at(d, *at))? as i32;
-        *at += 2;
+        *at = at.saturating_add(2);
         Ok(v)
     }
 }
 
 impl<'a> Loader<'a> {
     /// bytes of glyph g; empty => no outline
+    #[never_panics]
     fn bytes(&self, g: u16) -> Result<&'a [u8], Fail> {
         if g >= self.num_glyphs {
             return Err(bad());
@@ -119,6 +125,7 @@ impl<'a> Loader<'a> {
     }
 
     /// append points and contours of glyph g, in its own coordinates
+    #[never_panics]
     fn glyph(&mut self, g: u16, depth: u32) -> Result<(), Fail> {
         let d = self.bytes(g)?;
         if d.len() == 0 {
@@ -135,15 +142,18 @@ impl<'a> Loader<'a> {
         }
     }
 
+    #[never_panics]
     fn simple(&mut self, d: &[u8], contours: usize) -> Result<(), Fail> {
         if contours == 0 {
             return Ok(());
         }
         let base = self.pts.len();
         let mut count: usize = 0;
+        let mut at: usize = 10;
         let mut i = 0;
         while i < contours {
-            let last = need(u16at(d, 10 + i * 2))? as usize;
+            let last = need(u16at(d, at))? as usize;
+            at = at.saturating_add(2);
             if last < count {
                 return Err(bad());
             }
@@ -151,21 +161,20 @@ impl<'a> Loader<'a> {
             self.ends.push(base + count);
             i += 1;
         }
-        if base + count > MAX_POINTS {
+        if base.saturating_add(count) > MAX_POINTS {
             return Err(fail(ERR_RANGE, "too many points"));
         }
-        let mut at = 10 + contours * 2;
         let ins = need(u16at(d, at))? as usize;
-        at += 2 + ins;
+        at = at.saturating_add(2 + ins);
 
         let mut flags: Vec<u8> = Vec::new();
         while flags.len() < count {
             let f = need(u8at(d, at))?;
-            at += 1;
+            at = at.saturating_add(1);
             flags.push(f);
             if f & REPEAT != 0 {
                 let mut r = need(u8at(d, at))?;
-                at += 1;
+                at = at.saturating_add(1);
                 if r as usize > count - flags.len() {
                     return Err(bad());
                 }
@@ -189,14 +198,16 @@ impl<'a> Loader<'a> {
         while k < count {
             let f = flags[k];
             y = y.wrapping_add(delta(d, &mut at, f, Y_SHORT, Y_SAME_OR_POS)?);
-            let mut p = self.pts[base + k];
-            p.y = y as f32;
-            self.pts[base + k] = p;
+            match self.pts.get_mut(base + k) {
+                Some(p) => p.y = y as f32,
+                None => return Err(bad()),
+            }
             k += 1;
         }
         Ok(())
     }
 
+    #[never_panics]
     fn composite(&mut self, d: &[u8], depth: u32) -> Result<(), Fail> {
         if depth >= MAX_DEPTH {
             return Err(fail(ERR_RANGE, "composite too deep"));
@@ -209,16 +220,16 @@ impl<'a> Loader<'a> {
             }
             self.components += 1;
             let flags = need(u16at(d, at))?;
-            let child = need(u16at(d, at + 2))?;
-            at += 4;
+            let child = need(u16at(d, at.saturating_add(2)))?;
+            at = at.saturating_add(4);
             let xy = flags & ARGS_ARE_XY != 0;
             // offsets are signed, point numbers unsigned
             let arg1: i32;
             let arg2: i32;
             if flags & ARG_WORDS != 0 {
                 let u = need(u16at(d, at))?;
-                let v = need(u16at(d, at + 2))?;
-                at += 4;
+                let v = need(u16at(d, at.saturating_add(2)))?;
+                at = at.saturating_add(4);
                 if xy {
                     arg1 = u as i16 as i32;
                     arg2 = v as i16 as i32;
@@ -228,8 +239,8 @@ impl<'a> Loader<'a> {
                 }
             } else {
                 let u = need(u8at(d, at))?;
-                let v = need(u8at(d, at + 1))?;
-                at += 2;
+                let v = need(u8at(d, at.saturating_add(1)))?;
+                at = at.saturating_add(2);
                 if xy {
                     arg1 = u as i8 as i32;
                     arg2 = v as i8 as i32;
@@ -248,27 +259,26 @@ impl<'a> Loader<'a> {
             if kind == HAVE_SCALE {
                 a = f2dot14(d, at)?;
                 dd = a;
-                at += 2;
+                at = at.saturating_add(2);
             } else if kind == HAVE_XY_SCALE {
                 a = f2dot14(d, at)?;
-                dd = f2dot14(d, at + 2)?;
-                at += 4;
+                dd = f2dot14(d, at.saturating_add(2))?;
+                at = at.saturating_add(4);
             } else if kind == HAVE_2X2 {
                 a = f2dot14(d, at)?;
-                b = f2dot14(d, at + 2)?;
-                c = f2dot14(d, at + 4)?;
-                dd = f2dot14(d, at + 6)?;
-                at += 8;
+                b = f2dot14(d, at.saturating_add(2))?;
+                c = f2dot14(d, at.saturating_add(4))?;
+                dd = f2dot14(d, at.saturating_add(6))?;
+                at = at.saturating_add(8);
             } else if kind != 0 {
                 return Err(bad());
             }
 
             let first = self.pts.len();
             self.glyph(child, depth + 1)?;
-            let after = self.pts.len();
-
+            // the child's points are first..len
             let mut k = first;
-            while k < after {
+            while k < self.pts.len() {
                 let p = self.pts[k];
                 self.pts[k] = Pt { x: a * p.x + c * p.y, y: b * p.x + dd * p.y, on: p.on };
                 k += 1;
@@ -290,17 +300,18 @@ impl<'a> Loader<'a> {
                 // arg1: point of this composite so far; arg2: point of the child
                 let i = arg1 as usize;
                 let j = arg2 as usize;
-                if i >= first - base || j >= after - first {
+                let after = self.pts.len();
+                if i >= first.saturating_sub(base) || j >= after.saturating_sub(first) {
                     return Err(bad());
                 }
-                let p = self.pts[base + i];
-                let q = self.pts[first + j];
+                let p = need(self.pts.get(base + i).copied())?;
+                let q = need(self.pts.get(first + j).copied())?;
                 e = p.x - q.x;
                 f = p.y - q.y;
             }
 
             k = first;
-            while k < after {
+            while k < self.pts.len() {
                 let p = self.pts[k];
                 self.pts[k] = Pt { x: p.x + e, y: p.y + f, on: p.on };
                 k += 1;
@@ -313,11 +324,13 @@ impl<'a> Loader<'a> {
     }
 }
 
+#[never_panics]
 fn mid(p: Pt, q: Pt) -> Pt {
     Pt { x: (p.x + q.x) * 0.5, y: (p.y + q.y) * 0.5, on: true }
 }
 
 /// pts[start..end]; fewer than 2 points draws nothing
+#[never_panics]
 fn contour(pts: &[Pt], start: usize, end: usize, out: &mut Vec<Seg>) {
     if end > pts.len() || end < start || end - start < 2 {
         return;
