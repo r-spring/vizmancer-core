@@ -1,0 +1,225 @@
+#![dialect(Rust)]
+use draw2d::*;
+
+fn polys(p: &Path, tol: f32) -> Vec<Poly> {
+    match p.flatten(&Affine::identity(), tol) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("unexpected error: {}", e.msg);
+            Vec::new()
+        }
+    }
+}
+
+/// shoelace; positive = +x then +y
+fn area(p: &Poly) -> f32 {
+    let n = p.pts.len();
+    let mut s = 0.0f32;
+    for i in 0..n {
+        let a = p.pts[i];
+        let b = p.pts[(i + 1) % n];
+        s += a[0] * b[1] - b[0] * a[1];
+    }
+    s * 0.5
+}
+
+fn shape_ok(p: &Path, want: f32, slack: f32) -> bool {
+    let v = polys(p, 0.01);
+    if v.len() != 1 || !v[0].closed || v[0].pts.len() < 3 {
+        return false;
+    }
+    let n = v[0].pts.len();
+    let first = v[0].pts[0];
+    let last = v[0].pts[n - 1];
+    if first[0] == last[0] && first[1] == last[1] {
+        return false;
+    }
+    (area(&v[0]) - want).abs() <= slack
+}
+
+fn is_bad(p: &Path, m: &Affine, tol: f32) -> bool {
+    match p.flatten(m, tol) {
+        Ok(_) => false,
+        Err(e) => e.code == BAD_ARG,
+    }
+}
+
+fn near(a: [f32; 2], x: f32, y: f32) -> bool {
+    (a[0] - x).abs() < 1.0e-3 && (a[1] - y).abs() < 1.0e-3
+}
+
+fn check(ok: bool, name: &str, bad: &mut u32) {
+    if !ok {
+        println!("FAIL {}", name);
+        *bad += 1;
+    }
+}
+
+fn main() -> u8 {
+    let mut bad = 0u32;
+    let id = Affine::identity();
+    let pi = std::f32::consts::PI;
+
+    check(shape_ok(&Path::rect(1.0, 2.0, 10.0, 5.0), 50.0, 0.001), "rect area", &mut bad);
+    check(shape_ok(&Path::rect(11.0, 2.0, -10.0, 5.0), 50.0, 0.001), "rect negative", &mut bad);
+    let rr = 100.0 * 60.0 - (4.0 - pi) * 100.0;
+    check(shape_ok(&Path::round_rect(0.0, 0.0, 100.0, 60.0, 10.0), rr, 3.0), "round_rect", &mut bad);
+    check(shape_ok(&Path::round_rect(0.0, 0.0, 40.0, 40.0, 1000.0), pi * 400.0, 3.0), "round_rect clamp", &mut bad);
+    check(shape_ok(&Path::round_rect(0.0, 0.0, 10.0, 5.0, -3.0), 50.0, 0.001), "round_rect r<0", &mut bad);
+    check(shape_ok(&Path::ellipse(5.0, 6.0, 50.0, 30.0), pi * 1500.0, 6.0), "ellipse", &mut bad);
+    let tri = [[0.0, 0.0], [4.0, 0.0], [4.0, 3.0]];
+    check(shape_ok(&Path::polygon(&tri, true), 6.0, 0.001), "polygon", &mut bad);
+    // 10 triangles (centre, outer, inner), 36 degrees each
+    let star = 0.5 * 100.0 * 40.0 * (pi / 5.0).sin() * 10.0;
+    check(shape_ok(&Path::star(0.0, 0.0, 100.0, 40.0, 5), star, 1.0), "star area", &mut bad);
+    let s = polys(&Path::star(3.0, 4.0, 10.0, 4.0, 5), 0.1);
+    check(s.len() == 1 && s[0].pts.len() == 10 && near(s[0].pts[0], 3.0, -6.0), "star first up", &mut bad);
+    check(Path::star(0.0, 0.0, 10.0, 4.0, 1).segs.len() == 0, "star n=1", &mut bad);
+    check(Path::star(0.0, 0.0, 10.0, 4.0, u32::MAX).segs.len() == 0, "star huge n", &mut bad);
+
+    // flatten error on a circle: tol plus the cubic approximation error (2.8e-4 r)
+    let r = 100.0f32;
+    let tol = 0.1f32;
+    let c = polys(&Path::ellipse(0.0, 0.0, r, r), tol);
+    check(c.len() == 1, "circle count", &mut bad);
+    if c.len() == 1 {
+        let n = c[0].pts.len();
+        let mut worst = 0.0f32;
+        for i in 0..n {
+            let a = c[0].pts[i];
+            let b = c[0].pts[(i + 1) % n];
+            for k in 0..9 {
+                let t = k as f32 / 8.0;
+                let x = a[0] + (b[0] - a[0]) * t;
+                let y = a[1] + (b[1] - a[1]) * t;
+                let d = ((x * x + y * y).sqrt() - r).abs();
+                if d > worst {
+                    worst = d;
+                }
+            }
+        }
+        check(worst <= tol + 0.03, "circle error", &mut bad);
+        check(n >= 16 && n <= 200, "circle lines", &mut bad);
+    }
+
+    // quad against its closed form: (0,0) (50,100) (100,0) -> y = 2x(1 - x/100)
+    let mut q = Path::new();
+    q.move_to(0.0, 0.0);
+    q.quad_to(50.0, 100.0, 100.0, 0.0);
+    let v = polys(&q, 0.25);
+    check(v.len() == 1 && !v[0].closed, "quad open", &mut bad);
+    if v.len() == 1 {
+        let n = v[0].pts.len();
+        check(near(v[0].pts[n - 1], 100.0, 0.0), "quad end", &mut bad);
+        for i in 1..n {
+            let a = v[0].pts[i - 1];
+            let b = v[0].pts[i];
+            let x = 0.5 * (a[0] + b[0]);
+            let y = 0.5 * (a[1] + b[1]);
+            check((2.0 * x * (1.0 - x / 100.0) - y).abs() <= 0.2501, "quad error", &mut bad);
+        }
+    }
+    let capped = polys(&q, 1.0e-30);
+    check(capped.len() == 1 && capped[0].pts.len() == 257, "256 line cap", &mut bad);
+
+    let a = polys(&Path::arc(0.0, 0.0, 10.0, 0.0, pi / 2.0), 0.01);
+    check(a.len() == 1 && !a[0].closed, "arc open", &mut bad);
+    if a.len() == 1 {
+        let n = a[0].pts.len();
+        check(near(a[0].pts[0], 10.0, 0.0) && near(a[0].pts[n - 1], 0.0, 10.0), "arc ends", &mut bad);
+    }
+    let back = polys(&Path::arc(0.0, 0.0, 10.0, 0.0, -100.0), 0.01);
+    check(back.len() == 1 && (area(&back[0]) + pi * 100.0).abs() < 1.0, "arc clamp, negative", &mut bad);
+    let zero = polys(&Path::arc(0.0, 0.0, 10.0, 0.0, 0.0), 0.1);
+    check(zero.len() == 1 && zero[0].pts.len() == 1, "arc zero sweep", &mut bad);
+
+    // transforms
+    let m = Affine::scale(2.0, 3.0).then(&Affine::translate(5.0, 7.0));
+    let t = Path::line([1.0, 1.0], [2.0, 2.0]).flatten(&m, 0.1);
+    match t {
+        Ok(v) => check(v.len() == 1 && near(v[0].pts[0], 7.0, 10.0) && near(v[0].pts[1], 9.0, 13.0), "flatten map", &mut bad),
+        Err(_) => check(false, "flatten map err", &mut bad),
+    }
+    let mut ap = Path::line([100.0, 100.0], [101.0, 100.0]);
+    let mut bare = Path::new();
+    bare.close();
+    bare.line_to(1.0, 0.0);
+    ap.append(&bare, &m);
+    let v = polys(&ap, 0.1);
+    check(v.len() == 2 && !v[0].closed, "append count", &mut bad);
+    if v.len() == 2 {
+        check(near(v[1].pts[0], 5.0, 7.0) && near(v[1].pts[1], 7.0, 7.0), "append map", &mut bad);
+    }
+    let mut curves = Path::new();
+    curves.move_to(0.0, 0.0);
+    curves.quad_to(1.0, 0.0, 1.0, 1.0);
+    curves.cubic_to(1.0, 2.0, 0.0, 2.0, 0.0, 1.0);
+    curves.close();
+    let mut moved = Path::new();
+    moved.append(&curves, &m);
+    let x = polys(&moved, 0.01);
+    match curves.flatten(&m, 0.01) {
+        Ok(y) => check(x.len() == 1 && y.len() == 1 && x[0].pts.len() == y[0].pts.len() && (area(&x[0]) - area(&y[0])).abs() < 0.001, "append curves", &mut bad),
+        Err(_) => check(false, "append curves err", &mut bad),
+    }
+
+    // Close semantics
+    let mut p = Path::new();
+    p.line_to(1.0, 0.0);
+    p.line_to(1.0, 1.0);
+    p.line_to(0.0, 0.0);
+    p.close();
+    p.line_to(0.0, 5.0);
+    p.close();
+    p.close();
+    p.move_to(3.0, 3.0);
+    p.line_to(4.0, 3.0);
+    p.close();
+    p.quad_to(3.0, 4.0, 3.0, 5.0);
+    let v = polys(&p, 0.1);
+    check(v.len() == 4, "close count", &mut bad);
+    if v.len() == 4 {
+        check(v[0].closed && v[0].pts.len() == 3 && near(v[0].pts[0], 0.0, 0.0), "implicit origin", &mut bad);
+        check(v[1].closed && v[1].pts.len() == 2 && near(v[1].pts[0], 0.0, 0.0), "after close", &mut bad);
+        check(v[2].closed && near(v[2].pts[0], 3.0, 3.0), "moved", &mut bad);
+        check(!v[3].closed && near(v[3].pts[0], 3.0, 3.0), "quad after close", &mut bad);
+    }
+
+    // degenerates
+    check(polys(&Path::new(), 0.1).len() == 0, "empty", &mut bad);
+    let mut lone = Path::new();
+    lone.move_to(1.0, 1.0);
+    check(polys(&lone, 0.1).len() == 0, "lone move", &mut bad);
+    lone.move_to(2.0, 2.0);
+    lone.line_to(2.0, 2.0);
+    lone.line_to(2.0, 2.0);
+    let v = polys(&lone, 0.1);
+    check(v.len() == 1 && v[0].pts.len() == 1 && !v[0].closed, "zero line", &mut bad);
+    let dot = polys(&Path::rect(1.0, 1.0, 0.0, 0.0), 0.1);
+    check(dot.len() == 1 && dot[0].pts.len() == 1, "zero rect", &mut bad);
+    check(polys(&Path::polygon(&[], true), 0.1).len() == 0, "empty polygon", &mut bad);
+
+    // bad input
+    let nan = f32::NAN;
+    let inf = f32::INFINITY;
+    let ok = Path::rect(0.0, 0.0, 1.0, 1.0);
+    check(is_bad(&ok, &id, 0.0), "tol 0", &mut bad);
+    check(is_bad(&ok, &id, -1.0), "tol negative", &mut bad);
+    check(is_bad(&ok, &id, nan), "tol nan", &mut bad);
+    check(is_bad(&ok, &id, inf), "tol inf", &mut bad);
+    check(is_bad(&ok, &Affine::translate(nan, 0.0), 0.1), "matrix nan", &mut bad);
+    check(is_bad(&ok, &Affine::translate(2.0e6, 0.0), 0.1), "matrix far", &mut bad);
+    check(is_bad(&Path::rect(nan, 0.0, 1.0, 1.0), &id, 0.1), "rect nan", &mut bad);
+    check(is_bad(&Path::rect(0.0, 0.0, inf, 1.0), &id, 0.1), "rect inf", &mut bad);
+    check(is_bad(&Path::round_rect(0.0, 0.0, 4.0, 4.0, nan), &id, 0.1), "radius nan", &mut bad);
+    check(is_bad(&Path::ellipse(0.0, 0.0, inf, 1.0), &id, 0.1), "ellipse inf", &mut bad);
+    check(is_bad(&Path::arc(0.0, 0.0, 1.0, 0.0, nan), &id, 0.1), "sweep nan", &mut bad);
+    check(is_bad(&Path::arc(0.0, 0.0, 1.0, inf, 1.0), &id, 0.1), "start inf", &mut bad);
+    check(is_bad(&Path::star(0.0, 0.0, nan, 1.0, 5), &id, 0.1), "star nan", &mut bad);
+    check(is_bad(&Path::line([0.0, 0.0], [1.5e6, 0.0]), &id, 0.1), "line far", &mut bad);
+    let mut lm = Path::new();
+    lm.move_to(nan, 0.0);
+    check(is_bad(&lm, &id, 0.1), "lone nan move", &mut bad);
+
+    if bad == 0 { 0 } else { 1 }
+}

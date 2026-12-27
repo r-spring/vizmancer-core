@@ -46,38 +46,351 @@ impl Path {
         self.segs.push(Seg::Close);
     }
     /// append `p` mapped by `m`
-    pub fn append(&mut self, _p: &Path, _m: &Affine) {}
+    pub fn append(&mut self, p: &Path, m: &Affine) {
+        // `p`'s implicit (0,0) start must stay its own, not become the pen of `self`
+        let mut started = false;
+        for i in 0..p.segs.len() {
+            let s = p.segs[i];
+            if !started {
+                match s {
+                    Seg::Close => continue,
+                    Seg::Move(_) => {}
+                    _ => self.segs.push(Seg::Move(m.apply([0.0, 0.0]))),
+                }
+                started = true;
+            }
+            let mapped = match s {
+                Seg::Move(a) => Seg::Move(m.apply(a)),
+                Seg::Line(a) => Seg::Line(m.apply(a)),
+                Seg::Quad(a, b) => Seg::Quad(m.apply(a), m.apply(b)),
+                Seg::Cubic(a, b, c) => Seg::Cubic(m.apply(a), m.apply(b), m.apply(c)),
+                Seg::Close => Seg::Close,
+            };
+            self.segs.push(mapped);
+        }
+    }
 
     /// closed, wound +x then +y (clockwise on screen); all closed shapes below wind the same way
-    pub fn rect(_x: f32, _y: f32, _w: f32, _h: f32) -> Path {
-        Path::new()
+    pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Path {
+        // negative sizes are normalized so the winding never flips
+        let x0 = if w < 0.0 { x + w } else { x };
+        let y0 = if h < 0.0 { y + h } else { y };
+        let x1 = x0 + w.abs();
+        let y1 = y0 + h.abs();
+        let mut p = Path::new();
+        p.move_to(x0, y0);
+        p.line_to(x1, y0);
+        p.line_to(x1, y1);
+        p.line_to(x0, y1);
+        p.close();
+        p
     }
     /// radii clamp to [0, min(|w|,|h|)/2]
-    pub fn round_rect(_x: f32, _y: f32, _w: f32, _h: f32, _r: f32) -> Path {
-        Path::new()
+    pub fn round_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
+        let aw = w.abs();
+        let ah = h.abs();
+        let lim = 0.5 * if aw < ah { aw } else { ah };
+        // a NaN radius stays NaN, so `flatten` reports it
+        let mut rr = r;
+        if rr < 0.0 {
+            rr = 0.0;
+        }
+        if rr > lim {
+            rr = lim;
+        }
+        if rr == 0.0 {
+            return Path::rect(x, y, w, h);
+        }
+        let x0 = if w < 0.0 { x + w } else { x };
+        let y0 = if h < 0.0 { y + h } else { y };
+        let x1 = x0 + aw;
+        let y1 = y0 + ah;
+        let mut p = Path::new();
+        p.move_to(x0 + rr, y0);
+        p.line_to(x1 - rr, y0);
+        quarter(&mut p, [x1 - rr, y0], [x1, y0], [x1, y0 + rr]);
+        p.line_to(x1, y1 - rr);
+        quarter(&mut p, [x1, y1 - rr], [x1, y1], [x1 - rr, y1]);
+        p.line_to(x0 + rr, y1);
+        quarter(&mut p, [x0 + rr, y1], [x0, y1], [x0, y1 - rr]);
+        p.line_to(x0, y0 + rr);
+        quarter(&mut p, [x0, y0 + rr], [x0, y0], [x0 + rr, y0]);
+        p.close();
+        p
     }
-    pub fn ellipse(_cx: f32, _cy: f32, _rx: f32, _ry: f32) -> Path {
-        Path::new()
+    pub fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32) -> Path {
+        let ax = rx.abs();
+        let ay = ry.abs();
+        let l = cx - ax;
+        let r = cx + ax;
+        let t = cy - ay;
+        let b = cy + ay;
+        let mut p = Path::new();
+        p.move_to(r, cy);
+        quarter(&mut p, [r, cy], [r, b], [cx, b]);
+        quarter(&mut p, [cx, b], [l, b], [l, cy]);
+        quarter(&mut p, [l, cy], [l, t], [cx, t]);
+        quarter(&mut p, [cx, t], [r, t], [r, cy]);
+        p.close();
+        p
     }
     /// open arc of a circle, radians from +x toward +y; |sweep| clamps to 2 pi
-    pub fn arc(_cx: f32, _cy: f32, _r: f32, _start: f32, _sweep: f32) -> Path {
-        Path::new()
+    pub fn arc(cx: f32, cy: f32, r: f32, start: f32, sweep: f32) -> Path {
+        let full = std::f32::consts::TAU;
+        let mut sw = sweep;
+        if sw > full {
+            sw = full;
+        }
+        if sw < -full {
+            sw = -full;
+        }
+        let mut n = (sw.abs() / std::f32::consts::FRAC_PI_2).ceil() as u32;
+        if n < 1 {
+            n = 1;
+        }
+        if n > 4 {
+            n = 4;
+        }
+        let step = sw / n as f32;
+        let k = 4.0 / 3.0 * (step / 4.0).tan() * r;
+        let (s, c) = start.sin_cos();
+        let mut s0 = s;
+        let mut c0 = c;
+        let mut p = Path::new();
+        p.move_to(cx + r * c0, cy + r * s0);
+        for i in 1..n + 1 {
+            let (s1, c1) = (start + step * i as f32).sin_cos();
+            let x0 = cx + r * c0;
+            let y0 = cy + r * s0;
+            let x1 = cx + r * c1;
+            let y1 = cy + r * s1;
+            p.cubic_to(x0 - k * s0, y0 + k * c0, x1 + k * s1, y1 - k * c1, x1, y1);
+            s0 = s1;
+            c0 = c1;
+        }
+        p
     }
-    pub fn line(_a: [f32; 2], _b: [f32; 2]) -> Path {
-        Path::new()
+    pub fn line(a: [f32; 2], b: [f32; 2]) -> Path {
+        let mut p = Path::new();
+        p.move_to(a[0], a[1]);
+        p.line_to(b[0], b[1]);
+        p
     }
-    pub fn polygon(_pts: &[[f32; 2]], _closed: bool) -> Path {
-        Path::new()
+    pub fn polygon(pts: &[[f32; 2]], closed: bool) -> Path {
+        let mut p = Path::new();
+        for i in 0..pts.len() {
+            if i == 0 {
+                p.move_to(pts[i][0], pts[i][1]);
+            } else {
+                p.line_to(pts[i][0], pts[i][1]);
+            }
+        }
+        if closed && pts.len() > 0 {
+            p.close();
+        }
+        p
     }
     /// n outer points, n>=2, first point up; else empty
-    pub fn star(_cx: f32, _cy: f32, _outer: f32, _inner: f32, _n: u32) -> Path {
-        Path::new()
+    pub fn star(cx: f32, cy: f32, outer: f32, inner: f32, n: u32) -> Path {
+        let mut p = Path::new();
+        // the upper limit keeps a wild `n` from exhausting memory
+        if n < 2 || n > MAX_STAR {
+            return p;
+        }
+        let ro = outer.abs();
+        let ri = inner.abs();
+        p.move_to(cx, cy - ro);
+        let step = std::f32::consts::PI / n as f32;
+        for i in 1..2 * n {
+            let rad = if i % 2 == 0 { ro } else { ri };
+            let (s, c) = (step * i as f32).sin_cos();
+            p.line_to(cx + rad * s, cy - rad * c);
+        }
+        p.close();
+        p
     }
 
     /// curves -> lines after mapping by `m`; distance to the true curve <= tol (device px, tol>0).
     /// <=256 lines per curve. contours with <2 distinct points: kept only as a 1-point Poly (for round/square caps).
     /// Err(BAD_ARG) if any mapped coordinate is not finite or |v| > 1e6, or tol is not > 0
-    pub fn flatten(&self, _m: &Affine, _tol: f32) -> Result<Vec<Poly>, Fail> {
-        fail(BAD_ARG, "todo")
+    pub fn flatten(&self, m: &Affine, tol: f32) -> Result<Vec<Poly>, Fail> {
+        if !(tol > 0.0) || !tol.is_finite() {
+            return fail(BAD_ARG, "flatten: tol");
+        }
+        let mut out: Vec<Poly> = Vec::new();
+        // current contour; empty = none begun
+        let mut pts: Vec<[f32; 2]> = Vec::new();
+        let mut drawn = false;
+        // mapped start of the current or last contour
+        let mut start = m.apply([0.0, 0.0]);
+        for i in 0..self.segs.len() {
+            match self.segs[i] {
+                Seg::Move(a) => {
+                    let q = map_checked(m, a)?;
+                    if drawn {
+                        emit(&mut out, &pts, false);
+                    }
+                    pts = Vec::new();
+                    pts.push(q);
+                    drawn = false;
+                    start = q;
+                }
+                Seg::Line(a) => {
+                    let q = map_checked(m, a)?;
+                    begin(&mut pts, start)?;
+                    push_distinct(&mut pts, q);
+                    drawn = true;
+                }
+                Seg::Quad(a, b) => {
+                    let p1 = map_checked(m, a)?;
+                    let p2 = map_checked(m, b)?;
+                    begin(&mut pts, start)?;
+                    flat_quad(&mut pts, p1, p2, tol);
+                    drawn = true;
+                }
+                Seg::Cubic(a, b, c) => {
+                    let p1 = map_checked(m, a)?;
+                    let p2 = map_checked(m, b)?;
+                    let p3 = map_checked(m, c)?;
+                    begin(&mut pts, start)?;
+                    flat_cubic(&mut pts, p1, p2, p3, tol);
+                    drawn = true;
+                }
+                Seg::Close => {
+                    if pts.len() > 0 {
+                        emit(&mut out, &pts, true);
+                        pts = Vec::new();
+                        drawn = false;
+                    }
+                }
+            }
+        }
+        if drawn {
+            emit(&mut out, &pts, false);
+        }
+        Ok(out)
     }
+}
+
+const MAX_STAR: u32 = 65536;
+const MAX_COORD: f32 = 1.0e6;
+const MAX_LINES: u32 = 256;
+/// 4/3 tan(pi/8)
+const QUARTER: f32 = 0.552_284_8;
+
+/// quarter ellipse from `a` to `b`, `v` is the corner of the bounding box between them
+fn quarter(p: &mut Path, a: [f32; 2], v: [f32; 2], b: [f32; 2]) {
+    p.cubic_to(
+        a[0] + QUARTER * (v[0] - a[0]),
+        a[1] + QUARTER * (v[1] - a[1]),
+        b[0] + QUARTER * (v[0] - b[0]),
+        b[1] + QUARTER * (v[1] - b[1]),
+        b[0],
+        b[1],
+    );
+}
+
+fn in_range(p: [f32; 2]) -> bool {
+    p[0].is_finite() && p[1].is_finite() && p[0].abs() <= MAX_COORD && p[1].abs() <= MAX_COORD
+}
+
+fn map_checked(m: &Affine, p: [f32; 2]) -> Result<[f32; 2], Fail> {
+    let q = m.apply(p);
+    if !in_range(q) {
+        return fail(BAD_ARG, "flatten: coordinate");
+    }
+    Ok(q)
+}
+
+/// a drawing command with no contour begun starts one at `start`
+fn begin(pts: &mut Vec<[f32; 2]>, start: [f32; 2]) -> Result<(), Fail> {
+    if pts.len() == 0 {
+        if !in_range(start) {
+            return fail(BAD_ARG, "flatten: coordinate");
+        }
+        pts.push(start);
+    }
+    Ok(())
+}
+
+fn same(a: [f32; 2], b: [f32; 2]) -> bool {
+    a[0] == b[0] && a[1] == b[1]
+}
+
+fn push_distinct(pts: &mut Vec<[f32; 2]>, p: [f32; 2]) {
+    let n = pts.len();
+    if n == 0 || !same(pts[n - 1], p) {
+        pts.push(p);
+    }
+}
+
+fn emit(out: &mut Vec<Poly>, pts: &Vec<[f32; 2]>, closed: bool) {
+    let mut n = pts.len();
+    if closed {
+        while n > 1 && same(pts[n - 1], pts[0]) {
+            n -= 1;
+        }
+    }
+    let mut v: Vec<[f32; 2]> = Vec::new();
+    for i in 0..n {
+        v.push(pts[i]);
+    }
+    out.push(Poly { pts: v, closed });
+}
+
+/// |a - 2b + c|
+fn second_diff(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
+    let x = a[0] - 2.0 * b[0] + c[0];
+    let y = a[1] - 2.0 * b[1] + c[1];
+    (x * x + y * y).sqrt()
+}
+
+fn line_count(squared: f32) -> u32 {
+    let mut n = squared.sqrt().ceil() as u32;
+    if n < 1 {
+        n = 1;
+    }
+    if n > MAX_LINES {
+        n = MAX_LINES;
+    }
+    n
+}
+
+/// the curve starts at the last point of `pts`
+fn flat_quad(pts: &mut Vec<[f32; 2]>, p1: [f32; 2], p2: [f32; 2], tol: f32) {
+    let p0 = pts[pts.len() - 1];
+    let n = line_count(second_diff(p0, p1, p2) / (4.0 * tol));
+    for i in 1..n {
+        let t = i as f32 / n as f32;
+        let u = 1.0 - t;
+        let a = u * u;
+        let b = 2.0 * u * t;
+        let c = t * t;
+        let q = [a * p0[0] + b * p1[0] + c * p2[0], a * p0[1] + b * p1[1] + c * p2[1]];
+        push_distinct(pts, q);
+    }
+    push_distinct(pts, p2);
+}
+
+/// the curve starts at the last point of `pts`
+fn flat_cubic(pts: &mut Vec<[f32; 2]>, p1: [f32; 2], p2: [f32; 2], p3: [f32; 2], tol: f32) {
+    let p0 = pts[pts.len() - 1];
+    let d1 = second_diff(p0, p1, p2);
+    let d2 = second_diff(p1, p2, p3);
+    let worst = if d1 > d2 { d1 } else { d2 };
+    let n = line_count(6.0 * worst / (8.0 * tol));
+    for i in 1..n {
+        let t = i as f32 / n as f32;
+        let u = 1.0 - t;
+        let a = u * u * u;
+        let b = 3.0 * u * u * t;
+        let c = 3.0 * u * t * t;
+        let d = t * t * t;
+        let q = [
+            a * p0[0] + b * p1[0] + c * p2[0] + d * p3[0],
+            a * p0[1] + b * p1[1] + c * p2[1] + d * p3[1],
+        ];
+        push_distinct(pts, q);
+    }
+    push_distinct(pts, p3);
 }

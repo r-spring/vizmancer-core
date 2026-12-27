@@ -37,14 +37,344 @@ impl Stroke {
     }
 }
 
+const MAX_DASHES: u32 = 1000000;
+const MAX_ARC: usize = 256;
+const PI: f64 = std::f64::consts::PI;
+
+fn check_points(lines: &[Poly]) -> Result<(), Fail> {
+    for i in 0..lines.len() {
+        for j in 0..lines[i].pts.len() {
+            let p = lines[i].pts[j];
+            if !p[0].is_finite() || !p[1].is_finite() {
+                return fail(BAD_ARG, "stroke point is not finite");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// sum of one pass over a non-empty pattern
+fn check_pattern(pattern: &[f32]) -> Result<f64, Fail> {
+    let mut sum = 0.0f64;
+    for i in 0..pattern.len() {
+        let v = pattern[i];
+        if !v.is_finite() || v < 0.0 {
+            return fail(BAD_ARG, "dash lengths must be finite and not negative");
+        }
+        sum += v as f64;
+    }
+    if !pattern.is_empty() && !(sum > 0.0) {
+        return fail(BAD_ARG, "dash lengths sum to zero");
+    }
+    Ok(sum)
+}
+
+/// drops repeated neighbours, and for closed contours a last point equal to the first
+fn distinct(pts: &[[f32; 2]], closed: bool) -> Vec<[f32; 2]> {
+    let mut out: Vec<[f32; 2]> = Vec::new();
+    for i in 0..pts.len() {
+        push_new(&mut out, pts[i]);
+    }
+    if closed {
+        while out.len() > 1 && out[out.len() - 1] == out[0] {
+            out.pop();
+        }
+    }
+    out
+}
+
+fn push_new(v: &mut Vec<[f32; 2]>, p: [f32; 2]) {
+    if v.is_empty() || v[v.len() - 1] != p {
+        v.push(p);
+    }
+}
+
+/// p + h * v
+fn offset(out: &mut Vec<[f32; 2]>, p: [f32; 2], v: [f64; 2], h: f64) {
+    out.push([(p[0] as f64 + h * v[0]) as f32, (p[1] as f64 + h * v[1]) as f32]);
+}
+
+fn unit(a: [f32; 2], b: [f32; 2]) -> [f64; 2] {
+    let x = b[0] as f64 - a[0] as f64;
+    let y = b[1] as f64 - a[1] as f64;
+    let l = x.hypot(y);
+    [x / l, y / l]
+}
+
+/// normal on the left of travel direction d (y down)
+fn left(d: [f64; 2]) -> [f64; 2] {
+    [d[1], -d[0]]
+}
+
+/// chords needed for an arc of `angle` radians and radius h to stay within tol
+fn arc_steps(angle: f64, h: f64, tol: f64) -> usize {
+    let mut step = PI * 0.5;
+    if tol < h {
+        step = step.min(2.0 * (1.0 - tol / h).acos());
+    }
+    let n = (angle / step).ceil() as usize;
+    n.clamp(1, MAX_ARC - 1)
+}
+
+/// inner points of the arc that starts at p + h * v and turns by `angle` from +x toward +y
+fn arc_inner(out: &mut Vec<[f32; 2]>, p: [f32; 2], v: [f64; 2], angle: f64, h: f64, tol: f64) {
+    let n = arc_steps(angle, h, tol);
+    for k in 1..n {
+        let a = angle * (k as f64) / (n as f64);
+        let (sin, cos) = a.sin_cos();
+        offset(out, p, [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos], h);
+    }
+}
+
+/// left side of the corner at p between unit directions d0 and d1.
+/// `turn_back`: this pass draws the outer side of exact 180 degree turns
+fn corner(out: &mut Vec<[f32; 2]>, p: [f32; 2], d0: [f64; 2], d1: [f64; 2], s: &Stroke, tol: f64, turn_back: bool) {
+    let h = s.width as f64 * 0.5;
+    let n0 = left(d0);
+    let n1 = left(d1);
+    let cross = d0[0] * d1[1] - d0[1] * d1[0];
+    let dot = d0[0] * d1[0] + d0[1] * d1[1];
+    offset(out, p, n0, h);
+    if cross == 0.0 && dot > 0.0 {
+        return;
+    }
+    let outer = cross > 0.0 || (cross == 0.0 && turn_back);
+    if !outer {
+        out.push(p);
+    } else if s.join == Join::Round {
+        arc_inner(out, p, n0, cross.abs().atan2(dot), h, tol);
+    } else if s.join == Join::Miter {
+        let c = 1.0 + dot;
+        let limit = s.miter as f64;
+        if c > 1.0e-12 && limit > 0.0 && 2.0 <= limit * limit * c {
+            offset(out, p, [n0[0] + n1[0], n0[1] + n1[1]], h / c);
+        }
+    }
+    offset(out, p, n1, h);
+}
+
+/// cap at p, from the left offset to the right offset, travelling in direction d
+fn cap(out: &mut Vec<[f32; 2]>, p: [f32; 2], d: [f64; 2], s: &Stroke, tol: f64) {
+    let h = s.width as f64 * 0.5;
+    let n = left(d);
+    if s.cap == Cap::Round {
+        arc_inner(out, p, n, PI, h, tol);
+    } else if s.cap == Cap::Square {
+        offset(out, p, [n[0] + d[0], n[1] + d[1]], h);
+        offset(out, p, [d[0] - n[0], d[1] - n[1]], h);
+    }
+}
+
+/// left offsets of an open polyline with >= 2 distinct points, then the cap at its end
+fn open_side(out: &mut Vec<[f32; 2]>, pts: &[[f32; 2]], s: &Stroke, tol: f64, turn_back: bool) {
+    let h = s.width as f64 * 0.5;
+    let n = pts.len();
+    let mut d = unit(pts[0], pts[1]);
+    offset(out, pts[0], left(d), h);
+    for i in 1..n - 1 {
+        let next = unit(pts[i], pts[i + 1]);
+        corner(out, pts[i], d, next, s, tol, turn_back);
+        d = next;
+    }
+    offset(out, pts[n - 1], left(d), h);
+    cap(out, pts[n - 1], d, s, tol);
+}
+
+/// left offsets of a closed polyline with >= 2 distinct points
+fn closed_side(pts: &[[f32; 2]], s: &Stroke, tol: f64, turn_back: bool) -> Vec<[f32; 2]> {
+    let mut out: Vec<[f32; 2]> = Vec::new();
+    let n = pts.len();
+    let mut d = unit(pts[n - 1], pts[0]);
+    for i in 0..n {
+        let next = unit(pts[i], pts[(i + 1) % n]);
+        corner(&mut out, pts[i], d, next, s, tol, turn_back);
+        d = next;
+    }
+    out
+}
+
+/// shape of a contour with a single point
+fn dot_shape(p: [f32; 2], s: &Stroke, tol: f64) -> Vec<[f32; 2]> {
+    let h = s.width as f64 * 0.5;
+    let mut out: Vec<[f32; 2]> = Vec::new();
+    if s.cap == Cap::Round {
+        offset(&mut out, p, [1.0, 0.0], h);
+        arc_inner(&mut out, p, [1.0, 0.0], 2.0 * PI, h, tol);
+    } else if s.cap == Cap::Square {
+        offset(&mut out, p, [-1.0, -1.0], h);
+        offset(&mut out, p, [1.0, -1.0], h);
+        offset(&mut out, p, [1.0, 1.0], h);
+        offset(&mut out, p, [-1.0, 1.0], h);
+    }
+    out
+}
+
 /// `lines` are in the space where width is measured; arcs within `tol` of true.
 /// result: closed Polys; filled NonZero = union of the stroke; open input gets caps, closed input gets a join at the seam.
 /// width<=0 -> empty. Err(BAD_ARG): non-finite field, tol not > 0, negative dash, dash sum 0, > 1e6 dashes
-pub fn outline(_lines: &[Poly], _s: &Stroke, _tol: f32) -> Result<Vec<Poly>, Fail> {
-    fail(BAD_ARG, "todo")
+pub fn outline(lines: &[Poly], s: &Stroke, tol: f32) -> Result<Vec<Poly>, Fail> {
+    if !s.width.is_finite() || !s.miter.is_finite() || !s.dash_at.is_finite() {
+        return fail(BAD_ARG, "stroke field is not finite");
+    }
+    if !(tol > 0.0) {
+        return fail(BAD_ARG, "tolerance must be positive");
+    }
+    check_pattern(&s.dash)?;
+    check_points(lines)?;
+    let mut out: Vec<Poly> = Vec::new();
+    if s.width <= 0.0 {
+        return Ok(out);
+    }
+    let dashed: Vec<Poly>;
+    let mut src: &[Poly] = lines;
+    if !s.dash.is_empty() {
+        dashed = dash(lines, &s.dash, s.dash_at)?;
+        src = &dashed;
+    }
+    let tol = tol as f64;
+    for i in 0..src.len() {
+        let closed = src[i].closed;
+        let pts = distinct(&src[i].pts, closed);
+        if pts.is_empty() {
+            continue;
+        }
+        if pts.len() == 1 {
+            let shape = dot_shape(pts[0], s, tol);
+            if !shape.is_empty() {
+                out.push(Poly { pts: shape, closed: true });
+            }
+            continue;
+        }
+        let mut rev: Vec<[f32; 2]> = Vec::new();
+        for k in 0..pts.len() {
+            rev.push(pts[pts.len() - 1 - k]);
+        }
+        if closed {
+            out.push(Poly { pts: closed_side(&pts, s, tol, true), closed: true });
+            out.push(Poly { pts: closed_side(&rev, s, tol, false), closed: true });
+        } else {
+            let mut ring: Vec<[f32; 2]> = Vec::new();
+            open_side(&mut ring, &pts, s, tol, true);
+            open_side(&mut ring, &rev, s, tol, false);
+            out.push(Poly { pts: ring, closed: true });
+        }
+    }
+    Ok(out)
+}
+
+fn count_dash(count: &mut u32) -> Result<(), Fail> {
+    if *count >= MAX_DASHES {
+        return fail(BAD_ARG, "too many dashes");
+    }
+    *count += 1;
+    Ok(())
 }
 
 /// split into open Polys along the pattern; a closed contour whose start is "on" joins last and first dash
-pub fn dash(_lines: &[Poly], _pattern: &[f32], _at: f32) -> Result<Vec<Poly>, Fail> {
-    fail(BAD_ARG, "todo")
+pub fn dash(lines: &[Poly], pattern: &[f32], at: f32) -> Result<Vec<Poly>, Fail> {
+    let once = check_pattern(pattern)?;
+    check_points(lines)?;
+    if !at.is_finite() {
+        return fail(BAD_ARG, "dash phase is not finite");
+    }
+    let mut out: Vec<Poly> = Vec::new();
+    if pattern.is_empty() {
+        for i in 0..lines.len() {
+            out.push(lines[i].clone());
+        }
+        return Ok(out);
+    }
+    let mut pat: Vec<f64> = Vec::new();
+    let mut total = once;
+    for i in 0..pattern.len() {
+        pat.push(pattern[i] as f64);
+    }
+    if pattern.len() % 2 == 1 {
+        for i in 0..pattern.len() {
+            pat.push(pattern[i] as f64);
+        }
+        total += once;
+    }
+    let m = pat.len();
+    // entry and remaining length at the start of every contour
+    let mut pos = (at as f64).rem_euclid(total);
+    let mut first = 0usize;
+    for _k in 0..m {
+        if pos > pat[first] || (pos == pat[first] && pat[first] > 0.0) {
+            pos -= pat[first];
+            first = (first + 1) % m;
+        } else {
+            break;
+        }
+    }
+    let first_rem = (pat[first] - pos).max(0.0);
+    let mut count = 0u32;
+    for c in 0..lines.len() {
+        let closed = lines[c].closed;
+        let pts = distinct(&lines[c].pts, closed);
+        let n = pts.len();
+        if n == 0 {
+            continue;
+        }
+        let mut i = first;
+        let mut rem = first_rem;
+        let start_on = i % 2 == 0;
+        let mut on = start_on;
+        let mut cur: Vec<[f32; 2]> = Vec::new();
+        if on {
+            count_dash(&mut count)?;
+            cur.push(pts[0]);
+        }
+        if n == 1 {
+            if on {
+                out.push(Poly { pts: cur, closed: false });
+            }
+            continue;
+        }
+        let head = out.len();
+        let mut toggled = false;
+        let segs = if closed { n } else { n - 1 };
+        for k in 0..segs {
+            let a = pts[k];
+            let b = pts[(k + 1) % n];
+            let d = unit(a, b);
+            let len = (b[0] as f64 - a[0] as f64).hypot(b[1] as f64 - a[1] as f64);
+            let mut t = 0.0f64;
+            while rem < len - t {
+                t += rem;
+                let q = [(a[0] as f64 + d[0] * t) as f32, (a[1] as f64 + d[1] * t) as f32];
+                if on {
+                    push_new(&mut cur, q);
+                    out.push(Poly { pts: cur.clone(), closed: false });
+                    cur.clear();
+                } else {
+                    count_dash(&mut count)?;
+                    cur.push(q);
+                }
+                toggled = true;
+                i = (i + 1) % m;
+                on = i % 2 == 0;
+                rem = pat[i];
+            }
+            rem -= len - t;
+            if on {
+                push_new(&mut cur, b);
+            }
+        }
+        if !on {
+            continue;
+        }
+        if closed && !toggled {
+            out.push(Poly { pts: distinct(&cur, true), closed: true });
+        } else if closed && start_on {
+            // the first dash of this contour starts at the seam: prepend the last one to it
+            for k in 0..out[head].pts.len() {
+                push_new(&mut cur, out[head].pts[k]);
+            }
+            out[head].pts = cur;
+        } else {
+            out.push(Poly { pts: cur, closed: false });
+        }
+    }
+    Ok(out)
 }

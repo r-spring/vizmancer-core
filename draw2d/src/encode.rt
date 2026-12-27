@@ -2,7 +2,8 @@
 //! Scene -> tile stream read by soft.rt and the fragment shader. Format = STREAM.md, the only truth for both.
 #![dialect(Rust)]
 
-use crate::{Fail, Scene, fail, TOO_LARGE};
+use crate::{Affine, Blend, Extend, Fail, Kind, Paint, Poly, Rule, Scene, fail, BAD_ARG, CLIP, TOO_LARGE};
+use crate::scene::{MAX_SIDE, MAX_STOPS};
 
 /// data texture width; texel i sits at (i % ROW, i / ROW)
 pub const ROW: u32 = 4096;
@@ -16,6 +17,514 @@ pub struct Enc {
 }
 
 /// deterministic. Err(TOO_LARGE) past MAX_TEXELS
-pub fn encode(_s: &Scene) -> Result<Enc, Fail> {
-    fail(TOO_LARGE, "todo")
+pub fn encode(s: &Scene) -> Result<Enc, Fail> {
+    check_scene(s)?;
+    let cols = (s.w + 15) / 16;
+    let rows = (s.h + 15) / 16;
+    let ntiles = (cols as usize) * (rows as usize);
+
+    let mut data: Vec<[f32; 4]> = Vec::new();
+    data.push([s.w as f32, s.h as f32, cols as f32, rows as f32]);
+    data.push([0.0; 4]);
+    data.push(s.clear);
+    data.push([0.0; 4]);
+    for _i in 0..ntiles {
+        data.push([0.0; 4]);
+    }
+
+    // per tile: command list and the clip indices whose mask is active
+    let mut cmds: Vec<Vec<[[f32; 4]; 2]>> = Vec::new();
+    let mut masks: Vec<Vec<usize>> = Vec::new();
+    for _i in 0..ntiles {
+        cmds.push(Vec::new());
+        masks.push(Vec::new());
+    }
+    // command texels held back until the end
+    let mut pending: usize = 0;
+
+    let mut cache: Vec<Option<Shape>> = Vec::new();
+    for _i in 0..s.clips.len() {
+        cache.push(None);
+    }
+
+    for op in &s.ops {
+        // clip chain, outermost first
+        let mut chain: Vec<usize> = Vec::new();
+        let mut at = op.clip;
+        while at != 0 {
+            let k = (at - 1) as usize;
+            chain.push(k);
+            at = s.clips[k].parent;
+        }
+        chain.reverse();
+        for k in &chain {
+            let k = *k;
+            if cache[k].is_none() {
+                let clip = &s.clips[k];
+                let shape = tile_shape(&clip.polys, clip.rule, cols, rows)?;
+                cache[k] = Some(shape);
+            }
+        }
+
+        let mut shape = tile_shape(&op.polys, op.rule, cols, rows)?;
+        let mut paint_first: u32 = 0;
+        for j in 0..shape.nr {
+            for i in 0..shape.nc {
+                let n = j * shape.nc + i;
+                if shape.tiles[n].state == EMPTY {
+                    continue;
+                }
+                let col = shape.c0 + i;
+                let row = shape.r0 + j;
+                let t = row * (cols as usize) + col;
+
+                let mut mask: Vec<usize> = Vec::new();
+                let mut hidden = false;
+                for k in &chain {
+                    let k = *k;
+                    let state = match &cache[k] {
+                        Some(c) => c.state(col, row),
+                        None => EMPTY,
+                    };
+                    if state == EMPTY {
+                        hidden = true;
+                        break;
+                    }
+                    if state == PARTIAL {
+                        mask.push(k);
+                    }
+                }
+                if hidden {
+                    continue;
+                }
+
+                if paint_first == 0 {
+                    paint_first = write_paint(&mut data, pending, &op.paint, &op.inv)?;
+                }
+
+                let opaque = op.paint.kind == Kind::Solid && op.paint.rgba[3] >= 1.0 && op.paint.blend == Blend::Over;
+                if opaque && shape.tiles[n].state == FULL && mask.is_empty() {
+                    pending -= 2 * cmds[t].len();
+                    cmds[t].clear();
+                    masks[t].clear();
+                }
+
+                if !same(&mask, &masks[t]) {
+                    if mask.is_empty() {
+                        push_cmd(&mut cmds[t], &mut pending, data.len(), [[4.0, 0.0, 0.0, 0.0], [0.0; 4]])?;
+                    } else {
+                        for m in 0..mask.len() {
+                            let k = mask[m];
+                            let code = if m == 0 { 2.0 } else { 3.0 };
+                            let rule = s.clips[k].rule;
+                            match &mut cache[k] {
+                                Some(c) => {
+                                    let cn = (row - c.r0) * c.nc + (col - c.c0);
+                                    let cmd = make_cmd(&mut data, pending, &mut c.tiles[cn], code, rule, 0)?;
+                                    push_cmd(&mut cmds[t], &mut pending, data.len(), cmd)?;
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                    masks[t] = mask;
+                }
+
+                let cmd = make_cmd(&mut data, pending, &mut shape.tiles[n], 1.0, op.rule, paint_first)?;
+                push_cmd(&mut cmds[t], &mut pending, data.len(), cmd)?;
+            }
+        }
+    }
+
+    for t in 0..ntiles {
+        let count = cmds[t].len();
+        if count == 0 {
+            continue;
+        }
+        data[4 + t] = [data.len() as f32, count as f32, 0.0, 0.0];
+        for c in 0..count {
+            let cmd = cmds[t][c];
+            data.push(cmd[0]);
+            data.push(cmd[1]);
+        }
+    }
+    Ok(Enc { cols, rows, data })
+}
+
+const EMPTY: u32 = 0;
+const FULL: u32 = 1;
+const PARTIAL: u32 = 2;
+
+struct Tile {
+    state: u32,
+    back: f32,
+    segs: Vec<[f32; 4]>,
+    /// empty or 4 texels
+    cover: Vec<[f32; 4]>,
+    /// data index once written; 0 = not written
+    seg_first: u32,
+    cover_first: u32,
+}
+
+/// tiles of the shape's bounding box; everything outside is empty
+struct Shape {
+    c0: usize,
+    r0: usize,
+    nc: usize,
+    nr: usize,
+    tiles: Vec<Tile>,
+}
+
+impl Shape {
+    fn state(&self, col: usize, row: usize) -> u32 {
+        if col < self.c0 || row < self.r0 || col >= self.c0 + self.nc || row >= self.r0 + self.nr {
+            return EMPTY;
+        }
+        self.tiles[(row - self.r0) * self.nc + (col - self.c0)].state
+    }
+}
+
+fn finite4(c: &[f32; 4]) -> bool {
+    c[0].is_finite() && c[1].is_finite() && c[2].is_finite() && c[3].is_finite()
+}
+
+fn check_polys(polys: &Vec<Poly>) -> Result<(), Fail> {
+    for p in polys {
+        for q in &p.pts {
+            if !q[0].is_finite() || !q[1].is_finite() {
+                return fail(BAD_ARG, "point is not finite");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// the fields are public, so nothing Scene's methods guarantee is assumed
+fn check_scene(s: &Scene) -> Result<(), Fail> {
+    if s.w == 0 || s.h == 0 || s.w > MAX_SIDE || s.h > MAX_SIDE {
+        return fail(BAD_ARG, "scene size out of range");
+    }
+    if !finite4(&s.clear) {
+        return fail(BAD_ARG, "clear color is not finite");
+    }
+    for i in 0..s.clips.len() {
+        if s.clips[i].parent as usize > i {
+            return fail(CLIP, "clip parent out of range");
+        }
+        check_polys(&s.clips[i].polys)?;
+    }
+    for op in &s.ops {
+        if op.clip as usize > s.clips.len() {
+            return fail(CLIP, "op clip out of range");
+        }
+        check_polys(&op.polys)?;
+        check_op_paint(&op.paint, &op.inv)?;
+    }
+    Ok(())
+}
+
+fn check_op_paint(p: &Paint, inv: &Affine) -> Result<(), Fail> {
+    if !finite4(&p.rgba) || !inv.finite() {
+        return fail(BAD_ARG, "paint is not finite");
+    }
+    let mut gradient = false;
+    let params = match p.kind {
+        Kind::Solid => [0.0; 4],
+        Kind::Linear { a, b } => {
+            gradient = true;
+            [a[0], a[1], b[0], b[1]]
+        }
+        Kind::Radial { c, r } => {
+            gradient = true;
+            [c[0], c[1], r, 0.0]
+        }
+        Kind::Image { slot: _, w, h, smooth: _ } => [w, h, 0.0, 0.0],
+    };
+    if !finite4(&params) {
+        return fail(BAD_ARG, "paint is not finite");
+    }
+    if gradient {
+        if p.stops.is_empty() || p.stops.len() > MAX_STOPS {
+            return fail(BAD_ARG, "gradient needs 1..=64 stops");
+        }
+        for st in &p.stops {
+            if !st.t.is_finite() || !finite4(&st.rgba) {
+                return fail(BAD_ARG, "gradient stop is not finite");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// room for `extra` more texels
+fn room(len: usize, pending: usize, extra: usize) -> Result<(), Fail> {
+    if len + pending + extra > MAX_TEXELS {
+        return fail(TOO_LARGE, "stream too large");
+    }
+    Ok(())
+}
+
+fn same(a: &Vec<usize>, b: &Vec<usize>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn push_cmd(list: &mut Vec<[[f32; 4]; 2]>, pending: &mut usize, len: usize, cmd: [[f32; 4]; 2]) -> Result<(), Fail> {
+    room(len, *pending, 2)?;
+    list.push(cmd);
+    *pending += 2;
+    Ok(())
+}
+
+/// writes the tile's segs and cover on first use
+fn make_cmd(
+    data: &mut Vec<[f32; 4]>,
+    pending: usize,
+    tile: &mut Tile,
+    code: f32,
+    rule: Rule,
+    paint_first: u32,
+) -> Result<[[f32; 4]; 2], Fail> {
+    if tile.seg_first == 0 && !tile.segs.is_empty() {
+        room(data.len(), pending, tile.segs.len())?;
+        tile.seg_first = data.len() as u32;
+        for i in 0..tile.segs.len() {
+            data.push(tile.segs[i]);
+        }
+    }
+    if tile.cover_first == 0 && !tile.cover.is_empty() {
+        room(data.len(), pending, tile.cover.len())?;
+        tile.cover_first = data.len() as u32;
+        for i in 0..tile.cover.len() {
+            data.push(tile.cover[i]);
+        }
+    }
+    let r = match rule {
+        Rule::NonZero => 0.0,
+        Rule::EvenOdd => 1.0,
+    };
+    Ok([
+        [code, tile.seg_first as f32, tile.segs.len() as f32, paint_first as f32],
+        [tile.cover_first as f32, tile.back, r, 0.0],
+    ])
+}
+
+fn write_paint(data: &mut Vec<[f32; 4]>, pending: usize, p: &Paint, inv: &Affine) -> Result<u32, Fail> {
+    let mut nstops = 0;
+    let kind;
+    let params;
+    match p.kind {
+        Kind::Solid => {
+            kind = 0.0;
+            params = [0.0; 4];
+        }
+        Kind::Linear { a, b } => {
+            kind = 1.0;
+            params = [a[0], a[1], b[0], b[1]];
+            nstops = p.stops.len();
+        }
+        Kind::Radial { c, r } => {
+            kind = 2.0;
+            params = [c[0], c[1], r, 0.0];
+            nstops = p.stops.len();
+        }
+        Kind::Image { slot, w, h, smooth } => {
+            kind = 3.0;
+            params = [slot as f32, w, h, if smooth { 1.0 } else { 0.0 }];
+        }
+    }
+    let blend = match p.blend {
+        Blend::Over => 0.0,
+        Blend::Add => 1.0,
+        Blend::Multiply => 2.0,
+        Blend::Screen => 3.0,
+    };
+    let extend = match p.extend {
+        Extend::Pad => 0.0,
+        Extend::Repeat => 1.0,
+        Extend::Reflect => 2.0,
+    };
+    room(data.len(), pending, 5 + 2 * nstops)?;
+    let first = data.len() as u32;
+    data.push([kind, blend, extend, nstops as f32]);
+    data.push([inv.a, inv.b, inv.c, inv.d]);
+    data.push([inv.e, inv.f, 0.0, 0.0]);
+    data.push(params);
+    data.push(p.rgba);
+    for i in 0..nstops {
+        data.push([p.stops[i].t, 0.0, 0.0, 0.0]);
+        data.push(p.stops[i].rgba);
+    }
+    Ok(first)
+}
+
+/// x where the edge (x0,y0)-(x1,y1) is at height y; y0 != y1.
+/// Both rows meeting at a boundary get the same value.
+fn x_at(e: [f64; 4], y: f64) -> f64 {
+    if y == e[1] {
+        e[0]
+    } else if y == e[3] {
+        e[2]
+    } else {
+        e[0] + (e[2] - e[0]) * ((y - e[1]) / (e[3] - e[1]))
+    }
+}
+
+/// classifies every tile of the shape's bounding box; contours are closed implicitly
+fn tile_shape(polys: &Vec<Poly>, rule: Rule, cols: u32, rows: u32) -> Result<Shape, Fail> {
+    let none = Shape { c0: 0, r0: 0, nc: 0, nr: 0, tiles: Vec::new() };
+
+    let mut minx = f64::INFINITY;
+    let mut miny = f64::INFINITY;
+    let mut maxx = f64::NEG_INFINITY;
+    let mut maxy = f64::NEG_INFINITY;
+    for p in polys {
+        for q in &p.pts {
+            minx = minx.min(q[0] as f64);
+            maxx = maxx.max(q[0] as f64);
+            miny = miny.min(q[1] as f64);
+            maxy = maxy.max(q[1] as f64);
+        }
+    }
+    if minx > maxx {
+        return Ok(none);
+    }
+    // float -> int saturates
+    let c0 = ((minx / 16.0).floor() as i64).clamp(0, cols as i64) as usize;
+    let c1 = ((maxx / 16.0).floor() as i64).saturating_add(1).clamp(0, cols as i64) as usize;
+    let r0 = ((miny / 16.0).floor() as i64).clamp(0, rows as i64) as usize;
+    let r1 = ((maxy / 16.0).ceil() as i64).clamp(0, rows as i64) as usize;
+    if c0 >= c1 || r0 >= r1 {
+        return Ok(none);
+    }
+    let nc = c1 - c0;
+    let nr = r1 - r0;
+
+    // edges cut at tile-row boundaries, absolute coordinates
+    let mut pieces: Vec<Vec<[f64; 4]>> = Vec::new();
+    for _j in 0..nr {
+        pieces.push(Vec::new());
+    }
+    let mut total: usize = 0;
+    for p in polys {
+        let n = p.pts.len();
+        for i in 0..n {
+            let a = p.pts[i];
+            let b = p.pts[if i + 1 < n { i + 1 } else { 0 }];
+            let e = [a[0] as f64, a[1] as f64, b[0] as f64, b[1] as f64];
+            if e[1] == e[3] {
+                continue;
+            }
+            let first = ((e[1].min(e[3]) / 16.0).floor() as i64).clamp(r0 as i64, r1 as i64) as usize;
+            let last = ((e[1].max(e[3]) / 16.0).ceil() as i64).clamp(r0 as i64, r1 as i64) as usize;
+            for row in first..last {
+                let lo = (row * 16) as f64;
+                let hi = lo + 16.0;
+                let ya = e[1].clamp(lo, hi);
+                let yb = e[3].clamp(lo, hi);
+                if ya == yb {
+                    continue;
+                }
+                total += 1;
+                if total > MAX_TEXELS {
+                    return fail(TOO_LARGE, "too many segments");
+                }
+                pieces[row - r0].push([x_at(e, ya), ya, x_at(e, yb), yb]);
+            }
+        }
+    }
+
+    let mut tiles: Vec<Tile> = Vec::new();
+    let mut held: usize = 0;
+    for j in 0..nr {
+        let top = ((r0 + j) * 16) as f64;
+        let mut segs: Vec<Vec<[f32; 4]>> = Vec::new();
+        for _i in 0..nc {
+            segs.push(Vec::new());
+        }
+        // delta[i][y]: winding that starts to count as "wholly left" at column i
+        let mut delta: Vec<[f64; 16]> = Vec::new();
+        for _i in 0..nc {
+            delta.push([0.0; 16]);
+        }
+        for q in &pieces[j] {
+            let y0 = (q[1] - top) as f32;
+            let y1 = (q[3] - top) as f32;
+            if y0 == y1 {
+                continue;
+            }
+            let xmin = q[0].min(q[2]);
+            let xmax = q[0].max(q[2]);
+            let lo = ((xmin / 16.0).floor() as i64).clamp(c0 as i64, c1 as i64) as usize;
+            let hi = ((xmax / 16.0).ceil() as i64).clamp(c0 as i64, c1 as i64) as usize;
+            for col in lo..hi {
+                let left = (col * 16) as f64;
+                held += 1;
+                if held > MAX_TEXELS {
+                    return fail(TOO_LARGE, "too many segments");
+                }
+                segs[col - c0].push([(q[0] - left) as f32, y0, (q[2] - left) as f32, y1]);
+            }
+            // first column with xmax <= 16*col
+            if hi < c1 {
+                let d = &mut delta[hi - c0];
+                for y in 0..16 {
+                    let a = y as f64;
+                    d[y] += (y1 as f64).clamp(a, a + 1.0) - (y0 as f64).clamp(a, a + 1.0);
+                }
+            }
+        }
+
+        let mut run = [0.0f64; 16];
+        for i in 0..nc {
+            let mut w = [0.0f32; 16];
+            let mut equal = true;
+            for y in 0..16 {
+                run[y] += delta[i][y];
+                let mut v = run[y];
+                let near = v.round();
+                if (v - near).abs() <= 1.0e-4 {
+                    // + 0.0 turns -0.0 into 0.0
+                    v = near + 0.0;
+                }
+                w[y] = v as f32;
+                if w[y] != w[0] || w[y] != w[y].round() {
+                    equal = false;
+                }
+            }
+            let mut tile = Tile {
+                state: PARTIAL,
+                back: 0.0,
+                segs: Vec::new(),
+                cover: Vec::new(),
+                seg_first: 0,
+                cover_first: 0,
+            };
+            std::mem::swap(&mut tile.segs, &mut segs[i]);
+            if equal {
+                tile.back = w[0];
+                if tile.segs.is_empty() {
+                    let odd = (w[0] % 2.0) != 0.0;
+                    if w[0] == 0.0 || (rule == Rule::EvenOdd && !odd) {
+                        tile.state = EMPTY;
+                    } else {
+                        tile.state = FULL;
+                    }
+                }
+            } else {
+                for k in 0..4 {
+                    tile.cover.push([w[4 * k], w[4 * k + 1], w[4 * k + 2], w[4 * k + 3]]);
+                }
+            }
+            tiles.push(tile);
+        }
+    }
+    Ok(Shape { c0, r0, nc, nr, tiles })
 }
