@@ -1,0 +1,71 @@
+#![dialect(Rust)]
+// RFC 8259 JSON. Keeps object key order (Vec of pairs, insertion order, duplicates kept).
+// Errors: Fail from crate root convention; codes: 1 syntax, 2 depth limit, 3 type mismatch, 4 index/key missing.
+
+pub enum Value {
+    Null,
+    Bool(bool),
+    // number kept as source text (exact) plus f64 approximation
+    Num { text: String, f: f64 },
+    Str(String),
+    Arr(Vec<Value>),
+    Obj(Vec<(String, Value)>),
+}
+
+#[derive(Drop)]
+pub struct Fail { pub code: i32, pub msg: String }
+
+pub const MAX_DEPTH: usize = 512;
+
+// parse: whole input must be one value plus optional whitespace. Rejects trailing data, NaN, Inf, leading zeros.
+// Input is UTF-8 bytes; invalid UTF-8 or unpaired \u surrogate is a syntax error.
+// Contract: Ok(v) => encode(v) re-parses to an equal Value (round trip).
+// Contract: no panic for any input; depth > MAX_DEPTH => Err code 2.
+pub fn parse(b: &[u8]) -> Result<Value, Fail>
+    ensures { true }
+
+// write: compact output, object keys in stored order, strings escaped per RFC 8259.
+// Contract: write(parse(x)) parses back to same Value.
+pub fn write(v: &Value) -> Vec<u8>
+
+// write_pretty: 2-space indent, newline after each item, same key order.
+pub fn write_pretty(v: &Value) -> Vec<u8>
+
+// Kind tests.
+pub fn is_null(v: &Value) -> bool
+pub fn is_bool(v: &Value) -> bool
+pub fn is_num(v: &Value) -> bool
+pub fn is_str(v: &Value) -> bool
+pub fn is_arr(v: &Value) -> bool
+pub fn is_obj(v: &Value) -> bool
+
+// Accessors. Err code 3 on type mismatch.
+pub fn as_bool(v: &Value) -> Result<bool, Fail>
+pub fn as_str(v: &Value) -> Result<&str, Fail>
+// f64 from parsed text (correctly rounded). Err code 3 if not a number.
+pub fn as_f64(v: &Value) -> Result<f64, Fail>
+// exact integer: Err code 3 if not a number, or text has fraction/exponent, or out of range.
+pub fn as_u64(v: &Value) -> Result<u64, Fail>
+pub fn as_i64(v: &Value) -> Result<i64, Fail>
+
+// Length of array or object; Err code 3 otherwise.
+pub fn len(v: &Value) -> Result<usize, Fail>
+// Array index. Err code 4 if out of range, 3 if not array.
+pub fn index(v: &Value, i: usize) -> Result<&Value, Fail>
+// Object lookup by key (first match). Err code 4 if missing, 3 if not object.
+pub fn get(v: &Value, key: &str) -> Result<&Value, Fail>
+// Object lookup returning None when key missing. Err code 3 if not object.
+pub fn find(v: &Value, key: &str) -> Result<Option<&Value>, Fail>
+// Object keys in stored order. Err code 3 if not object.
+pub fn keys(v: &Value) -> Result<Vec<&str>, Fail>
+
+// Builders for the writer side.
+pub fn obj_new() -> Value
+pub fn obj_push(v: &mut Value, key: String, item: Value) -> Result<(), Fail>
+pub fn arr_new() -> Value
+pub fn arr_push(v: &mut Value, item: Value) -> Result<(), Fail>
+pub fn num_from_f64(x: f64) -> Result<Value, Fail>   // Err code 3 on NaN/Inf
+pub fn num_from_i64(x: i64) -> Value
+pub fn str_new(s: String) -> Value
+
+#[test] fn test_parse_placeholder() {}

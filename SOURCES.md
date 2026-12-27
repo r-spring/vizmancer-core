@@ -4,3 +4,4 @@ root|license text|GPL-3.0-or-later|/usr/share/common-licenses/GPL-3 (Debian), sh
 build|foreign link steps imports->cc image->link|rattle 3237c1496|rattle/compiler/backend/abi/ffi/README.md "Building"
 build|unproved build, std crate order|rattle 3237c1496|rattle/README.md "Building without proofs"
 build|compiler bootstrap stages|rattle 3237c1496|rattle/bootstrap/README.md
+json|JSON value model, parse, write, key-order object|RFC 8259|https://www.rfc-editor.org/rfc/rfc8259 sections 2-8
