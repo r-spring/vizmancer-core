@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Window functions.
 use super::{check_ch, fail, Fail, E_SHAPE};
+use std::f64::consts::PI;
 
 #[derive(Clone, Copy)]
 pub enum Window {
@@ -17,12 +18,45 @@ pub enum Window {
 pub fn window(kind: Window, n: usize, periodic: bool) -> Vec<f32>
     ensures { length result ≡ n }
 {
-    todo!()
+    let mut out: Vec<f32> = Vec::new();
+    // n==1: symmetric denominator would be 0
+    let den = if periodic || n < 2 { n } else { n - 1 };
+    let mut i: usize = 0;
+    while i < n {
+        let v = if n == 1 { 1.0 } else { coeff(kind, i as f64 / den as f64) };
+        out.push(v as f32);
+        i += 1;
+    }
+    out
+}
+
+/// window value at phase x in [0,1]; Harris 1978
+fn coeff(kind: Window, x: f64) -> f64 {
+    let t = 2.0 * PI * x;
+    match kind {
+        Window::Rect => 1.0,
+        Window::Hann => 0.5 - 0.5 * t.cos(),
+        Window::Hamming => 0.54 - 0.46 * t.cos(),
+        Window::Blackman => 0.42 - 0.5 * t.cos() + 0.08 * (2.0 * t).cos(),
+        Window::BlackmanHarris => {
+            0.35875 - 0.48829 * t.cos() + 0.14128 * (2.0 * t).cos() - 0.01168 * (3.0 * t).cos()
+        }
+    }
 }
 
 /// pcm[f*ch+c] *= w[f]; requires pcm.len()==w.len()*ch else Err(E_SHAPE), pcm untouched.
 pub fn apply_window(pcm: &mut [f32], ch: usize, w: &[f32]) -> Result<(), Fail>
     ensures { length pcm.new ≡ length pcm.old }
 {
-    todo!()
+    check_ch(pcm.len(), ch)?;
+    // divide: w.len()*ch could overflow
+    if pcm.len() / ch != w.len() {
+        return Err(fail(E_SHAPE, "window length != frame count"));
+    }
+    let mut i: usize = 0;
+    while i < pcm.len() {
+        pcm[i] *= w[i / ch];
+        i += 1;
+    }
+    Ok(())
 }
