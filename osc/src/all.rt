@@ -16,6 +16,7 @@ pub use pat::addr_match;
 // 3 E_TAG    unknown type tag
 // 4 E_FMT    bad padding, bad string (not NUL-terminated/UTF-8), bad bundle header
 // 5 E_LIMIT  size field exceeds input or i32 max
+#[derive(Debug)]
 pub struct Fail {
     pub code: i32,
     pub msg: String,

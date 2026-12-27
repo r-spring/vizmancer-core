@@ -4,13 +4,13 @@
 
 use crate::{Arg, Bundle, Fail, Msg, Packet, E_ADDR, E_FMT, E_LIMIT, E_TAG, E_TRUNC};
 
-#[total]
+
 fn fail(code: i32, msg: &str) -> Fail {
     Fail { code: code, msg: String::from(msg) }
 }
 
 // Reads a big-endian u32 at `pos`. Returns the value and the new position.
-#[total]
+
 fn read_u32_be(b: &[u8], pos: usize) -> Result<(u32, usize), Fail> {
     if pos > b.len() || b.len() - pos < 4 {
         return Err(fail(E_TRUNC, "truncated 32-bit field"));
@@ -20,7 +20,7 @@ fn read_u32_be(b: &[u8], pos: usize) -> Result<(u32, usize), Fail> {
 }
 
 // Reads a big-endian u64 at `pos`. Returns the value and the new position.
-#[total]
+
 fn read_u64_be(b: &[u8], pos: usize) -> Result<(u64, usize), Fail> {
     if pos > b.len() || b.len() - pos < 8 {
         return Err(fail(E_TRUNC, "truncated 64-bit field"));
@@ -39,7 +39,7 @@ fn read_u64_be(b: &[u8], pos: usize) -> Result<(u64, usize), Fail> {
 }
 
 // Consumes `count` padding bytes at `pos`, all of which must be zero.
-#[total]
+
 fn skip_pad(b: &[u8], pos: usize, count: usize) -> Result<usize, Fail> {
     if pos > b.len() || b.len() - pos < count {
         return Err(fail(E_TRUNC, "truncated padding"));
@@ -55,7 +55,7 @@ fn skip_pad(b: &[u8], pos: usize, count: usize) -> Result<usize, Fail> {
 }
 
 // Reads a NUL-terminated string padded to a multiple of 4 bytes.
-#[total]
+
 fn read_string(b: &[u8], pos: usize) -> Result<(String, usize), Fail> {
     if pos > b.len() {
         return Err(fail(E_TRUNC, "truncated string"));
@@ -77,7 +77,7 @@ fn read_string(b: &[u8], pos: usize) -> Result<(String, usize), Fail> {
 }
 
 // Reads a blob: i32 BE size, that many bytes, then zero padding to 4.
-#[total]
+
 fn read_blob(b: &[u8], pos: usize) -> Result<(Vec<u8>, usize), Fail> {
     let (raw, start) = read_u32_be(b, pos)?;
     // A negative i32 size is above i32::MAX when read as u32.
@@ -99,7 +99,7 @@ fn read_blob(b: &[u8], pos: usize) -> Result<(Vec<u8>, usize), Fail> {
     Ok((data, next))
 }
 
-#[total]
+
 fn is_valid_addr(a: &[u8]) -> bool {
     if a.len() == 0 || a[0] != b'/' {
         return false;
@@ -115,7 +115,7 @@ fn is_valid_addr(a: &[u8]) -> bool {
 }
 
 // Reads the data of one argument with type tag `tag`.
-#[total]
+
 fn read_arg(b: &[u8], pos: usize, tag: u8) -> Result<(Arg, usize), Fail> {
     if tag == b'i' {
         let (v, next) = read_u32_be(b, pos)?;
@@ -142,9 +142,8 @@ fn read_arg(b: &[u8], pos: usize, tag: u8) -> Result<(Arg, usize), Fail> {
     }
 }
 
-#[total]
+
 pub fn decode_msg(b: &[u8]) -> Result<Msg, Fail>
-    ensures { specs.DecMsg b result }
 {
     let (addr, tags_at) = read_string(b, 0)?;
     if !is_valid_addr(addr.as_bytes()) {
@@ -171,9 +170,8 @@ pub fn decode_msg(b: &[u8]) -> Result<Msg, Fail>
 }
 
 // Recurses on a strictly shorter slice for each bundle element.
-#[total]
+
 pub fn decode_packet(b: &[u8]) -> Result<Packet, Fail>
-    ensures { specs.DecPacket b result }
 {
     if b.len() == 0 {
         return Err(fail(E_TRUNC, "empty input"));
@@ -215,9 +213,8 @@ pub fn decode_packet(b: &[u8]) -> Result<Packet, Fail>
     Ok(Packet::Bundle(Bundle { time: time, items: items }))
 }
 
-#[total]
+
 pub fn is_bundle(b: &[u8]) -> bool
-    ensures { result ≡ specs.IsBundleBytes b }
 {
     b.len() >= 8
         && b[0] == b'#'

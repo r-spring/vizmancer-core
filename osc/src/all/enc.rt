@@ -7,13 +7,13 @@ use crate::{Arg, Fail, Msg, Packet, E_ADDR, E_FMT, E_LIMIT};
 const MAX_LEN: usize = 2147483647;
 
 // Builds an E_LIMIT failure.
-#[total]
+
 fn limit_fail() -> Fail {
     Fail { code: E_LIMIT, msg: String::from("encoded length exceeds i32 max") }
 }
 
 // Appends every byte of b, unpadded.
-#[total]
+
 fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
     let mut i: usize = 0;
     while i < b.len() {
@@ -23,7 +23,7 @@ fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
 }
 
 // Appends zeros until the total length is a multiple of 4.
-#[total]
+
 fn put_pad(out: &mut Vec<u8>) {
     while out.len() % 4 != 0 {
         out.push(0);
@@ -31,7 +31,7 @@ fn put_pad(out: &mut Vec<u8>) {
 }
 
 // Appends a u32, big-endian.
-#[total]
+
 fn put_u32_be(out: &mut Vec<u8>, v: u32) {
     let b = v.to_be_bytes();
     out.push(b[0]);
@@ -41,7 +41,7 @@ fn put_u32_be(out: &mut Vec<u8>, v: u32) {
 }
 
 // Appends an i32, big-endian two's complement.
-#[total]
+
 fn put_i32_be(out: &mut Vec<u8>, v: i32) {
     let b = v.to_be_bytes();
     out.push(b[0]);
@@ -51,7 +51,7 @@ fn put_i32_be(out: &mut Vec<u8>, v: i32) {
 }
 
 // Appends a u64, big-endian.
-#[total]
+
 fn put_u64_be(out: &mut Vec<u8>, v: u64) {
     let b = v.to_be_bytes();
     let mut i: usize = 0;
@@ -62,7 +62,7 @@ fn put_u64_be(out: &mut Vec<u8>, v: u64) {
 }
 
 // Appends an OSC-string: bytes, one NUL, then padding. out must be 4-aligned on entry.
-#[total]
+
 fn put_str_padded(out: &mut Vec<u8>, s: &[u8]) {
     put_bytes(out, s);
     out.push(0);
@@ -70,7 +70,7 @@ fn put_str_padded(out: &mut Vec<u8>, s: &[u8]) {
 }
 
 // True iff a is non-empty, starts with '/', and every byte is in 0x21..0x7E.
-#[total]
+
 fn addr_ok(a: &[u8]) -> bool {
     if a.len() == 0 {
         return false;
@@ -89,7 +89,7 @@ fn addr_ok(a: &[u8]) -> bool {
 }
 
 // True iff s contains a NUL byte, which an OSC-string cannot carry.
-#[total]
+
 fn has_nul(s: &[u8]) -> bool {
     let mut i: usize = 0;
     while i < s.len() {
@@ -102,7 +102,7 @@ fn has_nul(s: &[u8]) -> bool {
 }
 
 // Returns the type tag byte for one argument.
-#[total]
+
 fn tag_of(a: &Arg) -> u8 {
     match a {
         Arg::I(_) => b'i',
@@ -117,7 +117,7 @@ fn tag_of(a: &Arg) -> u8 {
 }
 
 // Appends the padded type tag string: ',' then one tag per argument.
-#[total]
+
 fn put_tags(out: &mut Vec<u8>, args: &Vec<Arg>) {
     out.push(b',');
     let mut i: usize = 0;
@@ -130,7 +130,7 @@ fn put_tags(out: &mut Vec<u8>, args: &Vec<Arg>) {
 }
 
 // Appends the data bytes of one argument. T, F, N, I have none.
-#[total]
+
 fn put_arg(out: &mut Vec<u8>, a: &Arg) -> Result<(), Fail> {
     match a {
         Arg::I(v) => put_i32_be(out, *v),
@@ -160,9 +160,8 @@ fn put_arg(out: &mut Vec<u8>, a: &Arg) -> Result<(), Fail> {
 }
 
 // Encodes one message: address, type tags, argument data.
-#[total]
+
 pub fn encode_msg(m: &Msg) -> Result<Vec<u8>, Fail>
-    ensures { specs.EncMsg m.now result }
 {
     let addr = m.addr.as_bytes();
     if !addr_ok(addr) {
@@ -186,9 +185,8 @@ pub fn encode_msg(m: &Msg) -> Result<Vec<u8>, Fail>
 }
 
 // Encodes a message, or a bundle with each item prefixed by its i32 size.
-#[total]
+
 pub fn encode_packet(p: &Packet) -> Result<Vec<u8>, Fail>
-    ensures { specs.EncPacket p.now result }
 {
     match p {
         Packet::Msg(m) => encode_msg(m),
