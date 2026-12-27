@@ -107,7 +107,7 @@ pub fn index(v: &Value, i: usize) -> Result<&Value, Fail> {
 }
 
 #[never_panics]
-pub fn get(v: &Value, key: &str) -> Result<&Value, Fail> {
+pub fn get<'a>(v: &'a Value, key: &str) -> Result<&'a Value, Fail> {
     match v {
         Value::Obj(kv) => {
             for (k, item) in kv {
@@ -122,7 +122,7 @@ pub fn get(v: &Value, key: &str) -> Result<&Value, Fail> {
 }
 
 #[never_panics]
-pub fn find(v: &Value, key: &str) -> Result<Option<&Value>, Fail> {
+pub fn find<'a>(v: &'a Value, key: &str) -> Result<Option<&'a Value>, Fail> {
     match v {
         Value::Obj(kv) => {
             for (k, item) in kv {
