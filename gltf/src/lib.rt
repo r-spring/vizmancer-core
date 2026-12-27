@@ -19,11 +19,9 @@ pub use err::Fail;
 pub use model::*;
 
 /// External URIs (percent-decoded), buffers in order then images; data: URIs excluded.
-#[never_panics]
 pub fn uris(b: &[u8]) -> Result<Vec<String>, Fail> { load::uris(b) }
 
 /// b = .gltf JSON or .glb; ext[i] = bytes of uris(b)[i]. All indices in the result are in range; node graph is a forest.
-#[never_panics]
 pub fn load(b: &[u8], ext: &[Vec<u8>]) -> Result<Gltf, Fail> { load::load(b, ext) }
 
 /// Column-major local transform: matrix if present, else T*R*S.

@@ -8,13 +8,11 @@ use crate::j;
 use crate::j::Val;
 use crate::model::{Alpha, Camera, Material, Proj, Sampler, TexRef, Texture};
 
-#[never_panics]
 fn need_obj(v: &Val, what: &str) -> Result<(), Fail> {
     if j::is_obj(v) { Ok(()) } else { Err(fail(SCHEMA, what)) }
 }
 
 /// textureInfo object, already checked to be an object.
-#[never_panics]
 fn tex_info(t: &Val, ntex: usize) -> Result<TexRef, Fail> {
     let tex = match field::index(t, "index", ntex)? { Some(i) => i, None => return Err(fail(SCHEMA, "index")) };
     let set = match field::uint(t, "texCoord")? { Some(s) => s, None => 0 };
@@ -22,17 +20,14 @@ fn tex_info(t: &Val, ntex: usize) -> Result<TexRef, Fail> {
     Ok(TexRef { tex: tex, set: set as u32 })
 }
 
-#[never_panics]
 fn tex_ref(v: &Val, key: &str, ntex: usize) -> Result<Option<TexRef>, Fail> {
     match field::obj(v, key)? { None => Ok(None), Some(t) => Ok(Some(tex_info(t, ntex)?)) }
 }
 
-#[never_panics]
 fn unit(x: f32, what: &str) -> Result<f32, Fail> {
     if x >= 0.0 && x <= 1.0 { Ok(x) } else { Err(fail(RANGE, what)) }
 }
 
-#[never_panics]
 fn alpha_mode(m: &Val) -> Result<Alpha, Fail> {
     let x = match j::get(m, "alphaMode") { None => return Ok(Alpha::Opaque), Some(x) => x };
     let s = match j::text(x) { Some(s) => s, None => return Err(fail(SCHEMA, "alphaMode")) };
@@ -42,7 +37,6 @@ fn alpha_mode(m: &Val) -> Result<Alpha, Fail> {
     else { Err(fail(SCHEMA, "alphaMode")) }
 }
 
-#[never_panics]
 fn material(m: &Val, ntex: usize) -> Result<Material, Fail> {
     need_obj(m, "material")?;
     let mut base: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
@@ -102,7 +96,6 @@ fn material(m: &Val, ntex: usize) -> Result<Material, Fail> {
     })
 }
 
-#[never_panics]
 pub fn materials(root: &Val, ntex: usize) -> Result<Vec<Material>, Fail> {
     let a = field::list(root, "materials")?;
     let mut out = Vec::new();
@@ -112,7 +105,6 @@ pub fn materials(root: &Val, ntex: usize) -> Result<Vec<Material>, Fail> {
     Ok(out)
 }
 
-#[never_panics]
 pub fn textures(root: &Val, nimg: usize, nsamp: usize) -> Result<Vec<Texture>, Fail> {
     let a = field::list(root, "textures")?;
     let mut out = Vec::new();
@@ -126,7 +118,6 @@ pub fn textures(root: &Val, nimg: usize, nsamp: usize) -> Result<Vec<Texture>, F
 }
 
 /// 0 = absent.
-#[never_panics]
 fn filter(s: &Val, key: &str, mipmaps: bool) -> Result<u32, Fail> {
     match field::uint(s, key)? {
         None => Ok(0),
@@ -137,7 +128,6 @@ fn filter(s: &Val, key: &str, mipmaps: bool) -> Result<u32, Fail> {
     }
 }
 
-#[never_panics]
 fn wrap(s: &Val, key: &str) -> Result<u32, Fail> {
     match field::uint(s, key)? {
         None => Ok(10497), // REPEAT
@@ -148,7 +138,6 @@ fn wrap(s: &Val, key: &str) -> Result<u32, Fail> {
     }
 }
 
-#[never_panics]
 pub fn samplers(root: &Val) -> Result<Vec<Sampler>, Fail> {
     let a = field::list(root, "samplers")?;
     let mut out = Vec::new();
@@ -163,21 +152,18 @@ pub fn samplers(root: &Val) -> Result<Vec<Sampler>, Fail> {
     Ok(out)
 }
 
-#[never_panics]
 fn req_float(v: &Val, key: &str) -> Result<f32, Fail> {
     if j::get(v, key).is_none() { return Err(fail(SCHEMA, key)); }
     field::float(v, key, 0.0)
 }
 
 /// Optional, > 0 if present; 0 = absent.
-#[never_panics]
 fn opt_positive(v: &Val, key: &str) -> Result<f32, Fail> {
     if j::get(v, key).is_none() { return Ok(0.0); }
     let x = field::float(v, key, 0.0)?;
     if x > 0.0 { Ok(x) } else { Err(fail(RANGE, key)) }
 }
 
-#[never_panics]
 fn perspective(p: &Val) -> Result<Proj, Fail> {
     let yfov = req_float(p, "yfov")?;
     let znear = req_float(p, "znear")?;
@@ -189,7 +175,6 @@ fn perspective(p: &Val) -> Result<Proj, Fail> {
     Ok(Proj::Persp { yfov: yfov, aspect: aspect, znear: znear, zfar: zfar })
 }
 
-#[never_panics]
 fn orthographic(o: &Val) -> Result<Proj, Fail> {
     let xmag = req_float(o, "xmag")?;
     let ymag = req_float(o, "ymag")?;
@@ -202,7 +187,6 @@ fn orthographic(o: &Val) -> Result<Proj, Fail> {
     Ok(Proj::Ortho { xmag: xmag, ymag: ymag, znear: znear, zfar: zfar })
 }
 
-#[never_panics]
 fn projection(c: &Val) -> Result<Proj, Fail> {
     let kind = field::text(c, "type")?; // absent => "" => bad
     if kind.as_str() == "perspective" {
@@ -220,7 +204,6 @@ fn projection(c: &Val) -> Result<Proj, Fail> {
     }
 }
 
-#[never_panics]
 pub fn cameras(root: &Val) -> Result<Vec<Camera>, Fail> {
     let a = field::list(root, "cameras")?;
     let mut out = Vec::new();

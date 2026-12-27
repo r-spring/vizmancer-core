@@ -1,0 +1,15 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.gltf.crate.given use b64-decode-given, uri-percent_decode-given
+from RattleGenerated.Prelude use length, ℕ, ◌*◌, ◌≤◌
+
+abbrev pub b64-decode {𝓁} : b64-decode-given {𝓁, _}
+b64-decode = record {
+  loop-i = λ now. (length now.out ≤ now.i) × (now.i ≤ length now.s.now);
+}
+
+abbrev pub uri-percent_decode {𝓁} : uri-percent_decode-given {𝓁, _}
+uri-percent_decode = record {
+  loop-i = λ now. (length now.out ≤ now.i) × (now.i ≤ length now.s.now);
+}

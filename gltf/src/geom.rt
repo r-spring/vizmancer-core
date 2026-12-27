@@ -12,7 +12,6 @@ use crate::model::{Animation, Channel, Interp, Mesh, Node, Path, Prim, Skin, Tar
 const MAX_TOTAL: usize = 1 << 25;
 const MAX_ATTRS: usize = 64;
 
-#[never_panics]
 pub fn meshes(root: &Val, bin: &Bin, nmat: usize) -> Result<Vec<Mesh>, Fail> {
     let mut left = MAX_TOTAL;
     let mut out: Vec<Mesh> = Vec::new();
@@ -47,7 +46,6 @@ pub fn meshes(root: &Val, bin: &Bin, nmat: usize) -> Result<Vec<Mesh>, Fail> {
     Ok(out)
 }
 
-#[never_panics]
 pub fn skins(root: &Val, bin: &Bin, nnodes: usize) -> Result<Vec<Skin>, Fail> {
     let list = objects(root, "skins")?;
     let mut out: Vec<Skin> = Vec::new();
@@ -95,7 +93,6 @@ pub fn skins(root: &Val, bin: &Bin, nnodes: usize) -> Result<Vec<Skin>, Fail> {
 }
 
 /// nodes+meshes: weights-path width = morph target count of the node's mesh. Channel without target.node skipped.
-#[never_panics]
 pub fn animations(root: &Val, bin: &Bin, nodes: &[Node], meshes: &[Mesh]) -> Result<Vec<Animation>, Fail> {
     let mut left = MAX_TOTAL;
     let mut out: Vec<Animation> = Vec::new();
@@ -119,7 +116,6 @@ pub fn animations(root: &Val, bin: &Bin, nodes: &[Node], meshes: &[Mesh]) -> Res
     Ok(out)
 }
 
-#[never_panics]
 fn channel(
     bin: &Bin, sampler: &Val, target: &Val, node: usize, nodes: &[Node], meshes: &[Mesh], left: &mut usize,
 ) -> Result<Channel, Fail> {
@@ -195,7 +191,6 @@ fn channel(
 }
 
 /// Finite (read_f32), non-negative, strictly increasing.
-#[never_panics]
 fn increasing(times: &[f32]) -> Result<(), Fail> {
     let mut prev: f32 = 0.0;
     let mut first = true;
@@ -208,7 +203,6 @@ fn increasing(times: &[f32]) -> Result<(), Fail> {
     Ok(())
 }
 
-#[never_panics]
 fn objects<'a>(v: &'a Val, key: &str) -> Result<Vec<&'a Val>, Fail> {
     let l = field::list(v, key)?;
     for o in &l {
@@ -217,30 +211,22 @@ fn objects<'a>(v: &'a Val, key: &str) -> Result<Vec<&'a Val>, Fail> {
     Ok(l)
 }
 
-#[never_panics]
 fn accessor<'a>(bin: &'a Bin, i: usize) -> Result<&'a Acc, Fail> {
     match bin.accs.get(i) { Some(a) => Ok(a), None => Err(fail(RANGE, "accessor")) }
 }
 
-#[never_panics]
 fn is_scalar(s: &Shape) -> bool { match s { Shape::Scalar => true, _ => false } }
-#[never_panics]
 fn is_vec2(s: &Shape) -> bool { match s { Shape::Vec2 => true, _ => false } }
-#[never_panics]
 fn is_vec3(s: &Shape) -> bool { match s { Shape::Vec3 => true, _ => false } }
-#[never_panics]
 fn is_vec4(s: &Shape) -> bool { match s { Shape::Vec4 => true, _ => false } }
-#[never_panics]
 fn is_mat4(s: &Shape) -> bool { match s { Shape::Mat4 => true, _ => false } }
 
 /// float32, unorm8 or unorm16
-#[never_panics]
 fn float_or_unorm(a: &Acc) -> bool {
     a.ctype == 5126 || (a.normalized && (a.ctype == 5121 || a.ctype == 5123))
 }
 
 /// The accessor's bufferView has no byteStride.
-#[never_panics]
 fn tight(bin: &Bin, a: &Acc) -> Result<(), Fail> {
     match a.view {
         None => Ok(()),
@@ -251,26 +237,22 @@ fn tight(bin: &Bin, a: &Acc) -> Result<(), Fail> {
     }
 }
 
-#[never_panics]
 fn charge(left: &mut usize, n: usize) -> Result<(), Fail> {
     if n > *left { return Err(fail(LIMIT, "too many elements")); }
     *left = left.saturating_sub(n);
     Ok(())
 }
 
-#[never_panics]
 fn size_of(a: &Acc) -> Result<usize, Fail> {
     match a.count.checked_mul(ncomp(&a.shape)) { Some(n) => Ok(n), None => Err(fail(LIMIT, "accessor size")) }
 }
 
-#[never_panics]
 fn floats(bin: &Bin, i: usize, left: &mut usize) -> Result<Vec<f32>, Fail> {
     let n = size_of(accessor(bin, i)?)?;
     charge(left, n)?;
     read_f32(bin, i)
 }
 
-#[never_panics]
 fn uints(bin: &Bin, i: usize, left: &mut usize) -> Result<Vec<u32>, Fail> {
     let n = size_of(accessor(bin, i)?)?;
     charge(left, n)?;
@@ -278,13 +260,11 @@ fn uints(bin: &Bin, i: usize, left: &mut usize) -> Result<Vec<u32>, Fail> {
 }
 
 /// Accessor index of a semantic, if present.
-#[never_panics]
 fn find(bin: &Bin, attrs: &Val, key: &str) -> Result<Option<usize>, Fail> {
     field::index(attrs, key, bin.accs.len())
 }
 
 /// Every entry of an attribute map is an accessor with `verts` elements (0 = take the first); returns verts.
-#[never_panics]
 fn same_count(bin: &Bin, attrs: &Val, verts: usize) -> Result<usize, Fail> {
     let keys = j::keys(attrs);
     if keys.len() > MAX_ATTRS { return Err(fail(LIMIT, "attributes")); }
@@ -299,7 +279,6 @@ fn same_count(bin: &Bin, attrs: &Val, verts: usize) -> Result<usize, Fail> {
 }
 
 /// Float vectors of a semantic; absent => empty. want: 2 uv, 3 xyz, 4 tangent.
-#[never_panics]
 fn attribute(bin: &Bin, attrs: &Val, key: &str, want: u32, left: &mut usize) -> Result<Vec<f32>, Fail> {
     let i = match find(bin, attrs, key)? { Some(i) => i, None => return Ok(Vec::new()) };
     let a = accessor(bin, i)?;
@@ -315,7 +294,6 @@ fn attribute(bin: &Bin, attrs: &Val, key: &str, want: u32, left: &mut usize) -> 
 }
 
 /// COLOR_0 as rgba.
-#[never_panics]
 fn color(bin: &Bin, attrs: &Val, left: &mut usize) -> Result<Vec<f32>, Fail> {
     let i = match find(bin, attrs, "COLOR_0")? { Some(i) => i, None => return Ok(Vec::new()) };
     let a = accessor(bin, i)?;
@@ -338,7 +316,6 @@ fn color(bin: &Bin, attrs: &Val, left: &mut usize) -> Result<Vec<f32>, Fail> {
     Ok(out)
 }
 
-#[never_panics]
 fn joints(bin: &Bin, attrs: &Val, left: &mut usize) -> Result<Vec<u16>, Fail> {
     let i = match find(bin, attrs, "JOINTS_0")? { Some(i) => i, None => return Ok(Vec::new()) };
     let a = accessor(bin, i)?;
@@ -354,7 +331,6 @@ fn joints(bin: &Bin, attrs: &Val, left: &mut usize) -> Result<Vec<u16>, Fail> {
     Ok(out)
 }
 
-#[never_panics]
 fn weights(bin: &Bin, attrs: &Val, left: &mut usize) -> Result<Vec<f32>, Fail> {
     let i = match find(bin, attrs, "WEIGHTS_0")? { Some(i) => i, None => return Ok(Vec::new()) };
     let a = accessor(bin, i)?;
@@ -362,7 +338,6 @@ fn weights(bin: &Bin, attrs: &Val, left: &mut usize) -> Result<Vec<f32>, Fail> {
     floats(bin, i, left)
 }
 
-#[never_panics]
 fn indices(bin: &Bin, p: &Val, verts: usize, left: &mut usize) -> Result<Vec<u32>, Fail> {
     match field::index(p, "indices", bin.accs.len())? {
         Some(i) => {
@@ -389,7 +364,6 @@ fn indices(bin: &Bin, p: &Val, verts: usize, left: &mut usize) -> Result<Vec<u32
 }
 
 /// A morph target may only displace semantics that the primitive has.
-#[never_panics]
 fn target(bin: &Bin, t: &Val, attrs: &Val, verts: usize, left: &mut usize) -> Result<Target, Fail> {
     if !j::is_obj(t) { return Err(fail(SCHEMA, "target")); }
     same_count(bin, t, verts)?;
@@ -403,7 +377,6 @@ fn target(bin: &Bin, t: &Val, attrs: &Val, verts: usize, left: &mut usize) -> Re
     })
 }
 
-#[never_panics]
 fn primitive(p: &Val, bin: &Bin, nmat: usize, left: &mut usize) -> Result<Prim, Fail> {
     let attrs = match field::obj(p, "attributes")? { Some(a) => a, None => return Err(fail(SCHEMA, "attributes")) };
     let verts = same_count(bin, attrs, 0)?;

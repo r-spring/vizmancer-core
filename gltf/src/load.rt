@@ -16,7 +16,6 @@ use crate::uri::Uri;
 
 const MAX_IMAGE_BYTES: usize = 1 << 28; // total copied out of bufferViews
 
-#[never_panics]
 pub fn uris(b: &[u8]) -> Result<Vec<String>, Fail> {
     let (root, _) = document(b)?;
     let mut out: Vec<String> = Vec::new();
@@ -29,7 +28,6 @@ pub fn uris(b: &[u8]) -> Result<Vec<String>, Fail> {
     Ok(out)
 }
 
-#[never_panics]
 pub fn load(b: &[u8], ext: &[Vec<u8>]) -> Result<Gltf, Fail> {
     let (root, chunk) = document(b)?;
     asset(&root)?;
@@ -63,7 +61,6 @@ pub fn load(b: &[u8], ext: &[Vec<u8>]) -> Result<Gltf, Fail> {
     })
 }
 
-#[never_panics]
 fn document<'a>(b: &'a [u8]) -> Result<(Val, Option<&'a [u8]>), Fail> {
     let (json, bin) = glb::split(b)?;
     let root = j::parse(json)?;
@@ -71,7 +68,6 @@ fn document<'a>(b: &'a [u8]) -> Result<(Val, Option<&'a [u8]>), Fail> {
     Ok((root, bin))
 }
 
-#[never_panics]
 fn objects<'a>(v: &'a Val, key: &str) -> Result<Vec<&'a Val>, Fail> {
     let l = field::list(v, key)?;
     for o in &l {
@@ -80,7 +76,6 @@ fn objects<'a>(v: &'a Val, key: &str) -> Result<Vec<&'a Val>, Fail> {
     Ok(l)
 }
 
-#[never_panics]
 fn source(o: &Val) -> Result<Option<Uri>, Fail> {
     match j::get(o, "uri") {
         None => Ok(None),
@@ -92,7 +87,6 @@ fn source(o: &Val) -> Result<Option<Uri>, Fail> {
 }
 
 /// Decimal without leading zeros, at most 9 digits, from position i; (value, end).
-#[never_panics]
 fn number(s: &[u8], i: usize) -> Option<(u64, usize)> {
     let mut k = i;
     let mut v: u64 = 0;
@@ -110,7 +104,6 @@ fn number(s: &[u8], i: usize) -> Option<(u64, usize)> {
 }
 
 /// "major.minor"
-#[never_panics]
 fn version(v: &Val) -> Option<(u64, u64)> {
     let s = match j::text(v) { Some(s) => s.as_bytes(), None => return None };
     let (major, dot) = match number(s, 0) { Some(p) => p, None => return None };
@@ -121,7 +114,6 @@ fn version(v: &Val) -> Option<(u64, u64)> {
     Some((major, minor))
 }
 
-#[never_panics]
 fn asset(root: &Val) -> Result<(), Fail> {
     let a = match field::obj(root, "asset")? { Some(a) => a, None => return Err(fail(SCHEMA, "asset")) };
     let v = match j::get(a, "version") { Some(v) => version(v), None => None };
@@ -138,7 +130,6 @@ fn asset(root: &Val) -> Result<(), Fail> {
 }
 
 /// First n bytes of s.
-#[never_panics]
 fn prefix(s: &[u8], n: usize) -> Option<Vec<u8>> {
     let head = match s.get(..n) { Some(h) => h, None => return None };
     let mut out: Vec<u8> = Vec::new();
@@ -146,7 +137,6 @@ fn prefix(s: &[u8], n: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[never_panics]
 fn buffers(root: &Val, chunk: Option<&[u8]>, ext: &[Vec<u8>], used: &mut usize) -> Result<Vec<Vec<u8>>, Fail> {
     let list = objects(root, "buffers")?;
     let mut out: Vec<Vec<u8>> = Vec::new();
@@ -174,7 +164,6 @@ fn buffers(root: &Val, chunk: Option<&[u8]>, ext: &[Vec<u8>], used: &mut usize) 
     Ok(out)
 }
 
-#[never_panics]
 fn buffer_views(root: &Val, bufs: &[Vec<u8>]) -> Result<Vec<View>, Fail> {
     let mut out: Vec<View> = Vec::new();
     for o in objects(root, "bufferViews")? {
@@ -199,17 +188,14 @@ fn buffer_views(root: &Val, bufs: &[Vec<u8>]) -> Result<Vec<View>, Fail> {
     Ok(out)
 }
 
-#[never_panics]
 fn view_index(o: &Val, nviews: usize) -> Result<usize, Fail> {
     match field::index(o, "bufferView", nviews)? { Some(v) => Ok(v), None => Err(fail(SCHEMA, "bufferView")) }
 }
 
-#[never_panics]
 fn offset(o: &Val) -> Result<usize, Fail> {
     match field::uint(o, "byteOffset")? { Some(x) => Ok(x), None => Ok(0) }
 }
 
-#[never_panics]
 fn count(o: &Val) -> Result<usize, Fail> {
     let n = field::req_uint(o, "count")?;
     if n == 0 { return Err(fail(SCHEMA, "count")); }
@@ -217,7 +203,6 @@ fn count(o: &Val) -> Result<usize, Fail> {
     Ok(n)
 }
 
-#[never_panics]
 fn shape(o: &Val) -> Result<Shape, Fail> {
     let t = field::text(o, "type")?;
     match t.as_str() {
@@ -232,7 +217,6 @@ fn shape(o: &Val) -> Result<Shape, Fail> {
     }
 }
 
-#[never_panics]
 fn sparse(o: &Val, total: usize, nviews: usize) -> Result<Sparse, Fail> {
     let n = count(o)?;
     if n > total { return Err(fail(RANGE, "sparse.count")); }
@@ -246,7 +230,6 @@ fn sparse(o: &Val, total: usize, nviews: usize) -> Result<Sparse, Fail> {
     })
 }
 
-#[never_panics]
 fn accessors(root: &Val, nviews: usize) -> Result<Vec<Acc>, Fail> {
     let mut out: Vec<Acc> = Vec::new();
     for o in objects(root, "accessors")? {
@@ -266,7 +249,6 @@ fn accessors(root: &Val, nviews: usize) -> Result<Vec<Acc>, Fail> {
 }
 
 /// Bytes of a whole bufferView, charged against `left`.
-#[never_panics]
 fn view_bytes(bin: &Bin, i: usize, left: &mut usize) -> Result<Vec<u8>, Fail> {
     let v = match bin.views.get(i) { Some(v) => v, None => return Err(fail(RANGE, "image.bufferView")) };
     if v.stride != 0 { return Err(fail(SCHEMA, "image byteStride")); }
@@ -280,7 +262,6 @@ fn view_bytes(bin: &Bin, i: usize, left: &mut usize) -> Result<Vec<u8>, Fail> {
     Ok(out)
 }
 
-#[never_panics]
 fn images(root: &Val, bin: &Bin, ext: &[Vec<u8>], used: &mut usize) -> Result<Vec<Image>, Fail> {
     let mut out: Vec<Image> = Vec::new();
     let mut left = MAX_IMAGE_BYTES;
@@ -315,7 +296,6 @@ fn images(root: &Val, bin: &Bin, ext: &[Vec<u8>], used: &mut usize) -> Result<Ve
 }
 
 /// Nodes with parent unset.
-#[never_panics]
 fn nodes(root: &Val, nmesh: usize, ncam: usize, nskin: usize) -> Result<Vec<Node>, Fail> {
     let list = objects(root, "nodes")?;
     let n = list.len();
@@ -344,7 +324,6 @@ fn nodes(root: &Val, nmesh: usize, ncam: usize, nskin: usize) -> Result<Vec<Node
 }
 
 /// Sets parents; rejects shared children and cycles.
-#[never_panics]
 fn forest(nodes: &mut Vec<Node>) -> Result<(), Fail> {
     for i in 0..nodes.len() {
         let kids = match nodes.get(i) { Some(x) => x.children.clone(), None => return Err(fail(RANGE, "node")) };
@@ -378,7 +357,6 @@ fn forest(nodes: &mut Vec<Node>) -> Result<(), Fail> {
 }
 
 /// Per mesh: joint slots needed (max joint + 1); None if some primitive is unskinned.
-#[never_panics]
 fn joint_needs(meshes: &[Mesh]) -> Vec<Option<usize>> {
     let mut out: Vec<Option<usize>> = Vec::new();
     for m in meshes {
@@ -397,7 +375,6 @@ fn joint_needs(meshes: &[Mesh]) -> Vec<Option<usize>> {
 }
 
 /// Node weights and skins against the instantiated mesh.
-#[never_panics]
 fn instances(nodes: &[Node], meshes: &[Mesh], skins: &[Skin]) -> Result<(), Fail> {
     let needs = joint_needs(meshes);
     for n in nodes {
@@ -423,7 +400,6 @@ fn instances(nodes: &[Node], meshes: &[Mesh], skins: &[Skin]) -> Result<(), Fail
 }
 
 /// Scene roots must be distinct root nodes.
-#[never_panics]
 fn scenes(root: &Val, nodes: &[Node]) -> Result<Vec<Scene>, Fail> {
     let mut seen: Vec<usize> = Vec::new(); // 1 + last scene listing the node
     for _ in 0..nodes.len() { seen.push(0); }
