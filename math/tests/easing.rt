@@ -1,0 +1,94 @@
+// Tests of math::easing. UNCHECKED: no compiler available; never run.
+
+use math::easing::{Ease, apply, clamp01, lerp_eased, parse};
+
+const ALL: [Ease; 24] = [
+    Ease::Linear,
+    Ease::InQuad, Ease::OutQuad, Ease::InOutQuad,
+    Ease::InCubic, Ease::OutCubic, Ease::InOutCubic,
+    Ease::InSine, Ease::OutSine, Ease::InOutSine,
+    Ease::InExpo, Ease::OutExpo, Ease::InOutExpo,
+    Ease::InCirc, Ease::OutCirc, Ease::InOutCirc,
+    Ease::InBack, Ease::OutBack, Ease::InOutBack,
+    Ease::InElastic, Ease::OutElastic,
+    Ease::InBounce, Ease::OutBounce, Ease::InOutBounce,
+];
+
+// Literals, so that the tests need no float arithmetic.
+const GRID: [f32; 21] = [
+    0.0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5,
+    0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.0,
+];
+
+#[test]
+fn every_curve_has_exact_ends() {
+    for e in ALL {
+        assert!(apply(e, 0.0) == 0.0);
+        assert!(apply(e, 1.0) == 1.0);
+    }
+}
+
+#[test]
+fn every_curve_clamps() {
+    for e in ALL {
+        assert!(apply(e, -2.5) == 0.0);
+        assert!(apply(e, 7.0) == 1.0);
+        assert!(apply(e, f32::NEG_INFINITY) == 0.0);
+        assert!(apply(e, f32::INFINITY) == 1.0);
+        assert!(apply(e, f32::NAN) == 0.0);
+    }
+}
+
+#[test]
+fn clamp_values() {
+    assert!(clamp01(-1.0) == 0.0);
+    assert!(clamp01(0.25) == 0.25);
+    assert!(clamp01(2.0) == 1.0);
+    assert!(clamp01(f32::NAN) == 0.0);
+}
+
+#[test]
+fn known_values() {
+    assert!(apply(Ease::Linear, 0.25) == 0.25);
+    assert!(apply(Ease::InQuad, 0.5) == 0.25);
+    assert!(apply(Ease::OutQuad, 0.5) == 0.75);
+    assert!(apply(Ease::OutBounce, 0.5) == 0.765625);
+    assert!(apply(Ease::InBack, 0.25) < 0.0);
+    assert!(apply(Ease::OutBack, 0.75) > 1.0);
+}
+
+#[test]
+fn out_curves_never_fall() {
+    for e in [Ease::OutQuad, Ease::OutCubic, Ease::OutSine] {
+        let mut previous: f32 = 0.0;
+        for t in GRID {
+            let value = apply(e, t);
+            assert!(value >= previous);
+            previous = value;
+        }
+    }
+}
+
+#[test]
+fn lerp_between_ends() {
+    assert!(lerp_eased(2.0, 6.0, Ease::Linear, 0.5) == 4.0);
+    assert!(lerp_eased(2.0, 6.0, Ease::InQuad, 0.5) == 3.0);
+    assert!(lerp_eased(2.0, 6.0, Ease::OutBounce, 0.0) == 2.0);
+    assert!(lerp_eased(2.0, 6.0, Ease::OutBounce, 1.0) == 6.0);
+}
+
+#[test]
+fn parse_known_name() {
+    match parse("OutBounce") {
+        Ok(Ease::OutBounce) => {}
+        _ => panic!(),
+    }
+}
+
+#[test]
+fn parse_is_case_sensitive() {
+    match parse("outbounce") {
+        Err(fail) => assert!(fail.code == 8),
+        Ok(_) => panic!(),
+    }
+}

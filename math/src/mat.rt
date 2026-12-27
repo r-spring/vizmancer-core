@@ -1,0 +1,329 @@
+// 4x4 f32 matrices (textbook linear algebra).
+// UNCHECKED: no compiler available; nothing here has been built or proved.
+// PROOF OPEN: every `ensures`, `#[total]` and constant-index goal below. proofs/ holds no answers or
+// default tactic yet.
+// Storage is column-major: element (row r, column c) is m[c * 4 + r]. Vectors are columns, so
+// `a.mul(b)` applies `b` first. Rotations are right-handed and angles are in radians.
+// Dialect(Rust): f32 arithmetic may produce NaN/inf and never panics. Clauses compare a plain
+// result with the IEEE 754 binary32 operation up to NaN bits (`canonicalize`).
+#![dialect(Rust)]
+
+ghost { from RattleIeee.Arithmetic use add as fadd, mul as fmul };
+ghost { from RattleIeee.Bits use of_bits };
+ghost { from RattleIeee.Compare use le };
+ghost { from RattleIeee.Float use binary32, canonicalize };
+ghost { from native.List use get_elem?, get_or };
+
+use crate::Fail;
+use crate::vec::{V3, V4};
+
+#[derive(Clone, Copy)]
+pub struct M4 {
+    pub m: [f32; 16],
+}
+
+/// Row r of `a` times column c of `b`. Callers pass r < 4 and c < 4.
+#[total]
+fn cell(a: [f32; 16], b: [f32; 16], r: usize, c: usize) -> f32
+    requires { r < 4 × c < 4 }
+    ensures value { canonicalize result ≡ fadd binary32 (fadd binary32 (fadd binary32 (fmul binary32 (get_or a r (of_bits binary32 0)) (get_or b (c * 4) (of_bits binary32 0))) (fmul binary32 (get_or a (4 + r) (of_bits binary32 0)) (get_or b (c * 4 + 1) (of_bits binary32 0)))) (fmul binary32 (get_or a (8 + r) (of_bits binary32 0)) (get_or b (c * 4 + 2) (of_bits binary32 0)))) (fmul binary32 (get_or a (12 + r) (of_bits binary32 0)) (get_or b (c * 4 + 3) (of_bits binary32 0))) }
+{
+    a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3]
+}
+
+#[total]
+pub fn identity() -> M4
+    ensures entries { (r c : ℕ) → r < 4 → c < 4 → get_elem? result.m (c * 4 + r) ≡ Some (of_bits binary32 (cond (eqb r c) 1065353216 0)) }
+{
+    M4 {
+        m: [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+/// Matrix taking a point p to p + v.
+#[total]
+pub fn translate(v: V3) -> M4
+    ensures offset_x { get_elem? result.m 12 ≡ Some v.x }
+    ensures offset_y { get_elem? result.m 13 ≡ Some v.y }
+    ensures offset_z { get_elem? result.m 14 ≡ Some v.z }
+{
+    M4 {
+        m: [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            v.x, v.y, v.z, 1.0,
+        ],
+    }
+}
+
+/// Matrix multiplying each axis by the matching component of v.
+#[total]
+pub fn scale(v: V3) -> M4
+    ensures diag_x { get_elem? result.m 0 ≡ Some v.x }
+    ensures diag_y { get_elem? result.m 5 ≡ Some v.y }
+    ensures diag_z { get_elem? result.m 10 ≡ Some v.z }
+{
+    M4 {
+        m: [
+            v.x, 0.0, 0.0, 0.0,
+            0.0, v.y, 0.0, 0.0,
+            0.0, 0.0, v.z, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+/// Right-handed rotation about +x: +y turns towards +z.
+pub fn rotate_x(rad: f32) -> M4 {
+    let (s, c) = rad.sin_cos();
+    M4 {
+        m: [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, c, s, 0.0,
+            0.0, -s, c, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+/// Right-handed rotation about +y: +z turns towards +x.
+pub fn rotate_y(rad: f32) -> M4 {
+    let (s, c) = rad.sin_cos();
+    M4 {
+        m: [
+            c, 0.0, -s, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            s, 0.0, c, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+/// Right-handed rotation about +z: +x turns towards +y.
+pub fn rotate_z(rad: f32) -> M4 {
+    let (s, c) = rad.sin_cos();
+    M4 {
+        m: [
+            c, s, 0.0, 0.0,
+            -s, c, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+/// OpenGL convention: right-handed view space looking down -z, clip depth in [-1, 1].
+/// `fovy` is the full vertical angle in radians; `aspect` is width / height.
+/// Err code 2 if fovy <= 0, aspect <= 0, near <= 0, far <= near, or an argument is NaN or infinite.
+/// A `fovy` of pi or more is not rejected and gives a matrix with no useful meaning.
+pub fn perspective(fovy: f32, aspect: f32, near: f32, far: f32) -> Result<M4, Fail>
+    ensures bad_fovy { le fovy (of_bits binary32 0) ≡ true → (e : _) × (result ≡ Err e × e.code ≡ pos 2) }
+    ensures bad_aspect { le aspect (of_bits binary32 0) ≡ true → (e : _) × (result ≡ Err e × e.code ≡ pos 2) }
+    ensures bad_near { le near (of_bits binary32 0) ≡ true → (e : _) × (result ≡ Err e × e.code ≡ pos 2) }
+    ensures bad_far { le far near ≡ true → (e : _) × (result ≡ Err e × e.code ≡ pos 2) }
+    ensures err_code { (e : _) → result ≡ Err e → e.code ≡ pos 2 }
+{
+    let positive = fovy > 0.0 && aspect > 0.0 && near > 0.0 && far > near;
+    if !positive || !fovy.is_finite() || !aspect.is_finite() || !far.is_finite() {
+        return Err(Fail { code: 2, msg: String::from("perspective: bad argument") });
+    }
+    let (s, c) = (fovy * 0.5).sin_cos();
+    let f = c / s;
+    let depth = near - far;
+    Ok(M4 {
+        m: [
+            f / aspect, 0.0, 0.0, 0.0,
+            0.0, f, 0.0, 0.0,
+            0.0, 0.0, (far + near) / depth, -1.0,
+            0.0, 0.0, 2.0 * far * near / depth, 0.0,
+        ],
+    })
+}
+
+/// v at length 1, or None if its computed length is zero or not finite.
+fn unit(v: V3) -> Option<V3> {
+    let len = v.length();
+    if len > 0.0 && len.is_finite() {
+        Some(v.scale(1.0 / len))
+    } else {
+        None
+    }
+}
+
+fn degenerate_view() -> Fail
+    ensures code { result.code ≡ pos 3 }
+{
+    Fail { code: 3, msg: String::from("look_at: degenerate view") }
+}
+
+/// Right-handed view matrix: `eye` goes to the origin and `center` onto the -z axis.
+/// Err code 3 if eye == center, if `up` is zero or (sine of the angle at most 1e-6) parallel to the view
+/// direction, or if a length is not finite.
+pub fn look_at(eye: V3, center: V3, up: V3) -> Result<M4, Fail>
+    ensures err_code { (e : _) → result ≡ Err e → e.code ≡ pos 3 }
+{
+    let f = match unit(center.sub(eye)) {
+        Some(f) => f,
+        None => return Err(degenerate_view()),
+    };
+    let up = match unit(up) {
+        Some(u) => u,
+        None => return Err(degenerate_view()),
+    };
+    let side = f.cross(up);
+    let len = side.length();
+    if !(len > 0.000001) {
+        return Err(degenerate_view());
+    }
+    let s = side.scale(1.0 / len);
+    let u = s.cross(f);
+    Ok(M4 {
+        m: [
+            s.x, u.x, -f.x, 0.0,
+            s.y, u.y, -f.y, 0.0,
+            s.z, u.z, -f.z, 0.0,
+            -s.dot(eye), -u.dot(eye), f.dot(eye), 1.0,
+        ],
+    })
+}
+
+/// The 2x2 determinants of rows 0,1 and of rows 2,3, over the column pairs 01, 02, 03, 12, 13, 23.
+#[total]
+fn pairs(m: [f32; 16]) -> ([f32; 6], [f32; 6]) {
+    let top = [
+        m[0] * m[5] - m[1] * m[4],
+        m[0] * m[9] - m[1] * m[8],
+        m[0] * m[13] - m[1] * m[12],
+        m[4] * m[9] - m[5] * m[8],
+        m[4] * m[13] - m[5] * m[12],
+        m[8] * m[13] - m[9] * m[12],
+    ];
+    let bottom = [
+        m[2] * m[7] - m[3] * m[6],
+        m[2] * m[11] - m[3] * m[10],
+        m[2] * m[15] - m[3] * m[14],
+        m[6] * m[11] - m[7] * m[10],
+        m[6] * m[15] - m[7] * m[14],
+        m[10] * m[15] - m[11] * m[14],
+    ];
+    (top, bottom)
+}
+
+/// Laplace expansion along rows 0 and 1.
+#[total]
+fn laplace(s: [f32; 6], c: [f32; 6]) -> f32 {
+    s[0] * c[5] - s[1] * c[4] + s[2] * c[3] + s[3] * c[2] - s[4] * c[1] + s[5] * c[0]
+}
+
+impl M4 {
+    /// self * o.
+    #[total]
+    pub fn mul(self, o: M4) -> M4
+        ensures entries {
+            (r c : ℕ) → r < 4 → c < 4 → (v : _) → get_elem? result.m (c * 4 + r) ≡ Some v
+            → canonicalize v ≡ fadd binary32 (fadd binary32 (fadd binary32 (fmul binary32 (get_or self.m r (of_bits binary32 0)) (get_or o.m (c * 4) (of_bits binary32 0))) (fmul binary32 (get_or self.m (4 + r) (of_bits binary32 0)) (get_or o.m (c * 4 + 1) (of_bits binary32 0)))) (fmul binary32 (get_or self.m (8 + r) (of_bits binary32 0)) (get_or o.m (c * 4 + 2) (of_bits binary32 0)))) (fmul binary32 (get_or self.m (12 + r) (of_bits binary32 0)) (get_or o.m (c * 4 + 3) (of_bits binary32 0)))
+        }
+    {
+        M4 {
+            m: [
+                cell(self.m, o.m, 0, 0), cell(self.m, o.m, 1, 0), cell(self.m, o.m, 2, 0), cell(self.m, o.m, 3, 0),
+                cell(self.m, o.m, 0, 1), cell(self.m, o.m, 1, 1), cell(self.m, o.m, 2, 1), cell(self.m, o.m, 3, 1),
+                cell(self.m, o.m, 0, 2), cell(self.m, o.m, 1, 2), cell(self.m, o.m, 2, 2), cell(self.m, o.m, 3, 2),
+                cell(self.m, o.m, 0, 3), cell(self.m, o.m, 1, 3), cell(self.m, o.m, 2, 3), cell(self.m, o.m, 3, 3),
+            ],
+        }
+    }
+
+    #[total]
+    pub fn transpose(self) -> M4
+        ensures entries { (r c : ℕ) → r < 4 → c < 4 → get_elem? result.m (c * 4 + r) ≡ get_elem? self.m (r * 4 + c) }
+    {
+        let a = self.m;
+        M4 {
+            m: [
+                a[0], a[4], a[8], a[12],
+                a[1], a[5], a[9], a[13],
+                a[2], a[6], a[10], a[14],
+                a[3], a[7], a[11], a[15],
+            ],
+        }
+    }
+
+    #[total]
+    pub fn determinant(self) -> f32 {
+        let (s, c) = pairs(self.m);
+        laplace(s, c)
+    }
+
+    /// Adjugate over determinant. Err code 4 if the computed determinant is 0, NaN or infinite.
+    /// There is no tolerance: a nearly singular matrix gives large or non-finite entries, not an error.
+    #[total]
+    pub fn inverse(self) -> Result<M4, Fail>
+        ensures err_code { (e : _) → result ≡ Err e → e.code ≡ pos 4 }
+    {
+        let m = self.m;
+        let (s, c) = pairs(m);
+        let det = laplace(s, c);
+        if det == 0.0 || !det.is_finite() {
+            return Err(Fail { code: 4, msg: String::from("inverse: singular matrix") });
+        }
+        let k = 1.0 / det;
+        // aRC is the element in row R, column C.
+        let (a00, a10, a20, a30) = (m[0], m[1], m[2], m[3]);
+        let (a01, a11, a21, a31) = (m[4], m[5], m[6], m[7]);
+        let (a02, a12, a22, a32) = (m[8], m[9], m[10], m[11]);
+        let (a03, a13, a23, a33) = (m[12], m[13], m[14], m[15]);
+        Ok(M4 {
+            m: [
+                // column 0
+                (a11 * c[5] - a12 * c[4] + a13 * c[3]) * k,
+                (-a10 * c[5] + a12 * c[2] - a13 * c[1]) * k,
+                (a10 * c[4] - a11 * c[2] + a13 * c[0]) * k,
+                (-a10 * c[3] + a11 * c[1] - a12 * c[0]) * k,
+                // column 1
+                (-a01 * c[5] + a02 * c[4] - a03 * c[3]) * k,
+                (a00 * c[5] - a02 * c[2] + a03 * c[1]) * k,
+                (-a00 * c[4] + a01 * c[2] - a03 * c[0]) * k,
+                (a00 * c[3] - a01 * c[1] + a02 * c[0]) * k,
+                // column 2
+                (a31 * s[5] - a32 * s[4] + a33 * s[3]) * k,
+                (-a30 * s[5] + a32 * s[2] - a33 * s[1]) * k,
+                (a30 * s[4] - a31 * s[2] + a33 * s[0]) * k,
+                (-a30 * s[3] + a31 * s[1] - a32 * s[0]) * k,
+                // column 3
+                (-a21 * s[5] + a22 * s[4] - a23 * s[3]) * k,
+                (a20 * s[5] - a22 * s[2] + a23 * s[1]) * k,
+                (-a20 * s[4] + a21 * s[2] - a23 * s[0]) * k,
+                (a20 * s[3] - a21 * s[1] + a22 * s[0]) * k,
+            ],
+        })
+    }
+
+    #[total]
+    pub fn transform_vec4(self, v: V4) -> V4
+        ensures value_x { canonicalize result.x ≡ fadd binary32 (fadd binary32 (fadd binary32 (fmul binary32 (get_or self.m 0 (of_bits binary32 0)) v.x) (fmul binary32 (get_or self.m 4 (of_bits binary32 0)) v.y)) (fmul binary32 (get_or self.m 8 (of_bits binary32 0)) v.z)) (fmul binary32 (get_or self.m 12 (of_bits binary32 0)) v.w) }
+        ensures value_y { canonicalize result.y ≡ fadd binary32 (fadd binary32 (fadd binary32 (fmul binary32 (get_or self.m 1 (of_bits binary32 0)) v.x) (fmul binary32 (get_or self.m 5 (of_bits binary32 0)) v.y)) (fmul binary32 (get_or self.m 9 (of_bits binary32 0)) v.z)) (fmul binary32 (get_or self.m 13 (of_bits binary32 0)) v.w) }
+        ensures value_z { canonicalize result.z ≡ fadd binary32 (fadd binary32 (fadd binary32 (fmul binary32 (get_or self.m 2 (of_bits binary32 0)) v.x) (fmul binary32 (get_or self.m 6 (of_bits binary32 0)) v.y)) (fmul binary32 (get_or self.m 10 (of_bits binary32 0)) v.z)) (fmul binary32 (get_or self.m 14 (of_bits binary32 0)) v.w) }
+        ensures value_w { canonicalize result.w ≡ fadd binary32 (fadd binary32 (fadd binary32 (fmul binary32 (get_or self.m 3 (of_bits binary32 0)) v.x) (fmul binary32 (get_or self.m 7 (of_bits binary32 0)) v.y)) (fmul binary32 (get_or self.m 11 (of_bits binary32 0)) v.z)) (fmul binary32 (get_or self.m 15 (of_bits binary32 0)) v.w) }
+    {
+        let a = self.m;
+        V4 {
+            x: a[0] * v.x + a[4] * v.y + a[8] * v.z + a[12] * v.w,
+            y: a[1] * v.x + a[5] * v.y + a[9] * v.z + a[13] * v.w,
+            z: a[2] * v.x + a[6] * v.y + a[10] * v.z + a[14] * v.w,
+            w: a[3] * v.x + a[7] * v.y + a[11] * v.z + a[15] * v.w,
+        }
+    }
+
+    /// Transforms (p, 1) and divides by the resulting w. A w of 0 gives infinite or NaN components.
+    pub fn transform_point(self, p: V3) -> V3 {
+        let h = self.transform_vec4(p.extend(1.0));
+        V3 { x: h.x / h.w, y: h.y / h.w, z: h.z / h.w }
+    }
+}

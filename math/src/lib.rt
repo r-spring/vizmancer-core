@@ -1,0 +1,16 @@
+// math crate root. UNCHECKED: proof checking not yet run (no compiler, no ci).
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+pub mod vec;
+pub mod mat;
+pub mod quat;
+pub mod noise;
+pub mod easing;
+
+// Shared error type per INTERFACES.md ##errors.
+#[derive(Drop)]
+pub struct Fail {
+    pub code: i32,
+    pub msg: String,
+}

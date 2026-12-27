@@ -1,0 +1,242 @@
+// Easing curves on [0, 1]. UNCHECKED: no compiler available; no proof or test has run.
+//
+// Arithmetic is done on `MaybeNan<f32>`, which has no NaN goals, so bad inputs can't panic.
+// Every curve is written from its textbook formula.
+
+use std::f32::consts::PI;
+use std::num::MaybeNan;
+
+use crate::Fail;
+
+#[derive(Clone, Copy)]
+pub enum Ease {
+    Linear,
+    InQuad,
+    OutQuad,
+    InOutQuad,
+    InCubic,
+    OutCubic,
+    InOutCubic,
+    InSine,
+    OutSine,
+    InOutSine,
+    InExpo,
+    OutExpo,
+    InOutExpo,
+    InCirc,
+    OutCirc,
+    InOutCirc,
+    InBack,
+    OutBack,
+    InOutBack,
+    InElastic,
+    OutElastic,
+    InBounce,
+    OutBounce,
+    InOutBounce,
+}
+
+/// Wraps a number for arithmetic that may give a NaN.
+#[total]
+fn wide(x: f32) -> MaybeNan<f32> {
+    MaybeNan::<f32>::new(x)
+}
+
+/// Turns the result of that arithmetic back into a plain float.
+#[total]
+fn plain(x: MaybeNan<f32>) -> f32 {
+    f32::from_bits(x.to_bits())
+}
+
+#[total]
+fn product(a: f32, b: f32) -> f32 {
+    plain(wide(a) * wide(b))
+}
+
+/// `1 - x`, which mirrors the unit interval.
+#[total]
+fn flip(x: f32) -> f32 {
+    plain(wide(1.0) - wide(x))
+}
+
+/// `k * x + c`
+#[total]
+fn affine(k: f32, x: f32, c: f32) -> f32 {
+    plain(wide(k) * wide(x) + wide(c))
+}
+
+#[total]
+fn half(x: f32) -> f32 {
+    product(0.5, x)
+}
+
+/// `t` limited to [0, 1]. A NaN gives 0.
+// PROOF OPEN: 0 <= result and result <= 1 (needs float order lemmas)
+#[total]
+pub fn clamp01(t: f32) -> f32 {
+    if t >= 1.0 {
+        1.0
+    } else if t > 0.0 {
+        t
+    } else {
+        0.0
+    }
+}
+
+#[total]
+fn square(x: f32) -> f32 {
+    product(x, x)
+}
+
+#[total]
+fn cube(x: f32) -> f32 {
+    product(square(x), x)
+}
+
+/// A quarter of a cosine wave, rising from 0 to 1.
+#[total]
+fn sine_in(x: f32) -> f32 {
+    flip(product(x, product(PI, 0.5)).cos())
+}
+
+/// `2^(10x - 10)`
+#[total]
+fn expo_in(x: f32) -> f32 {
+    affine(10.0, x, -10.0).exp2()
+}
+
+/// The lower quarter of a unit circle.
+#[total]
+fn circ_in(x: f32) -> f32 {
+    flip(flip(square(x)).sqrt())
+}
+
+/// The cubic `x^2 ((s + 1) x - s)`, which dips below 0 before rising. `s` sets the depth, about 10% here.
+#[total]
+fn back_in(x: f32) -> f32 {
+    let s: f32 = 1.70158;
+    product(square(x), affine(plain(wide(s) + wide(1.0)), x, plain(-wide(s))))
+}
+
+/// A cosine of 3.25 cycles under the envelope `2^(-10x)`. It is 0 at 0, and the cosine vanishes at 1.
+#[total]
+fn elastic_out(x: f32) -> f32 {
+    let envelope = product(-10.0, x).exp2();
+    let wave = product(x, product(6.5, PI)).cos();
+    flip(product(envelope, wave))
+}
+
+/// A ball dropped onto a floor, keeping half its speed at each bounce. The fall takes 1 unit of time and
+/// the three bounces take 1, 1/2 and 1/4, which makes 2.75 in all. Each piece is a parabola.
+#[total]
+fn bounce_out(x: f32) -> f32 {
+    let s = product(2.75, x);
+    if s < 1.0 {
+        square(s)
+    } else if s < 2.0 {
+        affine(1.0, square(affine(1.0, s, -1.5)), 0.75)
+    } else if s < 2.5 {
+        affine(1.0, square(affine(1.0, s, -2.25)), 0.9375)
+    } else {
+        affine(1.0, square(affine(1.0, s, -2.625)), 0.984375)
+    }
+}
+
+/// The curve `e` at `x`, where `x` is inside (0, 1).
+#[total]
+fn curve(e: Ease, x: f32) -> f32 {
+    // `u` runs over [0, 1] in the first half of an in-out curve, and `v` runs from 1 to 0 in the second.
+    let first = x < 0.5;
+    let u = product(2.0, x);
+    let v = product(2.0, flip(x));
+    match e {
+        Ease::Linear => x,
+        Ease::InQuad => square(x),
+        Ease::OutQuad => flip(square(flip(x))),
+        Ease::InOutQuad => if first { half(square(u)) } else { flip(half(square(v))) },
+        Ease::InCubic => cube(x),
+        Ease::OutCubic => flip(cube(flip(x))),
+        Ease::InOutCubic => if first { half(cube(u)) } else { flip(half(cube(v))) },
+        Ease::InSine => sine_in(x),
+        Ease::OutSine => product(x, product(PI, 0.5)).sin(),
+        Ease::InOutSine => half(flip(product(PI, x).cos())),
+        Ease::InExpo => expo_in(x),
+        Ease::OutExpo => flip(expo_in(flip(x))),
+        Ease::InOutExpo => if first { half(expo_in(u)) } else { flip(half(expo_in(v))) },
+        Ease::InCirc => circ_in(x),
+        Ease::OutCirc => flip(circ_in(flip(x))),
+        Ease::InOutCirc => if first { half(circ_in(u)) } else { flip(half(circ_in(v))) },
+        Ease::InBack => back_in(x),
+        Ease::OutBack => flip(back_in(flip(x))),
+        Ease::InOutBack => if first { half(back_in(u)) } else { flip(half(back_in(v))) },
+        Ease::InElastic => flip(elastic_out(flip(x))),
+        Ease::OutElastic => elastic_out(x),
+        Ease::InBounce => flip(bounce_out(flip(x))),
+        Ease::OutBounce => bounce_out(x),
+        Ease::InOutBounce => {
+            if first {
+                half(flip(bounce_out(flip(u))))
+            } else {
+                flip(half(flip(bounce_out(flip(v)))))
+            }
+        }
+    }
+}
+
+/// The curve `e` at `t` limited to [0, 1]. The ends are exactly 0 and 1. Back and elastic curves leave
+/// [0, 1] in between.
+// PROOF OPEN: t <= 0 -> result = 0, and 1 <= t -> result = 1 (needs float order lemmas)
+// PROOF OPEN: the Out curves of Quad, Cubic and Sine are monotone non-decreasing
+#[total]
+pub fn apply(e: Ease, t: f32) -> f32 {
+    let x = clamp01(t);
+    if x <= 0.0 {
+        0.0
+    } else if x >= 1.0 {
+        1.0
+    } else {
+        curve(e, x)
+    }
+}
+
+/// `a + (b - a) * apply(e, t)`. Infinite or NaN ends may give a NaN.
+#[total]
+pub fn lerp_eased(a: f32, b: f32, e: Ease, t: f32) -> f32 {
+    let eased = apply(e, t);
+    plain(wide(a) + (wide(b) - wide(a)) * wide(eased))
+}
+
+/// The curve with this variant's name, case sensitive. Any other name is error 8.
+// PROOF OPEN: result = Ok e exactly when `name` spells the variant `e`
+#[total]
+pub fn parse(name: &str) -> Result<Ease, Fail>
+    ensures code { (fail : _) → result ≡ Err fail → fail.code ≡ pos 8 }
+{
+    match name {
+        "Linear" => Ok(Ease::Linear),
+        "InQuad" => Ok(Ease::InQuad),
+        "OutQuad" => Ok(Ease::OutQuad),
+        "InOutQuad" => Ok(Ease::InOutQuad),
+        "InCubic" => Ok(Ease::InCubic),
+        "OutCubic" => Ok(Ease::OutCubic),
+        "InOutCubic" => Ok(Ease::InOutCubic),
+        "InSine" => Ok(Ease::InSine),
+        "OutSine" => Ok(Ease::OutSine),
+        "InOutSine" => Ok(Ease::InOutSine),
+        "InExpo" => Ok(Ease::InExpo),
+        "OutExpo" => Ok(Ease::OutExpo),
+        "InOutExpo" => Ok(Ease::InOutExpo),
+        "InCirc" => Ok(Ease::InCirc),
+        "OutCirc" => Ok(Ease::OutCirc),
+        "InOutCirc" => Ok(Ease::InOutCirc),
+        "InBack" => Ok(Ease::InBack),
+        "OutBack" => Ok(Ease::OutBack),
+        "InOutBack" => Ok(Ease::InOutBack),
+        "InElastic" => Ok(Ease::InElastic),
+        "OutElastic" => Ok(Ease::OutElastic),
+        "InBounce" => Ok(Ease::InBounce),
+        "OutBounce" => Ok(Ease::OutBounce),
+        "InOutBounce" => Ok(Ease::InOutBounce),
+        _ => Err(Fail { code: 8, msg: String::from("unknown ease name") }),
+    }
+}

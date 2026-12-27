@@ -1,0 +1,328 @@
+// Tests for src/vec.rt. UNCHECKED: never compiled or run.
+#![dialect(Rust)]
+
+use math::vec::{V2, V3, V4};
+
+fn close(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.00001
+}
+
+#[test]
+fn v2_zero() {
+    let z = V2::zero();
+    assert!(z.x == 0.0);
+    assert!(z.y == 0.0);
+}
+
+#[test]
+fn v2_add() {
+    let r = V2 { x: 1.0, y: 2.0 }.add(V2 { x: 5.0, y: 7.0 });
+    assert!(r.x == 6.0);
+    assert!(r.y == 9.0);
+    let z = V2 { x: 1.0, y: 2.0 }.add(V2::zero());
+    assert!(z.x == 1.0);
+    assert!(z.y == 2.0);
+}
+
+#[test]
+fn v2_sub() {
+    let r = V2 { x: 1.0, y: 2.0 }.sub(V2 { x: 5.0, y: 7.0 });
+    assert!(r.x == -4.0);
+    assert!(r.y == -5.0);
+    let z = V2 { x: 1.0, y: 2.0 }.sub(V2::zero());
+    assert!(z.x == 1.0);
+    assert!(z.y == 2.0);
+}
+
+#[test]
+fn v2_scale() {
+    let r = V2 { x: 1.0, y: 2.0 }.scale(2.0);
+    assert!(r.x == 2.0);
+    assert!(r.y == 4.0);
+    let z = V2 { x: 1.0, y: 2.0 }.scale(0.0);
+    assert!(z.x == 0.0);
+    assert!(z.y == 0.0);
+}
+
+#[test]
+fn v2_dot() {
+    assert!(V2 { x: 1.0, y: 2.0 }.dot(V2 { x: 5.0, y: 7.0 }) == 19.0);
+    assert!(V2 { x: 1.0, y: 0.0 }.dot(V2 { x: 0.0, y: 1.0 }) == 0.0);
+}
+
+#[test]
+fn v2_length() {
+    assert!(V2 { x: 1.0, y: 2.0 }.length_sq() == 5.0);
+    assert!(V2 { x: 3.0, y: 4.0 }.length() == 5.0);
+    assert!(V2::zero().length() == 0.0);
+}
+
+#[test]
+fn v2_normalize() {
+    match V2 { x: 3.0, y: 4.0 }.normalize() {
+        Ok(u) => {
+            assert!(close(u.x, 0.6));
+            assert!(close(u.y, 0.8));
+            assert!(close(u.length(), 1.0));
+        }
+        Err(_) => assert!(false),
+    }
+    match V2::zero().normalize() {
+        Ok(_) => assert!(false),
+        Err(e) => assert!(e.code == 1),
+    }
+}
+
+#[test]
+fn v2_lerp() {
+    let start = V2 { x: 1.0, y: 2.0 }.lerp(V2 { x: 5.0, y: 7.0 }, 0.0);
+    assert!(start.x == 1.0);
+    assert!(start.y == 2.0);
+    let end = V2 { x: 1.0, y: 2.0 }.lerp(V2 { x: 5.0, y: 7.0 }, 1.0);
+    assert!(end.x == 5.0);
+    assert!(end.y == 7.0);
+    let half = V2 { x: 1.0, y: 2.0 }.lerp(V2 { x: 5.0, y: 7.0 }, 0.5);
+    assert!(half.x == 3.0);
+    assert!(half.y == 4.5);
+    let past = V2 { x: 1.0, y: 2.0 }.lerp(V2 { x: 5.0, y: 7.0 }, 2.0);
+    assert!(past.x == 9.0);
+    assert!(past.y == 12.0);
+}
+
+#[test]
+fn v3_zero() {
+    let z = V3::zero();
+    assert!(z.x == 0.0);
+    assert!(z.y == 0.0);
+    assert!(z.z == 0.0);
+}
+
+#[test]
+fn v3_add() {
+    let r = V3 { x: 1.0, y: 2.0, z: 3.0 }.add(V3 { x: 5.0, y: 7.0, z: 9.0 });
+    assert!(r.x == 6.0);
+    assert!(r.y == 9.0);
+    assert!(r.z == 12.0);
+    let z = V3 { x: 1.0, y: 2.0, z: 3.0 }.add(V3::zero());
+    assert!(z.x == 1.0);
+    assert!(z.y == 2.0);
+    assert!(z.z == 3.0);
+}
+
+#[test]
+fn v3_sub() {
+    let r = V3 { x: 1.0, y: 2.0, z: 3.0 }.sub(V3 { x: 5.0, y: 7.0, z: 9.0 });
+    assert!(r.x == -4.0);
+    assert!(r.y == -5.0);
+    assert!(r.z == -6.0);
+    let z = V3 { x: 1.0, y: 2.0, z: 3.0 }.sub(V3::zero());
+    assert!(z.x == 1.0);
+    assert!(z.y == 2.0);
+    assert!(z.z == 3.0);
+}
+
+#[test]
+fn v3_scale() {
+    let r = V3 { x: 1.0, y: 2.0, z: 3.0 }.scale(2.0);
+    assert!(r.x == 2.0);
+    assert!(r.y == 4.0);
+    assert!(r.z == 6.0);
+    let z = V3 { x: 1.0, y: 2.0, z: 3.0 }.scale(0.0);
+    assert!(z.x == 0.0);
+    assert!(z.y == 0.0);
+    assert!(z.z == 0.0);
+}
+
+#[test]
+fn v3_dot() {
+    assert!(V3 { x: 1.0, y: 2.0, z: 3.0 }.dot(V3 { x: 5.0, y: 7.0, z: 9.0 }) == 46.0);
+    assert!(V3 { x: 1.0, y: 0.0, z: 0.0 }.dot(V3 { x: 0.0, y: 1.0, z: 0.0 }) == 0.0);
+}
+
+#[test]
+fn v3_length() {
+    assert!(V3 { x: 1.0, y: 2.0, z: 3.0 }.length_sq() == 14.0);
+    assert!(V3 { x: 3.0, y: 4.0, z: 0.0 }.length() == 5.0);
+    assert!(V3::zero().length() == 0.0);
+}
+
+#[test]
+fn v3_normalize() {
+    match V3 { x: 3.0, y: 4.0, z: 0.0 }.normalize() {
+        Ok(u) => {
+            assert!(close(u.x, 0.6));
+            assert!(close(u.y, 0.8));
+            assert!(close(u.length(), 1.0));
+        }
+        Err(_) => assert!(false),
+    }
+    match V3::zero().normalize() {
+        Ok(_) => assert!(false),
+        Err(e) => assert!(e.code == 1),
+    }
+}
+
+#[test]
+fn v3_lerp() {
+    let start = V3 { x: 1.0, y: 2.0, z: 3.0 }.lerp(V3 { x: 5.0, y: 7.0, z: 9.0 }, 0.0);
+    assert!(start.x == 1.0);
+    assert!(start.y == 2.0);
+    assert!(start.z == 3.0);
+    let end = V3 { x: 1.0, y: 2.0, z: 3.0 }.lerp(V3 { x: 5.0, y: 7.0, z: 9.0 }, 1.0);
+    assert!(end.x == 5.0);
+    assert!(end.y == 7.0);
+    assert!(end.z == 9.0);
+    let half = V3 { x: 1.0, y: 2.0, z: 3.0 }.lerp(V3 { x: 5.0, y: 7.0, z: 9.0 }, 0.5);
+    assert!(half.x == 3.0);
+    assert!(half.y == 4.5);
+    assert!(half.z == 6.0);
+    let past = V3 { x: 1.0, y: 2.0, z: 3.0 }.lerp(V3 { x: 5.0, y: 7.0, z: 9.0 }, 2.0);
+    assert!(past.x == 9.0);
+    assert!(past.y == 12.0);
+    assert!(past.z == 15.0);
+}
+
+#[test]
+fn v3_cross() {
+    let c = V3 { x: 1.0, y: 0.0, z: 0.0 }.cross(V3 { x: 0.0, y: 1.0, z: 0.0 });
+    assert!(c.x == 0.0);
+    assert!(c.y == 0.0);
+    assert!(c.z == 1.0);
+    let d = V3 { x: 0.0, y: 1.0, z: 0.0 }.cross(V3 { x: 0.0, y: 0.0, z: 1.0 });
+    assert!(d.x == 1.0);
+    assert!(d.y == 0.0);
+    assert!(d.z == 0.0);
+    let e = V3 { x: 0.0, y: 0.0, z: 1.0 }.cross(V3 { x: 1.0, y: 0.0, z: 0.0 });
+    assert!(e.x == 0.0);
+    assert!(e.y == 1.0);
+    assert!(e.z == 0.0);
+    let f = V3 { x: 0.0, y: 1.0, z: 0.0 }.cross(V3 { x: 1.0, y: 0.0, z: 0.0 });
+    assert!(f.x == 0.0);
+    assert!(f.y == 0.0);
+    assert!(f.z == -1.0);
+    let s = V3 { x: 1.0, y: 2.0, z: 3.0 }.cross(V3 { x: 1.0, y: 2.0, z: 3.0 });
+    assert!(s.x == 0.0);
+    assert!(s.y == 0.0);
+    assert!(s.z == 0.0);
+}
+
+#[test]
+fn v3_extend() {
+    let r = V3 { x: 1.0, y: 2.0, z: 3.0 }.extend(9.0);
+    assert!(r.x == 1.0);
+    assert!(r.y == 2.0);
+    assert!(r.z == 3.0);
+    assert!(r.w == 9.0);
+}
+
+#[test]
+fn v4_zero() {
+    let z = V4::zero();
+    assert!(z.x == 0.0);
+    assert!(z.y == 0.0);
+    assert!(z.z == 0.0);
+    assert!(z.w == 0.0);
+}
+
+#[test]
+fn v4_add() {
+    let r = V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.add(V4 { x: 5.0, y: 7.0, z: 9.0, w: 11.0 });
+    assert!(r.x == 6.0);
+    assert!(r.y == 9.0);
+    assert!(r.z == 12.0);
+    assert!(r.w == 15.0);
+    let z = V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.add(V4::zero());
+    assert!(z.x == 1.0);
+    assert!(z.y == 2.0);
+    assert!(z.z == 3.0);
+    assert!(z.w == 4.0);
+}
+
+#[test]
+fn v4_sub() {
+    let r = V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.sub(V4 { x: 5.0, y: 7.0, z: 9.0, w: 11.0 });
+    assert!(r.x == -4.0);
+    assert!(r.y == -5.0);
+    assert!(r.z == -6.0);
+    assert!(r.w == -7.0);
+    let z = V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.sub(V4::zero());
+    assert!(z.x == 1.0);
+    assert!(z.y == 2.0);
+    assert!(z.z == 3.0);
+    assert!(z.w == 4.0);
+}
+
+#[test]
+fn v4_scale() {
+    let r = V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.scale(2.0);
+    assert!(r.x == 2.0);
+    assert!(r.y == 4.0);
+    assert!(r.z == 6.0);
+    assert!(r.w == 8.0);
+    let z = V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.scale(0.0);
+    assert!(z.x == 0.0);
+    assert!(z.y == 0.0);
+    assert!(z.z == 0.0);
+    assert!(z.w == 0.0);
+}
+
+#[test]
+fn v4_dot() {
+    assert!(V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.dot(V4 { x: 5.0, y: 7.0, z: 9.0, w: 11.0 }) == 90.0);
+    assert!(V4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 }.dot(V4 { x: 0.0, y: 1.0, z: 0.0, w: 0.0 }) == 0.0);
+}
+
+#[test]
+fn v4_length() {
+    assert!(V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.length_sq() == 30.0);
+    assert!(V4 { x: 3.0, y: 4.0, z: 0.0, w: 0.0 }.length() == 5.0);
+    assert!(V4::zero().length() == 0.0);
+}
+
+#[test]
+fn v4_normalize() {
+    match V4 { x: 3.0, y: 4.0, z: 0.0, w: 0.0 }.normalize() {
+        Ok(u) => {
+            assert!(close(u.x, 0.6));
+            assert!(close(u.y, 0.8));
+            assert!(close(u.length(), 1.0));
+        }
+        Err(_) => assert!(false),
+    }
+    match V4::zero().normalize() {
+        Ok(_) => assert!(false),
+        Err(e) => assert!(e.code == 1),
+    }
+}
+
+#[test]
+fn v4_lerp() {
+    let start = V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.lerp(V4 { x: 5.0, y: 7.0, z: 9.0, w: 11.0 }, 0.0);
+    assert!(start.x == 1.0);
+    assert!(start.y == 2.0);
+    assert!(start.z == 3.0);
+    assert!(start.w == 4.0);
+    let end = V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.lerp(V4 { x: 5.0, y: 7.0, z: 9.0, w: 11.0 }, 1.0);
+    assert!(end.x == 5.0);
+    assert!(end.y == 7.0);
+    assert!(end.z == 9.0);
+    assert!(end.w == 11.0);
+    let half = V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.lerp(V4 { x: 5.0, y: 7.0, z: 9.0, w: 11.0 }, 0.5);
+    assert!(half.x == 3.0);
+    assert!(half.y == 4.5);
+    assert!(half.z == 6.0);
+    assert!(half.w == 7.5);
+    let past = V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.lerp(V4 { x: 5.0, y: 7.0, z: 9.0, w: 11.0 }, 2.0);
+    assert!(past.x == 9.0);
+    assert!(past.y == 12.0);
+    assert!(past.z == 15.0);
+    assert!(past.w == 18.0);
+}
+
+#[test]
+fn v4_xyz() {
+    let r = V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.xyz();
+    assert!(r.x == 1.0);
+    assert!(r.y == 2.0);
+    assert!(r.z == 3.0);
+}

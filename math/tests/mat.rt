@@ -1,0 +1,156 @@
+// Tests for src/mat.rt. UNCHECKED: never compiled or run.
+#![dialect(Rust)]
+
+use math::mat::{identity, look_at, perspective, rotate_x, rotate_y, rotate_z, scale, translate, M4};
+use math::vec::{V3, V4};
+
+const HALF_PI: f32 = 1.5707964;
+
+fn close(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.0001
+}
+
+fn same(a: M4, b: M4) -> bool {
+    for i in 0..16 {
+        if !close(a.m[i], b.m[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn near(p: V3, x: f32, y: f32, z: f32) -> bool {
+    close(p.x, x) && close(p.y, y) && close(p.z, z)
+}
+
+// Neither affine nor symmetric, determinant 75.
+fn sample() -> M4 {
+    M4 {
+        m: [
+            4.0, 0.0, 2.0, 1.0,
+            0.0, 3.0, 1.0, 0.0,
+            0.0, 1.0, 2.0, 0.0,
+            1.0, 0.0, 0.0, 4.0,
+        ],
+    }
+}
+
+#[test]
+fn identity_times_a_is_a() {
+    assert!(same(identity().mul(sample()), sample()));
+    assert!(same(sample().mul(identity()), sample()));
+}
+
+#[test]
+fn transpose_swaps_rows_and_columns() {
+    let t = sample().transpose();
+    assert!(t.m[8] == 2.0 && t.m[2] == 0.0);
+    assert!(same(t.transpose(), sample()));
+}
+
+#[test]
+fn determinant_of_sample() {
+    assert!(close(sample().determinant(), 75.0));
+    assert!(close(identity().determinant(), 1.0));
+}
+
+#[test]
+fn inverse_times_a_is_identity() {
+    match sample().inverse() {
+        Ok(inv) => {
+            assert!(same(inv.mul(sample()), identity()));
+            assert!(same(sample().mul(inv), identity()));
+        }
+        Err(_) => panic!(),
+    }
+}
+
+#[test]
+fn singular_inverse_is_code_4() {
+    match scale(V3 { x: 1.0, y: 1.0, z: 0.0 }).inverse() {
+        Ok(_) => panic!(),
+        Err(e) => assert!(e.code == 4),
+    }
+}
+
+#[test]
+fn translate_moves_points_and_not_directions() {
+    let t = translate(V3 { x: 1.0, y: 2.0, z: 3.0 });
+    assert!(near(t.transform_point(V3 { x: 4.0, y: 5.0, z: 6.0 }), 5.0, 7.0, 9.0));
+    let d = t.transform_vec4(V4 { x: 4.0, y: 5.0, z: 6.0, w: 0.0 });
+    assert!(d.x == 4.0 && d.y == 5.0 && d.z == 6.0 && d.w == 0.0);
+}
+
+#[test]
+fn mul_applies_the_right_operand_first() {
+    let m = translate(V3 { x: 1.0, y: 0.0, z: 0.0 }).mul(scale(V3 { x: 2.0, y: 2.0, z: 2.0 }));
+    assert!(near(m.transform_point(V3 { x: 1.0, y: 1.0, z: 1.0 }), 3.0, 2.0, 2.0));
+}
+
+#[test]
+fn rotations_are_right_handed() {
+    let x = V3 { x: 1.0, y: 0.0, z: 0.0 };
+    let y = V3 { x: 0.0, y: 1.0, z: 0.0 };
+    let z = V3 { x: 0.0, y: 0.0, z: 1.0 };
+    assert!(near(rotate_z(HALF_PI).transform_point(x), 0.0, 1.0, 0.0));
+    assert!(near(rotate_x(HALF_PI).transform_point(y), 0.0, 0.0, 1.0));
+    assert!(near(rotate_y(HALF_PI).transform_point(z), 1.0, 0.0, 0.0));
+}
+
+#[test]
+fn perspective_maps_near_and_far_to_depth_ends() {
+    match perspective(HALF_PI, 2.0, 1.0, 10.0) {
+        Ok(p) => {
+            assert!(near(p.transform_point(V3 { x: 0.0, y: 0.0, z: -1.0 }), 0.0, 0.0, -1.0));
+            assert!(near(p.transform_point(V3 { x: 0.0, y: 0.0, z: -10.0 }), 0.0, 0.0, 1.0));
+            assert!(near(p.transform_point(V3 { x: 2.0, y: 1.0, z: -1.0 }), 1.0, 1.0, -1.0));
+        }
+        Err(_) => panic!(),
+    }
+}
+
+fn perspective_code(fovy: f32, aspect: f32, near: f32, far: f32) -> i32 {
+    match perspective(fovy, aspect, near, far) {
+        Ok(_) => 0,
+        Err(e) => e.code,
+    }
+}
+
+#[test]
+fn perspective_rejects_bad_arguments() {
+    assert!(perspective_code(0.0, 1.0, 1.0, 2.0) == 2);
+    assert!(perspective_code(1.0, 0.0, 1.0, 2.0) == 2);
+    assert!(perspective_code(1.0, 1.0, 0.0, 2.0) == 2);
+    assert!(perspective_code(1.0, 1.0, 2.0, 2.0) == 2);
+}
+
+#[test]
+fn look_at_puts_center_on_negative_z() {
+    let eye = V3 { x: 3.0, y: 0.0, z: 0.0 };
+    let origin = V3 { x: 0.0, y: 0.0, z: 0.0 };
+    let up = V3 { x: 0.0, y: 1.0, z: 0.0 };
+    match look_at(eye, origin, up) {
+        Ok(v) => {
+            assert!(near(v.transform_point(eye), 0.0, 0.0, 0.0));
+            assert!(near(v.transform_point(origin), 0.0, 0.0, -3.0));
+            assert!(near(v.transform_point(V3 { x: 3.0, y: 1.0, z: 0.0 }), 0.0, 1.0, 0.0));
+        }
+        Err(_) => panic!(),
+    }
+}
+
+fn look_at_code(eye: V3, center: V3, up: V3) -> i32 {
+    match look_at(eye, center, up) {
+        Ok(_) => 0,
+        Err(e) => e.code,
+    }
+}
+
+#[test]
+fn look_at_rejects_degenerate_views() {
+    let origin = V3 { x: 0.0, y: 0.0, z: 0.0 };
+    let up = V3 { x: 0.0, y: 1.0, z: 0.0 };
+    assert!(look_at_code(origin, origin, up) == 3);
+    assert!(look_at_code(origin, V3 { x: 0.0, y: -2.0, z: 0.0 }, up) == 3);
+    assert!(look_at_code(origin, up, origin) == 3);
+}

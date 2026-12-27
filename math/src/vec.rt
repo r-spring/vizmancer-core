@@ -1,0 +1,278 @@
+// Small f32 vectors (textbook linear algebra).
+// UNCHECKED: no compiler available; nothing here has been built or proved.
+// PROOF OPEN: every `ensures` below. proofs/ holds no answers or default tactic yet.
+// Dialect(Rust): f32 arithmetic may produce NaN/inf and never panics. Clauses compare a plain
+// result with the IEEE 754 binary32 operation up to NaN bits (`canonicalize`).
+#![dialect(Rust)]
+
+ghost { from RattleIeee.Arithmetic use add as fadd, mul as fmul, sub as fsub, sqrt as fsqrt };
+ghost { from RattleIeee.Bits use of_bits };
+ghost { from RattleIeee.Float use binary32, canonicalize };
+
+use crate::Fail;
+
+#[derive(Clone, Copy)]
+pub struct V2 {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl V2 {
+    pub fn zero() -> V2
+        ensures zero_x { result.x ≡ of_bits binary32 0 }
+        ensures zero_y { result.y ≡ of_bits binary32 0 }
+    {
+        V2 { x: 0.0, y: 0.0 }
+    }
+
+    pub fn add(self, o: V2) -> V2
+        ensures add_x { canonicalize result.x ≡ fadd binary32 self.x o.x }
+        ensures add_y { canonicalize result.y ≡ fadd binary32 self.y o.y }
+    {
+        V2 { x: self.x + o.x, y: self.y + o.y }
+    }
+
+    pub fn sub(self, o: V2) -> V2
+        ensures sub_x { canonicalize result.x ≡ fsub binary32 self.x o.x }
+        ensures sub_y { canonicalize result.y ≡ fsub binary32 self.y o.y }
+    {
+        V2 { x: self.x - o.x, y: self.y - o.y }
+    }
+
+    pub fn scale(self, s: f32) -> V2
+        ensures scale_x { canonicalize result.x ≡ fmul binary32 self.x s }
+        ensures scale_y { canonicalize result.y ≡ fmul binary32 self.y s }
+    {
+        V2 { x: self.x * s, y: self.y * s }
+    }
+
+    pub fn dot(self, o: V2) -> f32
+        ensures value { canonicalize result ≡ fadd binary32 (fmul binary32 self.x o.x) (fmul binary32 self.y o.y) }
+    {
+        self.x * o.x + self.y * o.y
+    }
+
+    pub fn length_sq(self) -> f32
+        ensures value { canonicalize result ≡ fadd binary32 (fmul binary32 self.x self.x) (fmul binary32 self.y self.y) }
+    {
+        self.dot(self)
+    }
+
+    pub fn length(self) -> f32
+        ensures value { canonicalize result ≡ fsqrt binary32 (fadd binary32 (fmul binary32 self.x self.x) (fmul binary32 self.y self.y)) }
+    {
+        self.length_sq().sqrt()
+    }
+
+    /// Err code 1 if the computed length is 0 (this includes squares that underflow to 0).
+    pub fn normalize(self) -> Result<V2, Fail>
+        ensures err_code { (e : _) → result ≡ Err e → e.code ≡ pos 1 }
+    {
+        let len = self.length();
+        if len == 0.0 {
+            return Err(Fail { code: 1, msg: String::from("normalize: zero length") });
+        }
+        Ok(V2 { x: self.x / len, y: self.y / len })
+    }
+
+    /// `self * (1 - t) + o * t`; `t` is not clamped.
+    pub fn lerp(self, o: V2, t: f32) -> V2
+        ensures lerp_x { canonicalize result.x ≡ fadd binary32 (fmul binary32 self.x (fsub binary32 (of_bits binary32 1065353216) t)) (fmul binary32 o.x t) }
+        ensures lerp_y { canonicalize result.y ≡ fadd binary32 (fmul binary32 self.y (fsub binary32 (of_bits binary32 1065353216) t)) (fmul binary32 o.y t) }
+    {
+        let s = 1.0 - t;
+        V2 { x: self.x * s + o.x * t, y: self.y * s + o.y * t }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct V3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl V3 {
+    pub fn zero() -> V3
+        ensures zero_x { result.x ≡ of_bits binary32 0 }
+        ensures zero_y { result.y ≡ of_bits binary32 0 }
+        ensures zero_z { result.z ≡ of_bits binary32 0 }
+    {
+        V3 { x: 0.0, y: 0.0, z: 0.0 }
+    }
+
+    pub fn add(self, o: V3) -> V3
+        ensures add_x { canonicalize result.x ≡ fadd binary32 self.x o.x }
+        ensures add_y { canonicalize result.y ≡ fadd binary32 self.y o.y }
+        ensures add_z { canonicalize result.z ≡ fadd binary32 self.z o.z }
+    {
+        V3 { x: self.x + o.x, y: self.y + o.y, z: self.z + o.z }
+    }
+
+    pub fn sub(self, o: V3) -> V3
+        ensures sub_x { canonicalize result.x ≡ fsub binary32 self.x o.x }
+        ensures sub_y { canonicalize result.y ≡ fsub binary32 self.y o.y }
+        ensures sub_z { canonicalize result.z ≡ fsub binary32 self.z o.z }
+    {
+        V3 { x: self.x - o.x, y: self.y - o.y, z: self.z - o.z }
+    }
+
+    pub fn scale(self, s: f32) -> V3
+        ensures scale_x { canonicalize result.x ≡ fmul binary32 self.x s }
+        ensures scale_y { canonicalize result.y ≡ fmul binary32 self.y s }
+        ensures scale_z { canonicalize result.z ≡ fmul binary32 self.z s }
+    {
+        V3 { x: self.x * s, y: self.y * s, z: self.z * s }
+    }
+
+    pub fn dot(self, o: V3) -> f32
+        ensures value { canonicalize result ≡ fadd binary32 (fadd binary32 (fmul binary32 self.x o.x) (fmul binary32 self.y o.y)) (fmul binary32 self.z o.z) }
+    {
+        self.x * o.x + self.y * o.y + self.z * o.z
+    }
+
+    pub fn length_sq(self) -> f32
+        ensures value { canonicalize result ≡ fadd binary32 (fadd binary32 (fmul binary32 self.x self.x) (fmul binary32 self.y self.y)) (fmul binary32 self.z self.z) }
+    {
+        self.dot(self)
+    }
+
+    pub fn length(self) -> f32
+        ensures value { canonicalize result ≡ fsqrt binary32 (fadd binary32 (fadd binary32 (fmul binary32 self.x self.x) (fmul binary32 self.y self.y)) (fmul binary32 self.z self.z)) }
+    {
+        self.length_sq().sqrt()
+    }
+
+    /// Err code 1 if the computed length is 0 (this includes squares that underflow to 0).
+    pub fn normalize(self) -> Result<V3, Fail>
+        ensures err_code { (e : _) → result ≡ Err e → e.code ≡ pos 1 }
+    {
+        let len = self.length();
+        if len == 0.0 {
+            return Err(Fail { code: 1, msg: String::from("normalize: zero length") });
+        }
+        Ok(V3 { x: self.x / len, y: self.y / len, z: self.z / len })
+    }
+
+    /// `self * (1 - t) + o * t`; `t` is not clamped.
+    pub fn lerp(self, o: V3, t: f32) -> V3
+        ensures lerp_x { canonicalize result.x ≡ fadd binary32 (fmul binary32 self.x (fsub binary32 (of_bits binary32 1065353216) t)) (fmul binary32 o.x t) }
+        ensures lerp_y { canonicalize result.y ≡ fadd binary32 (fmul binary32 self.y (fsub binary32 (of_bits binary32 1065353216) t)) (fmul binary32 o.y t) }
+        ensures lerp_z { canonicalize result.z ≡ fadd binary32 (fmul binary32 self.z (fsub binary32 (of_bits binary32 1065353216) t)) (fmul binary32 o.z t) }
+    {
+        let s = 1.0 - t;
+        V3 { x: self.x * s + o.x * t, y: self.y * s + o.y * t, z: self.z * s + o.z * t }
+    }
+
+    /// Right-handed cross product.
+    pub fn cross(self, o: V3) -> V3
+        ensures cross_x { canonicalize result.x ≡ fsub binary32 (fmul binary32 self.y o.z) (fmul binary32 self.z o.y) }
+        ensures cross_y { canonicalize result.y ≡ fsub binary32 (fmul binary32 self.z o.x) (fmul binary32 self.x o.z) }
+        ensures cross_z { canonicalize result.z ≡ fsub binary32 (fmul binary32 self.x o.y) (fmul binary32 self.y o.x) }
+    {
+        V3 { x: self.y * o.z - self.z * o.y, y: self.z * o.x - self.x * o.z, z: self.x * o.y - self.y * o.x }
+    }
+
+    pub fn extend(self, w: f32) -> V4
+        ensures keeps_x { result.x ≡ self.x }
+        ensures keeps_y { result.y ≡ self.y }
+        ensures keeps_z { result.z ≡ self.z }
+        ensures sets_w { result.w ≡ w }
+    {
+        V4 { x: self.x, y: self.y, z: self.z, w: w }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct V4 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub w: f32,
+}
+
+impl V4 {
+    pub fn zero() -> V4
+        ensures zero_x { result.x ≡ of_bits binary32 0 }
+        ensures zero_y { result.y ≡ of_bits binary32 0 }
+        ensures zero_z { result.z ≡ of_bits binary32 0 }
+        ensures zero_w { result.w ≡ of_bits binary32 0 }
+    {
+        V4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+    }
+
+    pub fn add(self, o: V4) -> V4
+        ensures add_x { canonicalize result.x ≡ fadd binary32 self.x o.x }
+        ensures add_y { canonicalize result.y ≡ fadd binary32 self.y o.y }
+        ensures add_z { canonicalize result.z ≡ fadd binary32 self.z o.z }
+        ensures add_w { canonicalize result.w ≡ fadd binary32 self.w o.w }
+    {
+        V4 { x: self.x + o.x, y: self.y + o.y, z: self.z + o.z, w: self.w + o.w }
+    }
+
+    pub fn sub(self, o: V4) -> V4
+        ensures sub_x { canonicalize result.x ≡ fsub binary32 self.x o.x }
+        ensures sub_y { canonicalize result.y ≡ fsub binary32 self.y o.y }
+        ensures sub_z { canonicalize result.z ≡ fsub binary32 self.z o.z }
+        ensures sub_w { canonicalize result.w ≡ fsub binary32 self.w o.w }
+    {
+        V4 { x: self.x - o.x, y: self.y - o.y, z: self.z - o.z, w: self.w - o.w }
+    }
+
+    pub fn scale(self, s: f32) -> V4
+        ensures scale_x { canonicalize result.x ≡ fmul binary32 self.x s }
+        ensures scale_y { canonicalize result.y ≡ fmul binary32 self.y s }
+        ensures scale_z { canonicalize result.z ≡ fmul binary32 self.z s }
+        ensures scale_w { canonicalize result.w ≡ fmul binary32 self.w s }
+    {
+        V4 { x: self.x * s, y: self.y * s, z: self.z * s, w: self.w * s }
+    }
+
+    pub fn dot(self, o: V4) -> f32
+        ensures value { canonicalize result ≡ fadd binary32 (fadd binary32 (fadd binary32 (fmul binary32 self.x o.x) (fmul binary32 self.y o.y)) (fmul binary32 self.z o.z)) (fmul binary32 self.w o.w) }
+    {
+        self.x * o.x + self.y * o.y + self.z * o.z + self.w * o.w
+    }
+
+    pub fn length_sq(self) -> f32
+        ensures value { canonicalize result ≡ fadd binary32 (fadd binary32 (fadd binary32 (fmul binary32 self.x self.x) (fmul binary32 self.y self.y)) (fmul binary32 self.z self.z)) (fmul binary32 self.w self.w) }
+    {
+        self.dot(self)
+    }
+
+    pub fn length(self) -> f32
+        ensures value { canonicalize result ≡ fsqrt binary32 (fadd binary32 (fadd binary32 (fadd binary32 (fmul binary32 self.x self.x) (fmul binary32 self.y self.y)) (fmul binary32 self.z self.z)) (fmul binary32 self.w self.w)) }
+    {
+        self.length_sq().sqrt()
+    }
+
+    /// Err code 1 if the computed length is 0 (this includes squares that underflow to 0).
+    pub fn normalize(self) -> Result<V4, Fail>
+        ensures err_code { (e : _) → result ≡ Err e → e.code ≡ pos 1 }
+    {
+        let len = self.length();
+        if len == 0.0 {
+            return Err(Fail { code: 1, msg: String::from("normalize: zero length") });
+        }
+        Ok(V4 { x: self.x / len, y: self.y / len, z: self.z / len, w: self.w / len })
+    }
+
+    /// `self * (1 - t) + o * t`; `t` is not clamped.
+    pub fn lerp(self, o: V4, t: f32) -> V4
+        ensures lerp_x { canonicalize result.x ≡ fadd binary32 (fmul binary32 self.x (fsub binary32 (of_bits binary32 1065353216) t)) (fmul binary32 o.x t) }
+        ensures lerp_y { canonicalize result.y ≡ fadd binary32 (fmul binary32 self.y (fsub binary32 (of_bits binary32 1065353216) t)) (fmul binary32 o.y t) }
+        ensures lerp_z { canonicalize result.z ≡ fadd binary32 (fmul binary32 self.z (fsub binary32 (of_bits binary32 1065353216) t)) (fmul binary32 o.z t) }
+        ensures lerp_w { canonicalize result.w ≡ fadd binary32 (fmul binary32 self.w (fsub binary32 (of_bits binary32 1065353216) t)) (fmul binary32 o.w t) }
+    {
+        let s = 1.0 - t;
+        V4 { x: self.x * s + o.x * t, y: self.y * s + o.y * t, z: self.z * s + o.z * t, w: self.w * s + o.w * t }
+    }
+
+    pub fn xyz(self) -> V3
+        ensures keeps_x { result.x ≡ self.x }
+        ensures keeps_y { result.y ≡ self.y }
+        ensures keeps_z { result.z ≡ self.z }
+    {
+        V3 { x: self.x, y: self.y, z: self.z }
+    }
+}
