@@ -97,6 +97,18 @@ fn check_truncated_binary_is_err() -> bool {
     true
 }
 
+fn check_ascii_error_names_line() -> bool {
+    // Third body line is file line 10.
+    let r = ply_read(
+        b"ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\n\
+property float z\nend_header\n0 0 0\n1 0 0\n0 oops 0\n",
+    );
+    match r {
+        Ok(_) => false,
+        Err(e) => e.msg == String::from("ply_read: line 10: bad or missing number"),
+    }
+}
+
 fn main() -> u8 {
     if !check_binary_triangle_roundtrip() {
         return 1;
@@ -112,6 +124,9 @@ fn main() -> u8 {
     }
     if !check_truncated_binary_is_err() {
         return 5;
+    }
+    if !check_ascii_error_names_line() {
+        return 6;
     }
     0
 }

@@ -1,6 +1,8 @@
 // PLY reader and writer (Greg Turk, PLY format description, 1994).
 // Reads ascii 1.0 and binary_little_endian 1.0. Writes binary_little_endian 1.0.
 // Error codes: 2 malformed input, 3 unsupported format, 4 invalid mesh.
+// Read errors say "ply_read: line N: ..." (1-based) or, for binary files,
+// "ply_read: byte N: ..." (0-based).
 //
 // Ascii numbers are parsed by std `str::parse`: f32 properties go straight from
 // decimal text to f32 (correctly rounded, no double rounding).
@@ -25,29 +27,67 @@ struct Prop<'a> {
     // Count type if the property is a list.
     count: Option<Ty>,
     ty: Ty,
+    // Header line (1-based) and its byte offset.
+    line: usize,
+    off: usize,
 }
 
 struct Elem<'a> {
     name: &'a str,
     n: usize,
     props: Vec<Prop<'a>>,
+    line: usize,
+    off: usize,
 }
 
 struct Body<'a> {
     b: &'a [u8],
     pos: usize,
     ascii: bool,
+    // Current line (ascii only).
+    line: usize,
+    // Offset of the last value read.
+    at: usize,
 }
 
 fn fail(code: i32, msg: &str) -> Fail {
     Fail { code, msg: String::from(msg) }
 }
 
-fn bad(msg: &str) -> Fail {
-    fail(2, msg)
+// "ply_read: <kind> <n>: <reason>".
+fn fail_at(code: i32, kind: &str, n: usize, reason: &str) -> Fail {
+    let mut digits = [0u8; 20];
+    let mut k = 20;
+    let mut rest = n;
+    while k > 0 {
+        k -= 1;
+        digits[k] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    let mut msg = String::from("ply_read: ");
+    msg.push_str(kind);
+    msg.push(' ');
+    for i in k..20 {
+        msg.push(digits[i] as char);
+    }
+    msg.push_str(": ");
+    msg.push_str(reason);
+    Fail { code, msg }
 }
 
-fn ty(s: &str) -> Result<Ty, Fail> {
+// Binary files report the byte offset, everything else the line.
+fn fail_loc(code: i32, binary: bool, line: usize, off: usize, reason: &str) -> Fail {
+    if binary {
+        fail_at(code, "byte", off, reason)
+    } else {
+        fail_at(code, "line", line, reason)
+    }
+}
+
+fn ty(s: &str) -> Result<Ty, &'static str> {
     match s {
         "char" | "int8" => Ok(Ty::I8),
         "uchar" | "uint8" => Ok(Ty::U8),
@@ -57,30 +97,36 @@ fn ty(s: &str) -> Result<Ty, Fail> {
         "uint" | "uint32" => Ok(Ty::U32),
         "float" | "float32" => Ok(Ty::F32),
         "double" | "float64" => Ok(Ty::F64),
-        _ => Err(bad("ply: unknown property type")),
+        _ => Err("unknown property type"),
     }
 }
 
-fn int_ty(s: &str) -> Result<Ty, Fail> {
+fn int_ty(s: &str) -> Result<Ty, &'static str> {
     match ty(s)? {
-        Ty::F32 | Ty::F64 => Err(bad("ply: list count type must be an integer")),
+        Ty::F32 | Ty::F64 => Err("list count type must be an integer"),
         t => Ok(t),
     }
 }
 
-// Returns the elements, the ascii flag and the offset of the body.
-fn header(b: &[u8]) -> Result<(Vec<Elem<'_>>, bool, usize), Fail> {
+// Returns the elements, the ascii flag, the offset of the body and the
+// line number of end_header.
+fn header(b: &[u8]) -> Result<(Vec<Elem<'_>>, bool, usize, usize), Fail> {
     let mut elems: Vec<Elem<'_>> = Vec::new();
     let mut ascii: Option<bool> = None;
     let mut pos = 0;
     let mut first = true;
+    let mut num = 0;
     loop {
+        num += 1;
+        let start = pos;
+        // Known once the format line has been read.
+        let bin = ascii == Some(false);
         let mut end = pos;
         while end < b.len() && b[end] != b'\n' {
             end += 1;
         }
         if end == b.len() {
-            return Err(bad("ply: unterminated header"));
+            return Err(fail_loc(2, bin, num, b.len(), "unterminated header"));
         }
         let mut line = &b[pos..end];
         pos = end + 1;
@@ -89,7 +135,7 @@ fn header(b: &[u8]) -> Result<(Vec<Elem<'_>>, bool, usize), Fail> {
         }
         if first {
             if line != &b"ply"[..] {
-                return Err(bad("ply: missing magic"));
+                return Err(fail_loc(2, bin, num, start, "missing magic"));
             }
             first = false;
             continue;
@@ -100,7 +146,7 @@ fn header(b: &[u8]) -> Result<(Vec<Elem<'_>>, bool, usize), Fail> {
         }
         let text = match std::str::from_utf8(line) {
             Ok(t) => t,
-            Err(_) => return Err(bad("ply: header is not text")),
+            Err(_) => return Err(fail_loc(2, bin, num, start, "header is not text")),
         };
         let words: Vec<&str> = text.split_ascii_whitespace().collect();
         match words.as_slice() {
@@ -109,37 +155,49 @@ fn header(b: &[u8]) -> Result<(Vec<Elem<'_>>, bool, usize), Fail> {
             ["format", kind, "1.0"] => match *kind {
                 "ascii" => ascii = Some(true),
                 "binary_little_endian" => ascii = Some(false),
-                "binary_big_endian" => return Err(fail(3, "ply: big endian unsupported")),
-                _ => return Err(fail(3, "ply: unknown format")),
+                "binary_big_endian" => return Err(fail_loc(3, bin, num, start, "big endian unsupported")),
+                _ => return Err(fail_loc(3, bin, num, start, "unknown format")),
             },
             ["element", name, n] => {
                 let n = match n.parse::<usize>() {
                     Ok(n) => n,
-                    Err(_) => return Err(bad("ply: bad element count")),
+                    Err(_) => return Err(fail_loc(2, bin, num, start, "bad element count")),
                 };
-                elems.push(Elem { name: *name, n, props: Vec::new() });
+                elems.push(Elem { name: *name, n, props: Vec::new(), line: num, off: start });
             }
             ["property", rest @ ..] => {
-                let p = match rest {
-                    ["list", c, t, name] => Prop { name: *name, count: Some(int_ty(c)?), ty: ty(t)? },
-                    [t, name] => Prop { name: *name, count: None, ty: ty(t)? },
-                    _ => return Err(bad("ply: bad property")),
+                let (name, count, t) = match rest {
+                    ["list", c, t, name] => match int_ty(c) {
+                        Ok(c) => (*name, Some(c), ty(t)),
+                        Err(why) => return Err(fail_loc(2, bin, num, start, why)),
+                    },
+                    [t, name] => (*name, None, ty(t)),
+                    _ => return Err(fail_loc(2, bin, num, start, "bad property")),
+                };
+                let p = match t {
+                    Ok(t) => Prop { name, count, ty: t, line: num, off: start },
+                    Err(why) => return Err(fail_loc(2, bin, num, start, why)),
                 };
                 match elems.last_mut() {
                     Some(e) => e.props.push(p),
-                    None => return Err(bad("ply: property before element")),
+                    None => return Err(fail_loc(2, bin, num, start, "property before element")),
                 }
             }
-            _ => return Err(bad("ply: unknown header line")),
+            _ => return Err(fail_loc(2, bin, num, start, "unknown header line")),
         }
     }
     match ascii {
-        Some(a) => Ok((elems, a, pos)),
-        None => Err(bad("ply: missing format")),
+        Some(a) => Ok((elems, a, pos, num)),
+        None => Err(fail_at(2, "line", num, "missing format")),
     }
 }
 
 impl<'a> Body<'a> {
+    // Error at the last value read.
+    fn err(&self, reason: &str) -> Fail {
+        fail_loc(2, !self.ascii, self.line, self.at, reason)
+    }
+
     // One value. f64 holds every PLY type exactly.
     fn num(&mut self, t: Ty) -> Result<f64, Fail> {
         if self.ascii {
@@ -151,7 +209,14 @@ impl<'a> Body<'a> {
 
     fn text(&mut self, t: Ty) -> Result<f64, Fail> {
         while self.pos < self.b.len() && self.b[self.pos].is_ascii_whitespace() {
+            if self.b[self.pos] == b'\n' {
+                self.line += 1;
+            }
             self.pos += 1;
+        }
+        // At end of input, name the last line, not the one after its newline.
+        if self.pos == self.b.len() && self.b.ends_with(b"\n") && self.line > 1 {
+            self.line -= 1;
         }
         let start = self.pos;
         while self.pos < self.b.len() && !self.b[self.pos].is_ascii_whitespace() {
@@ -159,7 +224,7 @@ impl<'a> Body<'a> {
         }
         let s = match std::str::from_utf8(&self.b[start..self.pos]) {
             Ok(s) => s,
-            Err(_) => return Err(bad("ply: bad number")),
+            Err(_) => return Err(self.err("bad number")),
         };
         let v = match t {
             Ty::F32 => s.parse::<f32>().ok().map(|x| x as f64),
@@ -168,7 +233,7 @@ impl<'a> Body<'a> {
         };
         match v {
             Some(v) => Ok(v),
-            None => Err(bad("ply: bad or missing number")),
+            None => Err(self.err("bad or missing number")),
         }
     }
 
@@ -180,8 +245,9 @@ impl<'a> Body<'a> {
             Ty::F64 => 8,
         };
         if self.b.len() - self.pos < size {
-            return Err(bad("ply: truncated body"));
+            return Err(fail_at(2, "byte", self.b.len(), "truncated body"));
         }
+        self.at = self.pos;
         let mut a = [0u8; 8];
         for i in 0..size {
             a[i] = self.b[self.pos + i];
@@ -203,15 +269,19 @@ impl<'a> Body<'a> {
     fn count(&mut self, t: Ty) -> Result<u64, Fail> {
         let v = self.num(t)?;
         if v < 0.0 {
-            return Err(bad("ply: negative list count"));
+            return Err(self.err("negative list count"));
         }
         Ok(v as u64)
     }
 
-    fn index(&mut self, t: Ty) -> Result<u32, Fail> {
+    // A vertex index below nv.
+    fn index(&mut self, t: Ty, nv: usize) -> Result<u32, Fail> {
         let v = self.num(t)?;
         if !(v >= 0.0 && v <= u32::MAX as f64) {
-            return Err(bad("ply: index out of range"));
+            return Err(self.err("index out of range"));
+        }
+        if (v as usize) >= nv {
+            return Err(self.err("index out of range"));
         }
         Ok(v as u32)
     }
@@ -250,8 +320,16 @@ fn slots(e: &Elem<'_>) -> [bool; 8] {
 }
 
 pub fn ply_read(b: &[u8]) -> Result<Mesh, Fail> {
-    let (elems, ascii, pos) = header(b)?;
-    let mut body = Body { b, pos, ascii };
+    let (elems, ascii, pos, end_line) = header(b)?;
+    let bin = !ascii;
+    let mut body = Body { b, pos, ascii, line: end_line + 1, at: pos };
+    // Declared vertex count; faces may precede the vertex element.
+    let mut nv = 0;
+    for e in &elems {
+        if e.name == "vertex" {
+            nv = e.n;
+        }
+    }
     let mut m = Mesh { pos: Vec::new(), nrm: Vec::new(), uv: Vec::new(), idx: Vec::new() };
     let mut seen_vertex = false;
     for e in &elems {
@@ -260,11 +338,11 @@ pub fn ply_read(b: &[u8]) -> Result<Mesh, Fail> {
         let has = slots(e);
         if is_vertex {
             if seen_vertex {
-                return Err(bad("ply: two vertex elements"));
+                return Err(fail_loc(2, bin, e.line, e.off, "two vertex elements"));
             }
             seen_vertex = true;
             if e.n > 0 && !(has[0] && has[1] && has[2]) {
-                return Err(bad("ply: vertex needs x y z"));
+                return Err(fail_loc(2, bin, e.line, e.off, "vertex needs x y z"));
             }
         }
         if is_face && e.n > 0 {
@@ -272,13 +350,15 @@ pub fn ply_read(b: &[u8]) -> Result<Mesh, Fail> {
             for p in &e.props {
                 if is_indices(p) {
                     match p.ty {
-                        Ty::F32 | Ty::F64 => return Err(bad("ply: indices must be integers")),
+                        Ty::F32 | Ty::F64 => {
+                            return Err(fail_loc(2, bin, p.line, p.off, "indices must be integers"))
+                        }
                         _ => found = true,
                     }
                 }
             }
             if !found {
-                return Err(bad("ply: face needs vertex_indices"));
+                return Err(fail_loc(2, bin, e.line, e.off, "face needs vertex_indices"));
             }
         }
         // No properties means no bytes: do not loop over an untrusted count.
@@ -302,13 +382,13 @@ pub fn ply_read(b: &[u8]) -> Result<Mesh, Fail> {
                         let n = body.count(ct)?;
                         if is_face && is_indices(p) {
                             if n < 3 {
-                                return Err(bad("ply: face with fewer than 3 vertices"));
+                                return Err(body.err("face with fewer than 3 vertices"));
                             }
                             // Fan triangulation around the first vertex.
-                            let a = body.index(p.ty)?;
-                            let mut prev = body.index(p.ty)?;
+                            let a = body.index(p.ty, nv)?;
+                            let mut prev = body.index(p.ty, nv)?;
                             for _ in 2..n {
-                                let c = body.index(p.ty)?;
+                                let c = body.index(p.ty, nv)?;
                                 m.idx.push(a);
                                 m.idx.push(prev);
                                 m.idx.push(c);
@@ -338,9 +418,9 @@ pub fn ply_read(b: &[u8]) -> Result<Mesh, Fail> {
             }
         }
     }
-    // Checks index range; faces may precede vertices, so only done here.
+    // Final invariant check; index range is already checked per value.
     if !valid(&m) {
-        return Err(bad("ply: index out of range"));
+        return Err(fail(2, "ply: invalid mesh"));
     }
     Ok(m)
 }

@@ -3,7 +3,7 @@
 // vertices are not preserved by stl_read(stl_write(m)).
 #![dialect(Rust)]
 
-use std::str::{from_utf8, SplitAsciiWhitespace};
+use std::str::from_utf8;
 
 use crate::all::{valid, Fail, Mesh};
 
@@ -12,6 +12,34 @@ const RECORD: u64 = 50;
 
 fn fail(msg: &str) -> Fail {
     Fail { code: 1, msg: String::from(msg) }
+}
+
+// Reader errors: "stl_read: <kind> <n>: <reason>". kind is "line" or "byte".
+fn fail_at(kind: &str, n: usize, reason: &str) -> Fail {
+    let mut digits = Vec::new();
+    let mut x = n;
+    loop {
+        digits.push((b'0' + (x % 10) as u8) as char);
+        x /= 10;
+        if x == 0 {
+            break;
+        }
+    }
+    let mut msg = String::from("stl_read: ");
+    msg.push_str(kind);
+    msg.push(' ');
+    while let Some(d) = digits.pop() {
+        msg.push(d);
+    }
+    msg.push_str(": ");
+    msg.push_str(reason);
+    Fail { code: 1, msg }
+}
+
+// 1-based number of the last line. A final newline does not start a new line.
+fn last_line(b: &[u8]) -> usize {
+    let n = b.split(|&c| c == b'\n').count();
+    if b.ends_with(b"\n") { n.saturating_sub(1) } else { n }
 }
 
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
@@ -31,7 +59,13 @@ pub fn stl_read(b: &[u8]) -> Result<Mesh, Fail> {
     } else if exact {
         read_binary(b)?
     } else {
-        return Err(fail("stl: size does not match triangle count"));
+        // Short file: where the data runs out. Long file: the count field.
+        let short = match binary_len(b) {
+            Some(want) => (b.len() as u64) < want,
+            None => true,
+        };
+        let at = if short { b.len() } else { HEADER };
+        return Err(fail_at("byte", at, "size does not match triangle count"));
     };
     // All-zero normals mean "not given".
     if m.nrm.iter().all(|&x| x == 0.0) {
@@ -40,15 +74,15 @@ pub fn stl_read(b: &[u8]) -> Result<Mesh, Fail> {
     Ok(m)
 }
 
-// Appends one vertex and its copy of the facet normal.
-fn push_vertex(m: &mut Mesh, p: [f32; 3], n: [f32; 3]) -> Result<(), Fail> {
+// Appends one vertex and its copy of the facet normal. False if the index is full.
+fn push_vertex(m: &mut Mesh, p: [f32; 3], n: [f32; 3]) -> bool {
     if m.idx.len() >= u32::MAX as usize {
-        return Err(fail("stl: too many vertices"));
+        return false;
     }
     m.idx.push(m.idx.len() as u32);
     m.pos.extend_from_slice(&p);
     m.nrm.extend_from_slice(&n);
-    Ok(())
+    true
 }
 
 fn empty() -> Mesh {
@@ -58,7 +92,7 @@ fn empty() -> Mesh {
 fn vec3_at(b: &[u8], at: usize) -> Result<[f32; 3], Fail> {
     let mut v = [0.0f32; 3];
     for k in 0..3 {
-        let bits = u32_at(b, at + 4 * k).ok_or_else(|| fail("stl: truncated"))?;
+        let bits = u32_at(b, at + 4 * k).ok_or_else(|| fail_at("byte", b.len(), "truncated"))?;
         v[k] = f32::from_bits(bits);
     }
     Ok(v)
@@ -71,64 +105,112 @@ fn read_binary(b: &[u8]) -> Result<Mesh, Fail> {
     while at < b.len() {
         let n = vec3_at(b, at)?;
         for k in 1..4 {
-            push_vertex(&mut m, vec3_at(b, at + 12 * k)?, n)?;
+            if !push_vertex(&mut m, vec3_at(b, at + 12 * k)?, n) {
+                return Err(fail_at("byte", at + 12 * k, "too many vertices"));
+            }
         }
         at += RECORD as usize;
     }
     Ok(m)
 }
 
-fn expect(words: &mut SplitAsciiWhitespace<'_>, want: &str) -> Result<(), Fail> {
-    match words.next() {
-        Some(w) if w == want => Ok(()),
-        _ => Err(fail("stl: bad or truncated ASCII syntax")),
+// The next word, which must be on `line`, where its statement began.
+fn word<'a>(words: &[(&'a str, usize)], at: &mut usize, line: usize) -> Result<&'a str, Fail> {
+    match words.get(*at) {
+        Some(&(w, l)) if l == line => {
+            *at += 1;
+            Ok(w)
+        }
+        _ => Err(fail_at("line", line, "incomplete statement")),
+    }
+}
+
+// The first word of a statement and its line. `last` is where the data runs out.
+fn first<'a>(words: &[(&'a str, usize)], at: &mut usize, last: usize) -> Result<(&'a str, usize), Fail> {
+    match words.get(*at) {
+        Some(&(w, l)) => {
+            *at += 1;
+            Ok((w, l))
+        }
+        None => Err(fail_at("line", last, "truncated")),
+    }
+}
+
+fn expect(words: &[(&str, usize)], at: &mut usize, line: usize, want: &str) -> Result<(), Fail> {
+    if word(words, at, line)? == want {
+        Ok(())
+    } else {
+        Err(fail_at("line", line, "bad or truncated ASCII syntax"))
+    }
+}
+
+// Starts a statement with the keyword `want` and returns its line.
+fn keyword(words: &[(&str, usize)], at: &mut usize, last: usize, want: &str) -> Result<usize, Fail> {
+    let (w, line) = first(words, at, last)?;
+    if w == want {
+        Ok(line)
+    } else {
+        Err(fail_at("line", line, "bad or truncated ASCII syntax"))
     }
 }
 
 // Numbers go through std's str::parse::<f32>, which is correctly rounded
 // (nearest f32, ties to even). It also accepts "inf" and "nan", as binary does.
-fn vec3(words: &mut SplitAsciiWhitespace<'_>) -> Result<[f32; 3], Fail> {
+fn vec3(words: &[(&str, usize)], at: &mut usize, line: usize) -> Result<[f32; 3], Fail> {
     let mut v = [0.0f32; 3];
     for k in 0..3 {
-        let w = words.next().ok_or_else(|| fail("stl: truncated"))?;
-        v[k] = w.parse::<f32>().map_err(|_| fail("stl: bad number"))?;
+        let w = word(words, at, line)?;
+        v[k] = w.parse::<f32>().map_err(|_| fail_at("line", line, "bad number"))?;
     }
     Ok(v)
 }
 
 // One solid. The name lines are skipped; text after "endsolid" is ignored.
+// Each statement ("facet normal n n n", "outer loop", "vertex x y z") must be
+// on one line. Several statements may share a line.
 fn read_ascii(b: &[u8]) -> Result<Mesh, Fail> {
     // The solid's name may be in any encoding, so drop its line before UTF-8.
-    let start = b.iter().position(|&c| c == b'\n').ok_or_else(|| fail("stl: truncated"))?;
+    let start = b.iter().position(|&c| c == b'\n').ok_or_else(|| fail_at("line", 1, "truncated"))?;
     // Cut after the last "endsolid", so the closing name may be anything too.
     let mut end = b.len();
     while end > start && !b.get(..end).is_some_and(|s| s.ends_with(b"endsolid")) {
         end -= 1;
     }
     if end <= start {
-        return Err(fail("stl: missing endsolid"));
+        return Err(fail_at("line", last_line(b), "missing endsolid"));
     }
-    let body = b.get(start..end).ok_or_else(|| fail("stl: missing endsolid"))?;
-    let text = from_utf8(body).map_err(|_| fail("stl: not text"))?;
-    let mut words = text.split_ascii_whitespace();
+    let body = b.get(start..end).ok_or_else(|| fail_at("line", last_line(b), "missing endsolid"))?;
+    // body starts at the first newline, so its piece i is line i + 1 of the file.
+    let mut words: Vec<(&str, usize)> = Vec::new();
+    for (i, raw) in body.split(|&c| c == b'\n').enumerate() {
+        let text = from_utf8(raw).map_err(|_| fail_at("line", i + 1, "not text"))?;
+        for w in text.split_ascii_whitespace() {
+            words.push((w, i + 1));
+        }
+    }
+    let last = last_line(body);
+    let mut at = 0;
     let mut m = empty();
     loop {
-        match words.next() {
-            Some("endsolid") => return Ok(m),
-            Some("facet") => {}
-            _ => return Err(fail("stl: expected facet or endsolid")),
+        let (w, line) = first(&words, &mut at, last)?;
+        match w {
+            "endsolid" => return Ok(m),
+            "facet" => {}
+            _ => return Err(fail_at("line", line, "expected facet or endsolid")),
         }
-        expect(&mut words, "normal")?;
-        let n = vec3(&mut words)?;
-        expect(&mut words, "outer")?;
-        expect(&mut words, "loop")?;
+        expect(&words, &mut at, line, "normal")?;
+        let n = vec3(&words, &mut at, line)?;
+        let outer = keyword(&words, &mut at, last, "outer")?;
+        expect(&words, &mut at, outer, "loop")?;
         for _ in 0..3 {
-            expect(&mut words, "vertex")?;
-            let p = vec3(&mut words)?;
-            push_vertex(&mut m, p, n)?;
+            let vertex = keyword(&words, &mut at, last, "vertex")?;
+            let p = vec3(&words, &mut at, vertex)?;
+            if !push_vertex(&mut m, p, n) {
+                return Err(fail_at("line", vertex, "too many vertices"));
+            }
         }
-        expect(&mut words, "endloop")?;
-        expect(&mut words, "endfacet")?;
+        keyword(&words, &mut at, last, "endloop")?;
+        keyword(&words, &mut at, last, "endfacet")?;
     }
 }
 

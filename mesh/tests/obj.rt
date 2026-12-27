@@ -113,6 +113,14 @@ fn check_obj_complete_file_without_final_newline_is_ok() -> bool {
     }
 }
 
+fn check_obj_error_names_the_line() -> bool {
+    // The comment counts as line 1, so the bad face is on line 4.
+    match obj_read(b"# tri\nv 0 0 0\nv 1 0 0\nf 1 2 x\n") {
+        Ok(_) => false,
+        Err(e) => e.code == 1 && e.msg == String::from("obj_read: line 4: bad face index"),
+    }
+}
+
 fn main() -> u8 {
     if !check_obj_triangle_roundtrip_exact() {
         return 1;
@@ -140,6 +148,9 @@ fn main() -> u8 {
     }
     if !check_obj_complete_file_without_final_newline_is_ok() {
         return 9;
+    }
+    if !check_obj_error_names_the_line() {
+        return 10;
     }
     0
 }

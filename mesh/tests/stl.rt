@@ -77,6 +77,15 @@ fn check_ascii_truncated_is_err() -> bool {
     true
 }
 
+fn check_ascii_error_has_line() -> bool {
+    let s = b"solid t\n facet normal 0 0 1\n  outer loop\n   vertex 0 zero 0\n   vertex 1 0 0\n   vertex 0 1 0\n  endloop\n endfacet\nendsolid t\n";
+    let e = match stl_read(s) {
+        Ok(_) => return false,
+        Err(e) => e,
+    };
+    e.msg == String::from("stl_read: line 4: bad number")
+}
+
 fn check_count_mismatch_is_err() -> bool {
     let mut b = match stl_write(&quad()) {
         Ok(v) => v,
@@ -142,6 +151,9 @@ fn main() -> u8 {
     }
     if !check_zero_triangles_roundtrip() {
         return 6;
+    }
+    if !check_ascii_error_has_line() {
+        return 7;
     }
     0
 }
