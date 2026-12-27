@@ -2,7 +2,7 @@
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
-use mesh::{obj_read, obj_write, Mesh};
+use mesh::{obj_read, obj_write, valid, Mesh};
 
 fn check_obj_triangle_roundtrip_exact() -> bool {
     let m = Mesh {
@@ -98,6 +98,21 @@ fn check_obj_garbage_is_err() -> bool {
     true
 }
 
+fn check_obj_cut_face_is_err() -> bool {
+    obj_read(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2\n").is_err()
+}
+
+fn check_obj_cut_index_is_err() -> bool {
+    obj_read(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 x\n").is_err()
+}
+
+fn check_obj_complete_file_without_final_newline_is_ok() -> bool {
+    match obj_read(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3") {
+        Ok(m) => valid(&m) && m.idx.len() == 3,
+        Err(_) => false,
+    }
+}
+
 fn main() -> u8 {
     if !check_obj_triangle_roundtrip_exact() {
         return 1;
@@ -116,6 +131,15 @@ fn main() -> u8 {
     }
     if !check_obj_garbage_is_err() {
         return 6;
+    }
+    if !check_obj_cut_face_is_err() {
+        return 7;
+    }
+    if !check_obj_cut_index_is_err() {
+        return 8;
+    }
+    if !check_obj_complete_file_without_final_newline_is_ok() {
+        return 9;
     }
     0
 }
