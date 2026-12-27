@@ -2,12 +2,12 @@
 
 use font::{raster, Bitmap, Seg, ERR_RANGE};
 
-/// (w, h, left, top, cov); (0, 0, 0, 0, [255]) marks an unexpected Err
+/// (w, h, left, bottom, cov); (0, 0, 0, 0, [255]) marks an unexpected Err
 fn run(segs: &[Seg], scale: f32) -> (u32, u32, i32, i32, Vec<u8>) {
     match raster(segs, scale) {
         Ok(b) => {
-            let Bitmap { w, h, left, top, cov } = b;
-            (w, h, left, top, cov)
+            let Bitmap { w, h, left, bottom, cov } = b;
+            (w, h, left, bottom, cov)
         }
         Err(_) => (0, 0, 0, 0, vec![255u8]),
     }
@@ -16,7 +16,7 @@ fn run(segs: &[Seg], scale: f32) -> (u32, u32, i32, i32, Vec<u8>) {
 fn code(segs: &[Seg], scale: f32) -> i32 {
     match raster(segs, scale) {
         Ok(b) => {
-            let Bitmap { w: _, h: _, left: _, top: _, cov: _cov } = b;
+            let Bitmap { w: _, h: _, left: _, bottom: _, cov: _cov } = b;
             0
         }
         Err(e) => e.code,
@@ -41,8 +41,8 @@ fn rect(out: &mut Vec<Seg>, x0: f32, y0: f32, x1: f32, y1: f32, rev: bool) {
 fn square_full() {
     let mut s = Vec::new();
     rect(&mut s, 0.0, 0.0, 4.0, 4.0, false);
-    let (w, h, left, top, cov) = run(&s, 1.0);
-    assert!(w == 4 && h == 4 && left == 0 && top == 4);
+    let (w, h, left, bottom, cov) = run(&s, 1.0);
+    assert!(w == 4 && h == 4 && left == 0 && bottom == 0);
     assert!(cov.len() == 16);
     for &c in &cov {
         assert!(c == 255);
@@ -62,8 +62,8 @@ fn half_pixel_vertical_edges() {
 fn half_pixel_horizontal_edges() {
     let mut s = Vec::new();
     rect(&mut s, 0.0, -0.5, 1.0, 0.5, true);
-    let (w, h, _, top, cov) = run(&s, 1.0);
-    assert!(w == 1 && h == 2 && top == 1);
+    let (w, h, _, bottom, cov) = run(&s, 1.0);
+    assert!(w == 1 && h == 2 && bottom == -1);
     assert!(cov == vec![128u8, 128]);
 }
 
@@ -72,7 +72,7 @@ fn diagonal_without_close() {
     let s = vec![Seg::Move(0.0, 0.0), Seg::Line(2.0, 0.0), Seg::Line(0.0, 2.0)];
     let (w, h, _, _, cov) = run(&s, 1.0);
     assert!(w == 2 && h == 2);
-    assert!(cov == vec![128u8, 0, 255, 128]);
+    assert!(cov == vec![255u8, 128, 128, 0]);
 }
 
 #[test]
@@ -100,8 +100,8 @@ fn same_windings_fill() {
 fn quad_area_and_bounds() {
     // parabolic segment area = 2/3 of the control triangle (128)
     let s = vec![Seg::Move(0.0, 0.0), Seg::Quad(8.0, 16.0, 16.0, 0.0), Seg::Close];
-    let (w, h, _, top, cov) = run(&s, 1.0);
-    assert!(w == 16 && h == 16 && top == 16);
+    let (w, h, _, bottom, cov) = run(&s, 1.0);
+    assert!(w == 16 && h == 16 && bottom == 0);
     let mut sum: u32 = 0;
     for &c in &cov {
         sum += c as u32;

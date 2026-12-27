@@ -41,14 +41,14 @@ pub enum Seg {
     Close,
 }
 
-/// coverage mask, row-major top row first, stride=w, len=w*h, 0..=255.
-/// left = px from pen x to column 0; top = px from baseline UP to row 0's top edge.
+/// coverage mask, row-major BOTTOM row first (row 0 = lowest, y up), stride=w, len=w*h, 0..=255.
+/// left = px from pen x to column 0; bottom = px from baseline up to row 0's bottom edge (<0 below baseline).
 /// empty outline => w=h=0.
 pub struct Bitmap {
     pub w: u32,
     pub h: u32,
     pub left: i32,
-    pub top: i32,
+    pub bottom: i32,
     pub cov: Vec<u8>,
 }
 
