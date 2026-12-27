@@ -1,0 +1,51 @@
+//! Opens a window through the public API and shows a moving gradient, or says why it can't.
+
+#![dialect(Rust)]
+
+use win::{Event, Window};
+
+const W: u32 = 320;
+const H: u32 = 240;
+
+fn run() -> Result<(), win::Fail> {
+    let mut window = Window::open("win", W, H)?;
+    let mut px = Vec::new();
+    for frame in 0..30u32 {
+        px.clear();
+        for y in 0..H {
+            for x in 0..W {
+                px.push(x.wrapping_add(frame.wrapping_mul(8)) as u8);
+                px.push(y as u8);
+                px.push(frame.wrapping_mul(8) as u8);
+                px.push(255);
+            }
+        }
+        window.present(W, H, &px)?;
+        for event in window.poll()? {
+            if let Event::Close = event {
+                return Ok(());
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn main() {
+    let unset = match std::env::var("DISPLAY") {
+        Ok(name) => name.is_empty(),
+        Err(_) => true,
+    };
+    if unset {
+        println!("SKIP DISPLAY is unset");
+        return;
+    }
+    match run() {
+        Ok(()) => println!("ok"),
+        Err(error) => {
+            println!("failed: code {}: {}", error.code, error.msg);
+            std::process::exit(1);
+        }
+    }
+}

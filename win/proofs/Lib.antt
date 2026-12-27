@@ -1,0 +1,25 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.win.crate.needs use measure-padding-returns-clause-aligned-goal, measure-rows_that_fit-prove-goal
+from RattleGenerated.Prelude use ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.Nat use div-mul-le_self, lt-div-mul-add, mul-le-mul_right
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- measure: `% 4` is linear, so omega reads it.
+pub measure-padding-returns-clause-aligned {𝓁} : measure-padding-returns-clause-aligned-goal {𝓁}
+measure-padding-returns-clause-aligned known = first_of (omega, grind)
+
+rows_spanned : (limit stride left fit : ℕ)
+    → fit ≡ limit / stride
+    → 0 < stride
+    → (fit * stride ≤ limit) × (left ≤ fit → left * stride ≤ limit) × (limit < (fit + 1) * stride)
+rows_spanned limit stride left fit is positive =
+    let low : fit * stride ≤ limit = rw is (div-mul-le_self limit stride) in
+    let high : limit < fit * stride + stride = rw is (lt-div-mul-add {a = limit} positive) in
+    (low, λ fewer. omega only (mul-le-mul_right stride fewer, low), omega only high)
+
+pub measure-rows_that_fit-prove {𝓁} : measure-rows_that_fit-prove-goal {𝓁}
+measure-rows_that_fit-prove known =
+    rows_spanned known.args.limit known.args.stride known.args.left known.fit.result known.fit.is grind

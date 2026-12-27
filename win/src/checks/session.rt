@@ -1,0 +1,177 @@
+//! Whole sessions against a scripted server: the other end of a socket pair, whose answers are written ahead.
+
+#![dialect(Rust)]
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+
+use crate::checks::setup::reply;
+use crate::wire::{put_u16, put_u32, put_zeros, u32_at};
+use crate::{BROKEN, Event, NO_DISPLAY, Window, X_ERROR};
+
+/// A 32-byte packet that starts with `kind`, `detail`, the sequence number and `words`.
+fn packet(kind: u8, detail: u8, sequence: u16, words: &[u32]) -> Vec<u8> {
+    let mut b = vec![kind, detail];
+    put_u16(&mut b, sequence);
+    for &word in words {
+        put_u32(&mut b, word);
+    }
+    b.resize(32, 0);
+    b
+}
+
+/// The answers to everything that opening asks, from a server without XKB. Atoms are 101 to 105.
+fn script() -> Vec<u8> {
+    let mut all = reply(0x21);
+    // The setup reply's length, which its own tests don't need.
+    let words = ((all.len() - 8) / 4) as u16;
+    let [low, high] = words.to_le_bytes();
+    all[6] = low;
+    all[7] = high;
+    for n in 1..=5u16 {
+        all.extend_from_slice(&packet(1, 0, n, &[0, 100 + n as u32]));
+    }
+    all.extend_from_slice(&packet(1, 0, 6, &[]));
+    // Keycode 8 + i has keysym 0x61 + i.
+    all.extend_from_slice(&packet(1, 1, 7, &[248]));
+    for i in 0..248 {
+        put_u32(&mut all, 0x61 + i);
+    }
+    all.extend_from_slice(&packet(1, 0, 8, &[]));
+    // CreateWindow, four properties, CreateGC and MapWindow have no replies.
+    all.extend_from_slice(&packet(1, 0, 16, &[]));
+    all
+}
+
+fn opened(extra: &[u8]) -> (Window, UnixStream) {
+    let (ours, mut server) = UnixStream::pair().unwrap();
+    let mut all = script();
+    all.extend_from_slice(extra);
+    server.write_all(&all).unwrap();
+    (Window::over(ours, b"0123456789abcdef", 0, "t\u{e9}st", 320, 200).unwrap(), server)
+}
+
+/// Everything that the client sent. The client has to be gone.
+fn sent(mut server: UnixStream) -> Vec<u8> {
+    let mut all = Vec::new();
+    server.read_to_end(&mut all).unwrap();
+    all
+}
+
+#[test]
+fn opening_sends_the_cookie_and_then_whole_requests() {
+    let (window, server) = opened(&[]);
+    assert_eq!(window.size(), (320, 200));
+    drop(window);
+    let all = sent(server);
+    assert_eq!(&all[..12], &[b'l', 0, 11, 0, 0, 0, 18, 0, 16, 0, 0, 0]);
+    assert_eq!(&all[12..30], b"MIT-MAGIC-COOKIE-1");
+    assert_eq!(&all[32..48], b"0123456789abcdef");
+    // Each request's length leads to the next, up to the end.
+    let mut at = 48;
+    let mut opcodes = Vec::new();
+    while at < all.len() {
+        opcodes.push(all[at]);
+        let words = all[at + 2] as usize | (all[at + 3] as usize) << 8;
+        assert!(words > 0);
+        at += words * 4;
+    }
+    assert_eq!(at, all.len());
+    assert_eq!(opcodes, vec![16, 16, 16, 16, 16, 98, 101, 119, 1, 18, 18, 18, 18, 55, 8, 43]);
+}
+
+#[test]
+fn what_came_before_the_server_went_away_is_still_delivered() {
+    // KeyPress of keycode 8, whose state is at byte 28. FocusIn. Two motions in a row.
+    let mut extra = packet(2, 8, 16, &[]);
+    extra.extend_from_slice(&packet(9, 0, 16, &[]));
+    for x in [5, 6] {
+        extra.extend_from_slice(&packet(6, 0, 16, &[0, 0, 0, 0, 0, x]));
+    }
+    let (mut window, server) = opened(&extra);
+    drop(server);
+    let want = vec![
+        Event::Key { code: 8, sym: 0x61, down: true, mods: 0 },
+        Event::Text('a'),
+        Event::Focus(true),
+        Event::Move(6.0, 0.0),
+    ];
+    assert_eq!(window.poll().unwrap(), want);
+    assert_eq!(window.poll().unwrap_err().code, BROKEN);
+    assert_eq!(window.poll().unwrap_err().code, BROKEN);
+}
+
+#[test]
+fn an_x_error_is_reported_once() {
+    let (mut window, mut server) = opened(&[]);
+    server.write_all(&packet(0, 8, 17, &[])).unwrap();
+    server.write_all(&packet(9, 0, 17, &[])).unwrap();
+    assert_eq!(window.poll().unwrap_err().code, X_ERROR + 8);
+    assert_eq!(window.poll().unwrap(), vec![Event::Focus(true)]);
+    assert_eq!(window.poll().unwrap(), vec![]);
+}
+
+#[test]
+fn a_ping_goes_back_to_the_root() {
+    let (mut window, mut server) = opened(&[]);
+    let id = window.id;
+    server.write_all(&packet(33, 32, 16, &[id, 101, 103, 77, id])).unwrap();
+    assert_eq!(window.poll().unwrap(), vec![]);
+    drop(window);
+    let all = sent(server);
+    let last = &all[all.len() - 44..];
+    assert_eq!(last[0], 25);
+    assert_eq!(u32_at(last, 4), Some(0x100));
+    // The event itself: the same but for its window.
+    assert_eq!(last[12], 33);
+    assert_eq!(u32_at(last, 16), Some(0x100));
+    assert_eq!(u32_at(last, 24), Some(103));
+    assert_eq!(u32_at(last, 28), Some(77));
+}
+
+#[test]
+fn an_exposed_window_is_painted_again() {
+    let (mut window, mut server) = opened(&[]);
+    window.present(1, 1, &[1, 2, 3, 255]).unwrap();
+    server.write_all(&packet(12, 0, 17, &[])).unwrap();
+    assert_eq!(window.poll().unwrap(), vec![]);
+    drop(window);
+    let all = sent(server);
+    let (rest, last) = all.split_at(all.len() - 28);
+    assert_eq!(last, &rest[rest.len() - 28..]);
+    assert_eq!(last[0], 72);
+    assert_eq!(&last[24..], &[3, 2, 1, 0]);
+}
+
+#[test]
+fn a_picture_of_the_wrong_length_is_refused() {
+    let (mut window, _server) = opened(&[]);
+    assert!(window.present(2, 2, &[0; 15]).is_err());
+    assert!(window.present(u32::MAX, u32::MAX, &[]).is_err());
+    window.present(0, 7, &[]).unwrap();
+}
+
+#[test]
+fn an_answer_that_is_cut_anywhere_is_an_error() {
+    let all = script();
+    let mut length = 0;
+    while length < all.len() {
+        let (ours, mut server) = UnixStream::pair().unwrap();
+        server.write_all(&all[..length]).unwrap();
+        drop(server);
+        assert!(Window::over(ours, b"", 0, "", 1, 1).is_err());
+        length += 13;
+    }
+}
+
+#[test]
+fn a_refusal_gives_the_servers_reason() {
+    let (ours, mut server) = UnixStream::pair().unwrap();
+    let mut answer = vec![0, 2, 11, 0, 0, 0, 1, 0];
+    answer.extend_from_slice(b"no");
+    put_zeros(&mut answer, 2);
+    server.write_all(&answer).unwrap();
+    let Err(error) = Window::over(ours, b"", 0, "", 1, 1) else { panic!("it opened") };
+    assert_eq!(error.code, NO_DISPLAY);
+    assert_eq!(error.msg, "X server refused: no");
+}

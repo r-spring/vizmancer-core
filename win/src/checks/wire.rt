@@ -1,0 +1,22 @@
+#![dialect(Rust)]
+
+use crate::wire::*;
+
+#[test]
+fn reads_little_endian_and_stops_at_the_end() {
+    let b = [1, 2, 3, 0x84, 5];
+    assert_eq!(u32_at(&b, 0), Some(0x8403_0201));
+    assert_eq!(u32_at(&b, 2), None);
+    assert_eq!(i16_at(&b, 2), Some(0x8403u16 as i16));
+    assert_eq!(u16_at(&b, usize::MAX), None);
+}
+
+#[test]
+fn a_request_has_its_length_in_words() {
+    let mut out = vec![9, 9, 9, 9];
+    let start = begin(&mut out, 16, 7);
+    put_padded(&mut out, b"abcde");
+    out.push(1);
+    end(&mut out, start);
+    assert_eq!(out, vec![9, 9, 9, 9, 16, 7, 4, 0, 97, 98, 99, 100, 101, 0, 0, 0, 1, 0, 0, 0]);
+}

@@ -1,0 +1,141 @@
+#![dialect(Rust)]
+
+use crate::pixels::Layout;
+use crate::setup::{parse_setup, refusal};
+use crate::{BROKEN, NO_DISPLAY};
+
+fn p16(b: &mut Vec<u8>, v: u16) {
+    b.extend_from_slice(&v.to_le_bytes());
+}
+
+fn p32(b: &mut Vec<u8>, v: u32) {
+    b.extend_from_slice(&v.to_le_bytes());
+}
+
+fn zeros(b: &mut Vec<u8>, n: usize) {
+    for _ in 0..n {
+        b.push(0);
+    }
+}
+
+fn visual(b: &mut Vec<u8>, id: u32, class: u8) {
+    p32(b, id);
+    b.push(class);
+    b.push(8);
+    p16(b, 256);
+    p32(b, 0xff0000);
+    p32(b, 0xff00);
+    p32(b, 0xff);
+    zeros(b, 4);
+}
+
+fn depth(b: &mut Vec<u8>, bits: u8, visuals: u16) {
+    b.push(bits);
+    b.push(0);
+    p16(b, visuals);
+    zeros(b, 4);
+}
+
+fn screen(b: &mut Vec<u8>, root: u32, w: u16, root_visual: u32) {
+    p32(b, root);
+    p32(b, 7);
+    p32(b, 0xffffff);
+    p32(b, 0);
+    p32(b, 0);
+    p16(b, w);
+    p16(b, 600);
+    zeros(b, 8);
+    p32(b, root_visual);
+    b.push(0);
+    b.push(0);
+    b.push(24);
+    b.push(2);
+    // A depth with no visuals, then the root depth with two.
+    depth(b, 1, 0);
+    depth(b, 24, 2);
+    visual(b, 0x20, 2);
+    visual(b, 0x21, 4);
+}
+
+/// A whole success reply of a server with two screens.
+pub(crate) fn reply(second_visual: u32) -> Vec<u8> {
+    let mut b = vec![1, 0];
+    p16(&mut b, 11);
+    p16(&mut b, 0);
+    p16(&mut b, 0);
+    p32(&mut b, 1);
+    p32(&mut b, 0x0040_0000);
+    p32(&mut b, 0x001f_ffff);
+    p32(&mut b, 256);
+    p16(&mut b, 5);
+    p16(&mut b, 65535);
+    b.extend_from_slice(&[2, 2, 0, 0, 32, 32, 8, 255]);
+    zeros(&mut b, 4);
+    b.extend_from_slice(b"maker");
+    zeros(&mut b, 3);
+    b.extend_from_slice(&[1, 1, 32, 0, 0, 0, 0, 0]);
+    b.extend_from_slice(&[24, 32, 32, 0, 0, 0, 0, 0]);
+    screen(&mut b, 0x100, 800, 0x21);
+    screen(&mut b, 0x200, 1024, second_visual);
+    b
+}
+
+fn code(b: &[u8], at: u32) -> i32 {
+    match parse_setup(b, at) {
+        Ok(_) => 0,
+        Err(e) => e.code,
+    }
+}
+
+#[test]
+fn the_wanted_screen_is_read_past_the_one_before_it() {
+    let s = parse_setup(&reply(0x21), 1).unwrap();
+    assert_eq!((s.id_base, s.id_mask, s.max_request), (0x0040_0000, 0x001f_ffff, 262_140));
+    assert_eq!((s.min_key, s.max_key), (8, 255));
+    assert_eq!((s.root, s.root_w, s.root_h, s.black), (0x200, 1024, 600, 0));
+    assert_eq!((s.visual, s.depth), (0x21, 24));
+    assert_eq!(Some(s.layout), Layout::new(32, 32, false, 0xff0000, 0xff00, 0xff));
+    assert_eq!(parse_setup(&reply(0x21), 0).unwrap().root, 0x100);
+}
+
+#[test]
+fn every_truncation_is_a_broken_server() {
+    let full = reply(0x21);
+    for n in 0..full.len() {
+        assert_eq!(code(&full[..n], 0), BROKEN, "length {}", n);
+        assert_eq!(code(&full[..n], 1), BROKEN, "length {}", n);
+    }
+}
+
+#[test]
+fn a_screen_or_visual_that_cannot_be_used_is_no_display() {
+    assert_eq!(code(&reply(0x21), 2), NO_DISPLAY);
+    // Class 2 is not TrueColor, and 0x99 is not listed.
+    assert_eq!(code(&reply(0x20), 1), NO_DISPLAY);
+    assert_eq!(code(&reply(0x99), 1), NO_DISPLAY);
+}
+
+#[test]
+fn impossible_fields_are_a_broken_server() {
+    let mut b = reply(0x21);
+    b[18] = 0;
+    b[16] = 0;
+    b[17] = 0;
+    assert_eq!(code(&b, 0), BROKEN);
+    let mut b = reply(0x21);
+    b[35] = 7;
+    assert_eq!(code(&b, 0), BROKEN);
+}
+
+#[test]
+fn a_refusal_carries_the_servers_reason() {
+    let mut b = vec![0, 3, 11, 0, 0, 0, 1, 0];
+    b.extend_from_slice(b"no!\0");
+    let e = refusal(&b);
+    assert_eq!((e.code, e.msg.as_str()), (NO_DISPLAY, "X server refused: no!"));
+    let mut b = vec![2, 0, 0, 0, 0, 0, 2, 0];
+    b.extend_from_slice(b"who are\0");
+    assert_eq!(refusal(&b).msg, "X server refused: who are");
+    assert_eq!(refusal(&[0, 200]).msg, "X server refused: ");
+    assert_eq!(refusal(&[]).code, BROKEN);
+}
