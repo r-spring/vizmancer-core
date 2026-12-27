@@ -2,7 +2,7 @@
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
-use crate::{obj_read, obj_write, Mesh};
+use mesh::{obj_read, obj_write, Mesh};
 
 fn check_obj_triangle_roundtrip_exact() -> bool {
     let m = Mesh {

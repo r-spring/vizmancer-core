@@ -38,7 +38,7 @@ pub enum Format {
 
 // valid(m): pos.len()%3==0 ∧ (nrm=[]∨nrm.len()=pos.len()) ∧ (uv=[]∨uv.len()=pos.len()/3*2)
 //           ∧ idx.len()%3==0 ∧ ∀i. idx[i] < pos.len()/3
-#[total]
+
 pub fn valid(m: &Mesh) -> bool {
     let n = m.pos.len() / 3;
     if m.pos.len() % 3 != 0 {

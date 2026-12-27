@@ -2,7 +2,7 @@
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
-use crate::{obj_read, obj_write, ply_read, ply_write, stl_read, stl_write, valid, Mesh};
+use mesh::{obj_read, obj_write, ply_read, ply_write, stl_read, stl_write, valid, Mesh};
 
 fn tri() -> Mesh {
     Mesh {
