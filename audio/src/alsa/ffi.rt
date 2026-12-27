@@ -4,7 +4,8 @@
 //! functions below that check each `requires` at run time.
 //!
 //! What stays assumed: only `open` makes a `Pcm` (nothing forges one by unsafe code), the ALSA configuration
-//! and its plugins are sound, and libasound needs no more stack than the link's `--foreign-stack`.
+//! and its plugins are sound, and libasound needs no more stack than the link's `--foreign-stack`. `open`'s contract
+//! allows any name, even one that makes a plugin write a file or run a command; `device_name` in alsa.rt refuses those.
 
 #![dialect(Rattle)]
 
