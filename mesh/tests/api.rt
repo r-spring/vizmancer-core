@@ -28,24 +28,24 @@ fn bad_index_is_invalid() {
 #[test]
 fn obj_roundtrip() {
     let m = tri();
-    let b = obj_write(&m).unwrap();
-    let r = obj_read(&b).unwrap();
+    let b = obj_write(&m).ok().unwrap();
+    let r = obj_read(&b).ok().unwrap();
     assert!(r.idx == m.idx);
 }
 
 #[test]
 fn ply_roundtrip() {
     let m = tri();
-    let b = ply_write(&m).unwrap();
-    let r = ply_read(&b).unwrap();
+    let b = ply_write(&m).ok().unwrap();
+    let r = ply_read(&b).ok().unwrap();
     assert!(r.idx == m.idx);
 }
 
 #[test]
 fn stl_roundtrip_triangles() {
     let m = tri();
-    let b = stl_write(&m).unwrap();
-    let r = stl_read(&b).unwrap();
+    let b = stl_write(&m).ok().unwrap();
+    let r = stl_read(&b).ok().unwrap();
     assert!(r.idx.len() == 3);
 }
 

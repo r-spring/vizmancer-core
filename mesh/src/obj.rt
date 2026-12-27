@@ -1,0 +1,227 @@
+// Wavefront OBJ (ASCII) reader and writer. Status: UNCHECKED (no compiler or proof run yet).
+// Read: v, vt, vn, f (a, a/b, a//c, a/b/c; negative = relative), # comments. Other keywords
+// are ignored. Faces are fan-triangulated. Extra numbers on v/vt/vn (w, colors) are ignored.
+// Fail codes: 1 = bad input or invalid mesh, 2 = unsupported (one vertex needs two uvs/normals).
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use crate::{valid, Fail, Mesh};
+
+/// One face corner, as 0-based indices into the v, vt and vn lists.
+#[derive(Clone, Copy)]
+struct Corner {
+    v: usize,
+    t: Option<usize>,
+    n: Option<usize>,
+}
+
+fn fail(code: i32, msg: &str) -> Fail {
+    Fail { code, msg: String::from(msg) }
+}
+
+/// Appends the first `dim` words as finite floats.
+fn floats(words: &[&str], dim: usize, out: &mut Vec<f32>) -> Option<()> {
+    for i in 0..dim {
+        let x: f32 = words.get(i)?.parse().ok()?;
+        if !x.is_finite() {
+            return None;
+        }
+        out.push(x);
+    }
+    Some(())
+}
+
+/// A 1-based or negative (relative to the end) reference into `count` items so far.
+fn index(word: &str, count: usize) -> Option<usize> {
+    let (back, digits) = match word.strip_prefix("-") {
+        Some(rest) => (true, rest),
+        None => (false, word),
+    };
+    let k: usize = digits.parse().ok()?;
+    if k == 0 || k > count {
+        return None;
+    }
+    Some(if back { count - k } else { k - 1 })
+}
+
+/// `a`, `a/b`, `a//c` or `a/b/c`; `counts` are the v, vt, vn read so far.
+fn corner(word: &str, counts: (usize, usize, usize)) -> Option<Corner> {
+    let mut parts = word.split('/');
+    let v = index(parts.next()?, counts.0)?;
+    let t = match parts.next() {
+        None | Some("") => None,
+        Some(s) => Some(index(s, counts.1)?),
+    };
+    let n = match parts.next() {
+        None => None,
+        Some(s) => Some(index(s, counts.2)?),
+    };
+    if parts.next().is_some() || v > u32::MAX as usize {
+        return None;
+    }
+    Some(Corner { v, t, n })
+}
+
+/// Turns the vt list (`uv`, dim 2) or vn list (dim 3) into one entry per vertex.
+/// Empty if no face refers to it (a file without faces keeps a list that matches v one to one).
+fn per_vertex(src: &[f32], uv: bool, verts: usize, corners: &[Corner]) -> Result<Vec<f32>, Fail> {
+    let dim: usize = if uv { 2 } else { 3 };
+    let matches = src.len() == verts * dim;
+    let mut referred = false;
+    for c in corners {
+        referred |= if uv { c.t.is_some() } else { c.n.is_some() };
+    }
+    if !referred && !(corners.is_empty() && matches) {
+        return Ok(Vec::new());
+    }
+    // Vertices that no face uses keep the entry at their own position, else zeros.
+    let mut out: Vec<f32> = Vec::new();
+    for i in 0..verts * dim {
+        out.push(if matches { src.get(i).copied().unwrap_or(0.0) } else { 0.0 });
+    }
+    let mut set: Vec<bool> = vec![false; verts];
+    for c in corners {
+        let k = match if uv { c.t } else { c.n } {
+            Some(k) => k,
+            None => return Err(fail(2, "obj_read: only some face corners have vt/vn")),
+        };
+        let seen = match set.get_mut(c.v) {
+            Some(flag) => std::mem::replace(flag, true),
+            None => return Err(fail(1, "obj_read: vertex index out of range")),
+        };
+        for j in 0..dim {
+            match (src.get(k * dim + j), out.get_mut(c.v * dim + j)) {
+                (Some(&x), Some(slot)) => {
+                    if seen && *slot != x {
+                        return Err(fail(2, "obj_read: one vertex has two different vt/vn"));
+                    }
+                    *slot = x;
+                }
+                _ => return Err(fail(1, "obj_read: vt/vn index out of range")),
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn obj_read(b: &[u8]) -> Result<Mesh, Fail> {
+    let mut pos: Vec<f32> = Vec::new();
+    let mut vt: Vec<f32> = Vec::new();
+    let mut vn: Vec<f32> = Vec::new();
+    let mut corners: Vec<Corner> = Vec::new(); // three per triangle
+    let b = b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(b); // UTF-8 byte order mark
+    for raw in b.split(|&c| c == b'\n') {
+        let line = raw.split(|&c| c == b'#').next().unwrap_or(raw).trim_ascii();
+        let key = line.split(|c| c.is_ascii_whitespace()).next().unwrap_or(line);
+        // Names may be in any encoding; everything else must be plain ASCII.
+        if key == b"o" || key == b"g" || key == b"usemtl" || key == b"mtllib" {
+            continue;
+        }
+        for c in line {
+            if !c.is_ascii_graphic() && !c.is_ascii_whitespace() {
+                return Err(fail(1, "obj_read: not ASCII text"));
+            }
+        }
+        let text = match std::str::from_utf8(line) {
+            Ok(text) => text,
+            Err(_) => return Err(fail(1, "obj_read: not ASCII text")),
+        };
+        let words: Vec<&str> = text.split_ascii_whitespace().collect();
+        let args: &[&str] = words.get(1..).unwrap_or(&[]);
+        match words.first().copied() {
+            Some("v") => {
+                if floats(args, 3, &mut pos).is_none() {
+                    return Err(fail(1, "obj_read: bad v line"));
+                }
+            }
+            Some("vt") => {
+                if floats(args, 2, &mut vt).is_none() {
+                    return Err(fail(1, "obj_read: bad vt line"));
+                }
+            }
+            Some("vn") => {
+                if floats(args, 3, &mut vn).is_none() {
+                    return Err(fail(1, "obj_read: bad vn line"));
+                }
+            }
+            Some("f") => {
+                let counts = (pos.len() / 3, vt.len() / 2, vn.len() / 3);
+                let mut face: Vec<Corner> = Vec::new();
+                for word in args {
+                    match corner(word, counts) {
+                        Some(c) => face.push(c),
+                        None => return Err(fail(1, "obj_read: bad face index")),
+                    }
+                }
+                if face.len() < 3 {
+                    return Err(fail(1, "obj_read: face with fewer than 3 corners"));
+                }
+                for i in 2..face.len() {
+                    if let (Some(&a), Some(&p), Some(&q)) = (face.get(0), face.get(i - 1), face.get(i)) {
+                        corners.push(a);
+                        corners.push(p);
+                        corners.push(q);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let verts = pos.len() / 3;
+    let uv = per_vertex(&vt, true, verts, &corners)?;
+    let nrm = per_vertex(&vn, false, verts, &corners)?;
+    let mut idx: Vec<u32> = Vec::new();
+    for c in &corners {
+        idx.push(c.v as u32); // corner() checked that it fits
+    }
+    let m = Mesh { pos, nrm, uv, idx };
+    if !valid(&m) {
+        return Err(fail(1, "obj_read: invalid mesh"));
+    }
+    Ok(m)
+}
+
+/// One `key x y ..` line per `dim` floats. `{}` prints an f32 as the shortest decimal that
+/// parses back to the same value, so the round trip is exact.
+fn put(out: &mut String, key: &str, src: &[f32], dim: usize) -> Result<(), Fail> {
+    for (i, x) in src.iter().enumerate() {
+        if !x.is_finite() {
+            return Err(fail(1, "obj_write: NaN or infinity"));
+        }
+        if i % dim == 0 {
+            out.push_str(key);
+        }
+        out.push_str(&format!(" {}", x));
+        if i % dim == dim - 1 {
+            out.push_str("\n");
+        }
+    }
+    Ok(())
+}
+
+pub fn obj_write(m: &Mesh) -> Result<Vec<u8>, Fail> {
+    if !valid(m) {
+        return Err(fail(1, "obj_write: invalid mesh"));
+    }
+    let mut out = String::new();
+    put(&mut out, "v", &m.pos, 3)?;
+    put(&mut out, "vn", &m.nrm, 3)?;
+    put(&mut out, "vt", &m.uv, 2)?;
+    for (i, &v) in m.idx.iter().enumerate() {
+        if i % 3 == 0 {
+            out.push_str("f");
+        }
+        let k = v as u64 + 1;
+        let word = match (m.uv.is_empty(), m.nrm.is_empty()) {
+            (true, true) => format!(" {}", k),
+            (false, true) => format!(" {}/{}", k, k),
+            (true, false) => format!(" {}//{}", k, k),
+            (false, false) => format!(" {}/{}/{}", k, k, k),
+        };
+        out.push_str(&word);
+        if i % 3 == 2 {
+            out.push_str("\n");
+        }
+    }
+    Ok(out.into_bytes())
+}

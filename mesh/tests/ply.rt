@@ -1,0 +1,78 @@
+// PLY tests. Headless, no devices. Status: UNCHECKED (not yet compiled).
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use crate::{ply_read, ply_write, Mesh};
+
+fn tri() -> Mesh {
+    Mesh {
+        pos: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        nrm: Vec::new(),
+        uv: Vec::new(),
+        idx: vec![0, 1, 2],
+    }
+}
+
+fn read(b: &[u8]) -> Mesh {
+    match ply_read(b) {
+        Ok(m) => m,
+        Err(_) => panic!("ply_read failed"),
+    }
+}
+
+fn write(m: &Mesh) -> Vec<u8> {
+    match ply_write(m) {
+        Ok(b) => b,
+        Err(_) => panic!("ply_write failed"),
+    }
+}
+
+#[test]
+fn binary_triangle_roundtrip() {
+    let mut m = tri();
+    m.nrm = vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0];
+    m.uv = vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0];
+    let r = read(&write(&m));
+    assert!(r.pos == m.pos);
+    assert!(r.nrm == m.nrm);
+    assert!(r.uv == m.uv);
+    assert!(r.idx == m.idx);
+}
+
+#[test]
+fn ascii_triangle() {
+    let r = read(
+        b"ply\r\nformat ascii 1.0\r\ncomment test\r\nelement vertex 3\r\n\
+property float x\r\nproperty float y\r\nproperty float z\r\nproperty uchar red\r\n\
+element face 1\r\nproperty list uchar int vertex_index\r\nend_header\r\n\
+0 0 0 255\r\n1.0 0 0 0\r\n0 1e0 0 7\r\n3 0 1 2\r\n",
+    );
+    assert!(r.pos == tri().pos);
+    assert!(r.idx == tri().idx);
+}
+
+#[test]
+fn quad_is_fan_triangulated() {
+    let r = read(
+        b"ply\nformat ascii 1.0\nelement vertex 4\nproperty float x\nproperty float y\n\
+property float z\nelement face 1\nproperty list uchar uint vertex_indices\nend_header\n\
+0 0 0\n1 0 0\n1 1 0\n0 1 0\n4 0 1 2 3\n",
+    );
+    assert!(r.idx == vec![0, 1, 2, 0, 2, 3]);
+}
+
+#[test]
+fn bad_index_is_err() {
+    let r = ply_read(
+        b"ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\n\
+property float z\nelement face 1\nproperty list uchar uint vertex_indices\nend_header\n\
+0 0 0\n1 0 0\n0 1 0\n3 0 1 3\n",
+    );
+    assert!(r.is_err());
+}
+
+#[test]
+fn truncated_binary_is_err() {
+    let b = write(&tri());
+    assert!(ply_read(&b[..b.len() - 1]).is_err());
+}

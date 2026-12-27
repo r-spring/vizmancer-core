@@ -1,7 +1,15 @@
-// mesh: OBJ, PLY, STL read+write. Signatures and contracts only (v1).
-// STATUS: UNCHECKED. No Rattle compiler or proof run yet. Bodies are stubs.
+// mesh: OBJ, PLY, STL read+write.
+// STATUS: UNCHECKED. No Rattle compiler or proof run yet.
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
+
+mod obj;
+mod ply;
+mod stl;
+
+pub use obj::{obj_read, obj_write};
+pub use ply::{ply_read, ply_write};
+pub use stl::{stl_read, stl_write};
 
 // Errors: INTERFACES errors rule.
 #[derive(Drop)]
@@ -29,42 +37,36 @@ pub enum Format {
     Stl,
 }
 
-// Contract valid(m): pos.len()%3==0 ∧ (nrm=[]∨nrm.len()=pos.len()) ∧ (uv=[]∨uv.len()=pos.len()/3*2)
-//                    ∧ idx.len()%3==0 ∧ ∀i. idx[i] < pos.len()/3
+// valid(m): pos.len()%3==0 ∧ (nrm=[]∨nrm.len()=pos.len()) ∧ (uv=[]∨uv.len()=pos.len()/3*2)
+//           ∧ idx.len()%3==0 ∧ ∀i. idx[i] < pos.len()/3
 #[total]
 pub fn valid(m: &Mesh) -> bool {
-    false
+    let n = m.pos.len() / 3;
+    if m.pos.len() % 3 != 0 {
+        return false;
+    }
+    if !(m.nrm.is_empty() || m.nrm.len() == m.pos.len()) {
+        return false;
+    }
+    if !(m.uv.is_empty() || m.uv.len() == n * 2) {
+        return false;
+    }
+    if m.idx.len() % 3 != 0 {
+        return false;
+    }
+    for &i in &m.idx {
+        if (i as usize) >= n {
+            return false;
+        }
+    }
+    true
 }
 
-// Contract (all readers): never panic on bad input. Returns Err unless the
-// result satisfies valid(). Read output of a well-formed file is valid().
-// Contract (all writers): Err if !valid(m). Else Ok(bytes) with read(write(m)) ≈ m
+// Contract (readers): never panic on bad input. Returns Err unless the
+// result satisfies valid(). Output of a well-formed file is valid().
+// Contract (writers): Err if !valid(m). Else Ok(bytes) with read(write(m)) ≈ m
 // (f32 exact for PLY-binary and STL; OBJ and PLY-ascii exact by shortest round-trip print).
 // STL drops shared vertices: read(stl_write(m)) = same triangles, vertices duplicated.
-
-pub fn obj_read(b: &[u8]) -> Result<Mesh, Fail> {
-    Err(Fail { code: 1, msg: String::from("obj_read: not implemented") })
-}
-
-pub fn obj_write(m: &Mesh) -> Result<Vec<u8>, Fail> {
-    Err(Fail { code: 1, msg: String::from("obj_write: not implemented") })
-}
-
-pub fn ply_read(b: &[u8]) -> Result<Mesh, Fail> {
-    Err(Fail { code: 1, msg: String::from("ply_read: not implemented") })
-}
-
-pub fn ply_write(m: &Mesh) -> Result<Vec<u8>, Fail> {
-    Err(Fail { code: 1, msg: String::from("ply_write: not implemented") })
-}
-
-pub fn stl_read(b: &[u8]) -> Result<Mesh, Fail> {
-    Err(Fail { code: 1, msg: String::from("stl_read: not implemented") })
-}
-
-pub fn stl_write(m: &Mesh) -> Result<Vec<u8>, Fail> {
-    Err(Fail { code: 1, msg: String::from("stl_write: not implemented") })
-}
 
 pub fn read(b: &[u8], f: Format) -> Result<Mesh, Fail> {
     match f {
