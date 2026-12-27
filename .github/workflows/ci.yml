@@ -1,0 +1,172 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      skip: ${{ steps.p.outputs.skip }}
+      crates: ${{ steps.p.outputs.crates }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: p
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          skip=false
+          # PR checkout = merge commit; HEAD^1 = base. Diff error => not skipped.
+          if [ "$EVENT" = pull_request ] && files=$(git diff --no-renames --name-only HEAD^1 HEAD) \
+             && [ -n "$files" ] && ! grep -qv '\.md$' <<<"$files"; then
+            skip=true
+          fi
+          list=()
+          for f in */CRATE.txt; do
+            [ -f "$f" ] || continue
+            d=${f%/CRATE.txt}
+            if ! [[ $d =~ ^[a-z0-9_-]+$ ]]; then echo "::error::FAIL bad crate dir name"; exit 1; fi
+            list+=("\"$d\"")
+          done
+          crates="[$(IFS=,; echo "${list[*]}")]"
+          echo "skip=$skip crates=$crates"
+          printf 'skip=%s\ncrates=%s\n' "$skip" "$crates" >>"$GITHUB_OUTPUT"
+
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: lint
+        run: |
+          rc=0
+          fail() { echo "::error::FAIL $*"; rc=1; }
+          if [ -d build ]; then
+            while IFS= read -r -d '' f; do
+              case $f in
+                *.sh) ;;
+                *) grep -aqE '^#!.*[/ ](ba)?sh( |$)' < <(head -n1 "$f") || continue ;;
+              esac
+              bash -n "$f" || fail "bash -n $f"
+              shellcheck --severity=warning "$f" || fail "shellcheck $f"
+            done < <(find build -type f -print0)
+          fi
+          for d in gfx shade png audio win; do
+            [ -d "$d" ] || continue
+            s=0
+            hits=$(grep -rnIE --exclude='*.md' -e '--unproved' -e 'proved[[:space:]]*=[[:space:]]*False' "$d") || s=$?
+            case $s in
+              0) while IFS= read -r h; do fail "unproved forbidden: $(cut -d: -f1,2 <<<"$h")"; done <<<"$hits" ;;
+              1) ;;
+              *) fail "grep error in $d" ;;
+            esac
+          done
+          for d in */; do
+            d=${d%/}
+            case $d in
+              gfx|shade|png|audio|win) [ -f "$d/CRATE.txt" ] || [ -n "$(find "$d" -name '*.rt' -print -quit)" ] || continue ;;
+              *) [ -f "$d/CRATE.txt" ] || continue ;;
+            esac
+            if [ ! -f "$d/CRATE.txt" ]; then fail "$d: no CRATE.txt"; continue; fi
+            n=0
+            for k in deps clibs axioms; do
+              n=$((n+1))
+              [[ $(sed -n "${n}p" "$d/CRATE.txt") == "$k="* ]] || fail "$d/CRATE.txt line $n must be $k="
+            done
+          done
+          exit "$rc"
+
+  vz:
+    needs: plan
+    if: needs.plan.outputs.skip != 'true' && needs.plan.outputs.crates != '[]'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: ${{ fromJSON(needs.plan.outputs.crates) }}
+    env:
+      CRATE: ${{ matrix.crate }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: system libs
+        run: |
+          case $CRATE in
+            gfx|draw2d) pkgs=(libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers) ;;
+            audio) pkgs=(libasound2-dev) ;;
+            win) pkgs=(xvfb xauth) ;;
+            *) exit 0 ;;
+          esac
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq "${pkgs[@]}" >/dev/null
+      # compiler, its source and packed std, each checked by build/vz; crates' proofs are never cached
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/vizmancer
+          key: vizmancer-${{ runner.os }}-${{ hashFiles('build/toolchain.*', 'build/std.sha256') }}
+      - name: vz test
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          log=$RUNNER_TEMP/vz-$CRATE.log
+          cmd=(build/vz test "$CRATE")
+          if [ "$CRATE" = win ]; then cmd=(xvfb-run -a "${cmd[@]}"); fi
+          rc=0
+          "${cmd[@]}" 2>&1 | tee "$log" || rc=$?
+          mkdir -p out && cp "$log" out/
+          if [ "$rc" -ne 0 ]; then
+            n=0
+            while IFS= read -r line; do
+              line=${line//'%'/%25}
+              echo "::error::${line//$'\r'/}"
+              n=$((n+1))
+            done < <(grep -aw FAIL "$log")
+            [ "$n" -gt 0 ] || echo "::error::FAIL vz test $CRATE exit=$rc (no FAIL line)"
+          fi
+          exit "$rc"
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: logs-${{ matrix.crate }}
+          path: out/**/*.log
+          retention-days: 3
+          if-no-files-found: ignore
+
+  ci:
+    needs: [plan, lint, vz]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: verdict
+        env:
+          PLAN: ${{ needs.plan.result }}
+          LINT: ${{ needs.lint.result }}
+          VZ: ${{ needs.vz.result }}
+          SKIP: ${{ needs.plan.outputs.skip }}
+          CRATES: ${{ needs.plan.outputs.crates }}
+        run: |
+          echo "plan=$PLAN lint=$LINT vz=$VZ skip=$SKIP crates=$CRATES"
+          ok=true
+          [ "$PLAN" = success ] || ok=false
+          [ "$LINT" = success ] || ok=false
+          case $VZ in
+            success) ;;
+            skipped) [ "$SKIP" = true ] || [ "$CRATES" = '[]' ] || ok=false ;;
+            *) ok=false ;;
+          esac
+          $ok || { echo "::error::FAIL ci plan=$PLAN lint=$LINT vz=$VZ"; exit 1; }

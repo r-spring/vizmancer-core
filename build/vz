@@ -1,0 +1,599 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# vz: proof-checked builds, no Bazel, no unproved step.
+# cmd: build [crate..] | test [crate..] | fmt [crate..] | compiler | pack ; no crate = every top dir with CRATE.txt; deps are added
+# out: `ok|FAIL|SKIP crate step secs [note]`, FAIL + <=40 log lines + `log: path`; last `vz: N ok N fail N skip`; also to $GITHUB_STEP_SUMMARY
+#      std:* lines appear only while std is (re)proved. exit 0=no FAIL, 1=FAIL, 2=setup refused
+# crate: NAME/CRATE.txt keys deps clibs axioms; src/{lib,main}.{rt,rs}; optional specs/ proofs/ lemmas/ (*.antt only); main => out/bin/NAME
+# test: NAME/tests/T.rt (not common.rt) has `fn main() -> u8`; crate name t_NAME_T; optional tests/T/{specs,proofs,lemmas}/; cwd=repo root; stdout `SKIP why`+exit 0 = SKIP
+# env: RATTLE=compiler RATTLE_SRC=checkout of anthropics/rattle at toolchain.src (else ~/.cache/vizmancer/rattle-src-*, else fetched)
+#      VZ_MEM_GB=memory to plan with  VZ_TEST_TIMEOUT=secs(120)  CC=cc  RATTLE_FORMAT=formatter executable for fmt
+# pins: PREBUILT below | toolchain.sha256 (self-built compiler) | toolchain.src (source commit)
+# files: out/std-KEY (proved std+logic, reusable; old keys may be deleted by hand) out/crate out/test out/bin out/log
+#      std.sha256=hashes of packed std (cache, /mnt/project-files/toolchain, release); VZ_PROVE_STD=1 proves it instead
+# trust: out/std-KEY/*.ok is believed, as Bazel believes its cache; every other proof step runs afresh with an empty <output>.cache
+set -uo pipefail
+export LC_ALL=C
+shopt -s nullglob
+
+SELF=$(realpath "${BASH_SOURCE[0]}")
+HERE=${SELF%/*}
+ROOT=${HERE%/*}
+OUT=${ROOT:?}/out
+CACHE=${HOME:?}/.cache/vizmancer
+PREBUILT=f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
+COMMIT=$(< "$HERE/toolchain.src")
+TAG=${COMMIT:0:9}
+RELEASE=https://github.com/r-spring/vizmancer-core/releases/download/toolchain-$TAG/rattle-$TAG
+CLIBS_ALLOWED=' vulkan asound '
+FOREIGN_STACK=$((4 << 20)) # C drivers need more than rattle's 100 KiB; has to fit in `ulimit -s` with main's own
+THREADS=$(nproc)
+STD_REV=1 # raise it when prove_logic or prove_crate changes what std's proofs are made from
+STD='' RES=$OUT/res LOGS=$OUT/log
+
+# library/*/BUILD.bazel at toolchain.src: deps, needs_type_depth, `unproved` modules (a verdict refuses a program that reaches them)
+STD_CRATES=(core os access heap global alloc std)
+declare -A STD_DEPS=([core]='' [os]=core [access]='core os' [heap]='core access os' [global]=core [alloc]='core global' [std]='core access alloc global heap os')
+declare -A STD_DEPTH=([core]=2 [os]=1 [access]=0 [heap]=4 [alloc]=6 [std]=9)
+declare -A STD_OPEN=(
+  [core]='any-outline-unproved mem-unproved object-unproved slice-disjoint-unproved'
+  [alloc]='alloc-unproved object-unproved vec-unproved'
+  [std]='error-unproved object-unproved rc-object-counts-unproved string-unproved sync-arc-object-counts-unproved')
+
+SHOWN='' OKS=0 FAILS=0 SKIPS=0
+say() { printf '%s\n' "$1"; SHOWN+=$1$'\n'; }
+finish() {
+  say "vz: $OKS ok $FAILS fail $SKIPS skip"
+  # shellcheck disable=SC2016
+  [[ -z ${GITHUB_STEP_SUMMARY:-} ]] || printf '```\n%s```\n' "$SHOWN" >> "$GITHUB_STEP_SUMMARY"
+  exit "${1:-$((FAILS > 0))}"
+}
+die() { FAILS=$((FAILS + 1)); say "FAIL vz setup 0s $1"; finish 2; }
+note() { echo "vz: $1" >&2; }
+
+## compiler, sources
+
+known_sha() {
+  [[ $1 == "$PREBUILT" ]] || { [[ -f $HERE/toolchain.sha256 ]] && grep -qxF -- "$1" < <(awk '{ print $1 }' "$HERE/toolchain.sha256"); }
+}
+sha_of() { sha256sum < "$1" | cut -d ' ' -f 1; }
+
+# Sets COMPILER and COMPILER_SHA, or WHY.
+find_compiler() {
+  local cached=$CACHE/rattle-$TAG it sha tmp
+  if [[ -n ${RATTLE:-} ]]; then
+    [[ -f $RATTLE && -x $RATTLE ]] || { WHY="\$RATTLE=$RATTLE isn't an executable"; return 1; }
+    sha=$(sha_of "$RATTLE")
+    known_sha "$sha" || { WHY="\$RATTLE has sha256 $sha, which isn't pinned"; return 1; }
+    COMPILER=$(realpath "$RATTLE") COMPILER_SHA=$sha
+    return
+  fi
+  mkdir -p "$CACHE"
+  for it in "$cached" "/mnt/project-files/toolchain/rattle-$TAG" "$RELEASE"; do
+    if [[ $it == "$cached" ]]; then
+      [[ -f $it && -x $it ]] || continue
+      sha=$(sha_of "$it")
+      if known_sha "$sha"; then COMPILER=$it COMPILER_SHA=$sha; return; fi
+      note "refused $it: sha256 $sha isn't pinned"
+      continue
+    fi
+    [[ $it == https:* || -f $it ]] || continue
+    tmp=$(mktemp "$CACHE/tmp.XXXXXX") || { WHY="can't write to $CACHE"; return 1; }
+    if [[ $it == https:* ]]; then
+      curl -fsSL --retry 3 -o "$tmp" "$it" 2> /dev/null || { rm -f -- "${tmp:?}"; note "no compiler at $it"; continue; }
+    else
+      cp "$it" "$tmp"
+    fi
+    sha=$(sha_of "$tmp")
+    if known_sha "$sha"; then
+      { chmod 755 "$tmp" && mv -f "$tmp" "$cached"; } || { WHY="can't write $cached"; return 1; }
+      COMPILER=$cached COMPILER_SHA=$sha
+      return
+    fi
+    rm -f -- "${tmp:?}"
+    note "refused $it: sha256 $sha isn't pinned"
+  done
+  WHY="no compiler with a pinned sha256 (\$RATTLE, $cached, /mnt/project-files/toolchain, release)"
+  return 1
+}
+
+rgit() { GIT_OPTIONAL_LOCKS=0 git -c safe.directory='*' -C "$SRC" "$@"; }
+
+# Sets SRC, whose files the proofs of std and the logic are made from.
+find_source() {
+  local tmp dirty
+  SRC=${RATTLE_SRC:-$CACHE/rattle-src-$TAG}
+  if [[ ! -d $SRC && -z ${RATTLE_SRC:-} ]]; then
+    mkdir -p "$CACHE"
+    tmp=$(mktemp -d "$CACHE/src.XXXXXX") || { WHY="can't write to $CACHE"; return 1; }
+    { git -C "$tmp" init -q && git -C "$tmp" fetch -q --depth 1 https://github.com/anthropics/rattle "$COMMIT" &&
+      git -C "$tmp" checkout -q FETCH_HEAD && mv -T "$tmp" "$SRC"; } >&2 || { WHY="can't fetch rattle's source into $tmp"; return 1; }
+  fi
+  SRC=$(realpath "$SRC")
+  [[ $(rgit rev-parse HEAD 2> /dev/null) == "$COMMIT" ]] || { WHY="$SRC isn't a checkout of $COMMIT"; return 1; }
+  dirty=$(rgit status --porcelain -- rattle/library rattle/logic rattle/bazel rattle/bootstrap antt/lib antt/port x86-model) ||
+    { WHY="can't check $SRC"; return 1; }
+  [[ -z $dirty ]] || { WHY="$SRC has local changes"; return 1; }
+}
+
+## crates
+
+declare -A DEPS=() CLIBS=() AXIOMS=()
+fits() { [[ $1 =~ ^[a-z][a-z0-9_]*$ ]]; }
+is_std() { [[ -n ${STD_DEPS[$1]+x} ]]; }
+
+read_crate() {
+  local name=$1 file=$ROOT/$1/CRATE.txt line key value it hits
+  [[ -z ${DEPS[$name]+x} ]] || return 0
+  fits "$name" || die "bad crate name $name"
+  [[ -f $file ]] || die "$name has no CRATE.txt"
+  DEPS[$name]='' CLIBS[$name]='' AXIOMS[$name]=''
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%$'\r'}
+    [[ -n ${line// /} && $line != '#'* ]] || continue
+    [[ $line == *=* ]] || die "$name/CRATE.txt: $line"
+    key=${line%%=*} value=${line#*=}
+    value=${value//,/ }
+    [[ $value != *'*'* || $key == axioms ]] || die "$name/CRATE.txt: $line"
+    set -f
+    for it in $value; do
+      case $key in
+        deps) fits "$it" ;;
+        clibs) [[ $CLIBS_ALLOWED == *" $it "* ]] ;;
+        # One with a dot would be an axiom of the logic.
+        axioms) [[ $it =~ ^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*(::\*)?$ ]] ;;
+        *) false ;;
+      esac || die "$name/CRATE.txt refuses $key=$it"
+    done
+    set +f
+    case $key in
+      deps) DEPS[$name]=$value ;;
+      clibs) CLIBS[$name]=$value ;;
+      axioms) AXIOMS[$name]=$value ;;
+      *) die "$name/CRATE.txt: unknown key $key" ;;
+    esac
+  done < "$file"
+  [[ -z ${CLIBS[$name]// /} || -n ${AXIOMS[$name]// /} ]] || die "$name has clibs, so it needs axioms"
+  hits=$(grep -rnIE -m 1 -e '--unproved|proved[[:space:]]*=[[:space:]]*False' -- "$ROOT/$name" | head -n 1 | cut -c 1-200)
+  [[ -z $hits ]] || die "unproved code is refused: ${hits#"$ROOT/"}"
+  check_antt "$ROOT/$name" "$ROOT/$name"/tests/*/
+}
+
+# A review may skip proofs/, so it may hold nothing that a build would run.
+check_antt() {
+  local base folder it
+  for base; do
+    for folder in "$base"/{specs,proofs,lemmas}; do
+      [[ -d $folder ]] || continue
+      it=$(find "$folder" ! -type d ! -name '*.antt' -print -quit)
+      [[ -z $it ]] || die "only .antt files can be in specs, proofs, lemmas: ${it#"$ROOT/"}"
+    done
+  done
+}
+
+deps_of() { if is_std "$1"; then echo "${STD_DEPS[$1]}"; else echo "core std ${DEPS[$1]}"; fi; }
+
+# Sets BELOW to the crates and all below them, each after its dependencies.
+closure() {
+  local -A seen=()
+  local it
+  BELOW=()
+  for it; do visit "$it"; done
+}
+visit() {
+  local it
+  case ${seen[$1]:-} in done) return ;; open) die "a cycle of deps goes through $1" ;; esac
+  seen[$1]=open
+  is_std "$1" || read_crate "$1"
+  for it in $(deps_of "$1"); do visit "$it"; done
+  seen[$1]="done"
+  BELOW+=("$1")
+}
+
+# The path of a crate's files, less their extensions.
+art() { if is_std "$1"; then echo "$STD/$1"; else echo "$OUT/crate/$1/$1"; fi; }
+root_of() { local it; for it in "$1.rt" "$1.rs"; do [[ ! -f $it ]] || { echo "$it"; return 0; }; done; return 1; }
+
+## steps: tokens are GB of memory
+
+take() {
+  local i got=''
+  # shellcheck disable=SC2034
+  { flock 8; for ((i = 0; i < $1; i++)); do read -r -N 1 -u 9 got; done; } 8> "$RES/.take"
+}
+give() { printf '%*s' "$1" '' >&9; }
+
+# step GB NAME OUTPUT COMMAND..: runs it with no old output and an empty antt cache. Sets STEP and LOG.
+step() {
+  local gb=$(($1 < TOKENS ? $1 : TOKENS)) status output=${3:?}
+  STEP=$2 LOG=$LOGS/$UNIT.$2.log
+  shift 3
+  [[ $output == "$ROOT"/out/?*/?* && $output != *..* ]] || { echo "error: $output isn't below out/" > "$LOG"; return 1; }
+  rm -rf -- "${output:?}" "${output:?}.cache"
+  take "$gb"
+  printf '+ %s\n' "$*" > "$LOG"
+  "$@" >> "$LOG" 2>&1 < /dev/null 9>&- 7>&- &
+  CHILD=$!
+  wait "$CHILD"
+  status=$?
+  CHILD=''
+  give "$gb"
+  rm -rf -- "${output:?}.cache"
+  [[ $status == 0 ]] || { echo "vz: $STEP exited with $status" >> "$LOG"; return 1; }
+  [[ -s $output ]] || { echo "error: $STEP wrote no $output" >> "$LOG"; return 1; }
+}
+
+# rt GB STEP OUTPUT ARGUMENT..: a step of the compiler, whose antt would also read ANTT_* variables.
+rt() {
+  step "$1" "$2" "$3" env -i PATH="$PATH" HOME="$HOME" LC_ALL=C GLIBC_TUNABLES=glibc.malloc.top_pad=67108864:glibc.malloc.hugetlb=1:glibc.malloc.tcache_count=1000 \
+    "$COMPILER" "$2" --threads "$THREADS" --output "$3" "${@:4}"
+}
+
+# Sets LOGIC to the options that all proving steps take.
+load_logic() {
+  local it
+  LOGIC=(--logic-hashes "$STD/logic.hashes")
+  while IFS= read -r it; do LOGIC+=(--logic "$it"); done < "$STD/logic.list"
+}
+
+# Checks the logic: bazel/BUILD.bazel's linux_logic, with the call table and hashes made by rattle's own scripts.
+prove_logic() {
+  # shellcheck disable=SC2016
+  step 1 sources "$STD/call-table" env -i PATH="$PATH" HOME="$HOME" bash -euo pipefail -c '
+    cd "$1"; std=$2
+    source bootstrap/steps.sh
+    write_call_table "$std/call-table/src"
+    sed -En "/name = \"(compiler_logic|stated_logic|logic|linux_logic)\"/,/^\)/ s|.*\"//([^\"]*)\": \"([^\"]*)\".*|\1 \2|p" bazel/BUILD.bazel |
+      sed "s|^antt:std |antt/lib |; s|^antt:text |antt/lib/native-text |; s|^antt:native |antt/lib/native |; s|^antt:reals |antt/lib/reals |; s|^antt:|antt/port/|" |
+      while read -r folder library; do
+        if [ "$folder" = logic/linux/table ]; then folder=$std/call-table; else folder=$PWD/$folder; fi
+        files=$(find -L "$folder/src" -name "*.antt" -printf "%P\n" | sort)
+        bash bazel/hash_library.sh "$library" "$folder/src" $files >&3
+        echo "$library=$folder/src" >&4
+      done 3> "$std/logic.hashes" 4> "$std/logic.list"
+    test -s "$std/logic.list"' - "$SRC/rattle" "$STD" || return 1
+  sed "s|=$STD/|=@STD@/|; s|=$SRC/|=@SRC@/|" "$STD/logic.list" > "$STD/logic.list.in"
+  load_logic
+  rt 4 logic "$STD/logic" --crate-name logic "${LOGIC[@]}"
+}
+
+# prove_crate std|lib|bin NAME ROOTFILE BASE PREFIX DEP..
+# The only place that proves a crate; to replace it, keep the files it leaves:
+#   PREFIX.rti .rtc (interfaces) .rtb (hints) .o (baseline object) .contracts* .theorem, and .typed of a lib
+# Verdicts link .theorem of std and bin, .typed of lib. BASE has specs/ proofs/ lemmas/.
+prove_crate() {
+  local kind=$1 name=$2 root=$3 base=$4 p=${5:?} it names option=--antt heavy=5 less=2 type=2
+  local own=(--crate-name "$2") library=() faces=() direct=() all=() specs=() proofs=() depth=() open=() sliced=()
+  shift 5
+  load_logic
+  mkdir -p "${p%/*}"
+  local prove=("${LOGIC[@]}" --checked-logic "$STD/logic")
+
+  # Steps aren't --untracked, so a verdict also refuses files that changed since; that needs the same interfaces in each step.
+  for it; do faces+=(--interface "$(art "$it").rti" --codegen-interface "$(art "$it").rtc"); done
+  closure "$@"
+  for it in "${BELOW[@]}"; do
+    all+=(--contracts "$(art "$it").contracts")
+    if is_std "$it"; then library+=("$it"); elif [[ " $* " != *" $it "* ]]; then continue; fi
+    direct+=(--contracts "$(art "$it").contracts")
+  done
+  if [[ $kind == std ]]; then
+    own+=(--library-crates "$name") library+=("$name") sliced=(--sliced)
+    [[ -z ${STD_DEPTH[$name]:-} ]] || depth=(--max-type-depth "${STD_DEPTH[$name]}")
+    for it in ${STD_OPEN[$name]:-}; do open+=(--unproved-module "$it"); done
+    [[ $name != core && $name != std ]] || heavy=8 less=4 type=3
+  fi
+
+  [[ $kind != bin ]] || option=--spec
+  if [[ -d $base ]]; then
+    while IFS= read -r it; do
+      case $it in
+        specs/*) specs+=("$option" "${it#specs/}=$base/$it") ;;
+        lemmas/*) specs+=("$option" "Lemmas/${it#lemmas/}=$base/$it") ;;
+        proofs/*)
+          [[ $it != proofs/Impls.antt && $it != proofs/Impls/* ]] || specs+=("$option" "../$it=$base/$it")
+          proofs+=(--antt "${it#proofs/}=$base/$it")
+          ;;
+      esac
+    done < <(cd "$base" && find specs lemmas proofs -name '*.antt' 2> /dev/null | sort)
+  fi
+
+  rm -f -- "${p:?}.rtc" "${p:?}.typed"
+  rt 2 interface "$p.rti" "${own[@]}" --codegen-output "$p.rtc" "${faces[@]}" "$root" || return 1
+  rt 1 bodies "$p.rtb" "${own[@]}" "${faces[@]}" "$root" || return 1
+  rt 1 object "$p.o" "${own[@]}" --baseline "${faces[@]}" "$root" || return 1
+  if [[ $kind == bin ]]; then
+    rt "$heavy" theorem "$p.theorem" "${own[@]}" "${prove[@]}" "${faces[@]}" "${direct[@]}" "${specs[@]}" "${proofs[@]}" "$root"
+    return
+  fi
+  names=$(IFS=,; echo "${library[*]}")
+  rt "$less" contracts "$p.contracts" --crate-name "$name" --library-crates "$names" "${prove[@]}" "${depth[@]}" \
+    "${faces[@]}" "${direct[@]}" "${specs[@]}" "$root" || return 1
+  rt "$heavy" theorem "$p.theorem" "${own[@]}" "${prove[@]}" "${depth[@]}" "${faces[@]}" "${direct[@]}" --contracts "$p.contracts" \
+    "${open[@]}" "${sliced[@]}" "${proofs[@]}" "$root" || return 1
+  rt "$type" typing "$p.typed" "${own[@]}" "${prove[@]}" "${all[@]}" "${sliced[@]}" "$p.theorem"
+}
+
+# prove_program NAME ROOTFILE BASE PREFIX OUTPUT DEP..: proves a crate with `main`, gets its verdict and executable.
+prove_program() {
+  local name=$1 p=${4:?} output=${5:?} it word image=() theorems=() hints=() objects=() libs=() axioms=()
+  rm -f -- "${output:?}" "${p:?}.verdict.axioms"
+  prove_crate bin "$1" "$2" "$3" "$4" "${@:6}" || return 1
+  closure "${@:6}"
+  # Without this the `::*` of an axiom could match a file.
+  set -f
+  for it in "${BELOW[@]}"; do
+    objects+=("$(art "$it").o") hints+=(--bodies "$(art "$it").rtb")
+    if is_std "$it"; then theorems+=("$(art "$it").theorem"); else theorems+=("$(art "$it").typed"); fi
+  done
+  # A program's own CRATE.txt counts too; a test has none.
+  for it in "${BELOW[@]}" "$name"; do
+    for word in ${AXIOMS[$it]:-}; do axioms+=(--axiom "$word"); done
+    for word in ${CLIBS[$it]:-}; do [[ " ${libs[*]} " == *" -l$word "* ]] || libs+=("-l$word"); done
+  done
+  set +f
+  if ((${#axioms[@]})); then
+    rt 1 imports "$p.imports.o" --crate-name "$name" "${objects[@]}" "$p.o" || return 1
+    step 1 image "$p.image" "${CC:-cc}" -Wl,-z,noexecstack "$p.imports.o" "${libs[@]}" -o "$p.image" || return 1
+    image=(--image "$p.image" --foreign-stack "$FOREIGN_STACK" "${axioms[@]}")
+  fi
+  rt 5 verdict "$p.verdict" --crate-name "$name" "${LOGIC[@]}" --checked-logic "$STD/logic" "${image[@]}" \
+    "${hints[@]}" --bodies "$p.rtb" "${theorems[@]}" "$p.theorem" || return 1
+  mkdir -p "${output%/*}" && install -m 755 "$p.verdict" "$output"
+}
+
+## units: s:STD-CRATE c:CRATE t:CRATE:TEST, each in its own process
+
+result() { printf '%s\n' "$1|$2|$SECONDS|$LOG|${3:-}" > "$RES/.$UNIT" && mv "$RES/.$UNIT" "$RES/$UNIT"; }
+
+# needs UNIT..: waits for those, and fails if one did.
+needs() {
+  local it
+  for it; do
+    until [[ -e $RES/$it ]]; do
+      kill -0 "$MAIN" 2> /dev/null || exit 1
+      sleep 0.1
+    done
+    [[ $(< "$RES/$it") == ok* ]] || { STEP=dep:${it#?:} LOG=''; return 1; }
+  done
+}
+
+run_unit() {
+  UNIT=$1 STEP='' LOG='' CHILD=''
+  local kind=${1%%:*} name=${1#?:} it all=(s:logic)
+  trap '[[ -z $CHILD ]] || kill "$CHILD" 2> /dev/null; exit 143' TERM INT
+  case $kind in
+    s) for it in ${STD_DEPS[$name]:-}; do all+=("s:$it"); done ;;
+    c) for it in "${STD_CRATES[@]}"; do all+=("s:$it"); done; for it in ${DEPS[$name]}; do all+=("c:$it"); done ;;
+    t) all=("c:${name%%:*}") ;;
+  esac
+  [[ $name == logic ]] || needs "${all[@]}" || {
+    SECONDS=0
+    [[ $kind != t ]] || STEP=test:${name#*:}/$STEP
+    result FAIL "$STEP"
+    return
+  }
+  SECONDS=0
+  "unit_$kind" "$name"
+}
+
+unit_s() {
+  local base=$SRC/rattle/library/$1
+  [[ ! -e $STD/$1.ok ]] || { result ok kept; return; }
+  if [[ $1 == logic ]]; then
+    prove_logic
+  else
+    # shellcheck disable=SC2086
+    prove_crate std "$1" "$base/src/lib.rt" "$base" "$STD/$1" ${STD_DEPS[$1]}
+  fi || { result FAIL "$STEP"; return; }
+  : > "$STD/$1.ok"
+  result ok prove
+}
+
+unit_c() {
+  local base=$ROOT/$1 root did=prove
+  if root=$(root_of "$base/src/main"); then
+    did=verdict
+    # shellcheck disable=SC2046
+    prove_program "$1" "$root" "$base" "$(art "$1")" "$OUT/bin/$1" $(deps_of "$1")
+  elif root=$(root_of "$base/src/lib"); then
+    # shellcheck disable=SC2046
+    prove_crate lib "$1" "$root" "$base" "$(art "$1")" $(deps_of "$1")
+  else
+    result FAIL source 'no src/lib.rt or src/main.rt'
+    return
+  fi || { result FAIL "$STEP"; return; }
+  result ok "$did"
+}
+
+unit_t() {
+  local crate=${1%%:*} test=${1#*:} folder status why space=4000000
+  root_of "$ROOT/$crate/src/main" > /dev/null && { result FAIL "test:$test" 'a program has no API to test'; return; }
+  folder=$OUT/test/$crate/$test
+  mkdir -p "$folder/tmp"
+  # shellcheck disable=SC2046
+  prove_program "t_${crate}_$test" "$ROOT/$crate/tests/$test.rt" "$ROOT/$crate/tests/$test" "$folder/$test" "$folder/run" \
+    $(deps_of "$crate") "$crate" || { result FAIL "test:$test/$STEP"; return; }
+
+  LOG=$LOGS/$UNIT.run.log
+  # A test that never stops allocating may not kill the builds beside it. Drivers map more than they use.
+  closure "$crate"
+  for why in "${BELOW[@]}"; do [[ ${CLIBS[$why]:-} != *vulkan* ]] || space=16000000; done
+  take 1
+  (cd "$ROOT" && ulimit -s 8192 && ulimit -v "$space" && TMPDIR=$folder/tmp exec timeout -k 5 "${VZ_TEST_TIMEOUT:-120}" "$folder/run") \
+    > "$folder/stdout" 2> "$LOG" < /dev/null 9>&- 7>&- &
+  CHILD=$!
+  wait "$CHILD"
+  status=$?
+  CHILD=''
+  give 1
+  { echo '--- stdout'; cat "$folder/stdout"; } >> "$LOG"
+  if [[ $status != 0 ]]; then
+    why="exit $status"
+    [[ $status != 124 && $status != 137 ]] || why+=' (timeout or killed)'
+    result FAIL "test:$test/run" "$why"
+  elif grep -qa 'Validation Error' "$folder/stdout" "$LOG"; then
+    result FAIL "test:$test/run" 'vulkan validation error'
+  elif why=$(grep -am 1 '^SKIP ' "$folder/stdout"); then
+    result SKIP "test:$test" "${why#SKIP }"
+  else
+    result ok "test:$test"
+  fi
+}
+
+plain() { tr -d '\000-\010\013-\037' | cut -c 1-240; }
+
+excerpt() {
+  local first=''
+  [[ $1 == *.run.log ]] || first=$(grep -anm 1 '^error' "$1" | cut -d : -f 1)
+  if [[ -n $first ]]; then tail -n "+$first" "$1"; else tail -n 40 "$1"; fi | head -n 40 | plain | sed 's/^/  /'
+}
+
+report() {
+  local unit=$1 status what secs log why label
+  [[ -s $RES/$unit ]] || printf 'FAIL|killed|0||\n' > "$RES/$unit"
+  IFS='|' read -r status what secs log why < "$RES/$unit"
+  [[ $what != kept ]] || return 0
+  why=$(plain <<< "$why")
+  label=${unit#?:}
+  case $unit in s:*) label=std:$label ;; t:*) label=${label%%:*} ;; esac
+  case $status in ok) OKS=$((OKS + 1)) ;; SKIP) SKIPS=$((SKIPS + 1)) ;; *) FAILS=$((FAILS + 1)) ;; esac
+  say "$status $label $what ${secs}s${why:+ $why}"
+  [[ $status == FAIL && -f $log ]] || return 0
+  say "$(excerpt "$log")"
+  say "  log: ${log#"$ROOT/"}"
+}
+
+run_units() {
+  local unit pids=() i=0
+  TOKENS=${VZ_MEM_GB:-$(awk '/^MemAvailable/ { print int($2 / 1048576) - 1 }' /proc/meminfo)}
+  TOKENS=$((TOKENS > 4 * THREADS ? 4 * THREADS : TOKENS))
+  TOKENS=$((TOKENS < 1 ? 1 : TOKENS))
+  mkdir -p "$RES" "$LOGS"
+  rm -f -- "${RES:?}"/[sct]:* "${RES:?}/.tokens"
+  mkfifo "$RES/.tokens"
+  exec 9<> "$RES/.tokens"
+  give "$TOKENS"
+
+  # shellcheck disable=SC2046
+  trap 'kill $(jobs -p) 2> /dev/null' EXIT
+  trap 'exit 130' INT TERM
+  for unit; do
+    (trap - EXIT; run_unit "$unit") &
+    pids+=($!)
+  done
+  # Dependencies come first, so one that dies gets its result here before its dependents are waited for.
+  for unit; do
+    wait "${pids[i]}" 2> /dev/null
+    i=$((i + 1))
+    report "$unit"
+  done
+}
+
+# Sets STD to the folder for this compiler, source and way of proving. It can be moved: only logic.list has whole paths.
+# If std isn't proved yet, takes a packed copy whose sha256 is in std.sha256.
+begin_std() {
+  local key it tmp sha
+  key=$({ echo "$COMPILER_SHA $COMMIT $STD_REV"; declare -p STD_DEPS STD_DEPTH STD_OPEN; } | sha256sum)
+  key=std-${key:0:16}
+  STD=$OUT/$key
+  mkdir -p "$STD"
+  if [[ ! -e $STD/std.ok && -z ${VZ_PROVE_STD:-} ]] && sha=$(grep -s "  $key.tgz\$" "$HERE/std.sha256"); then
+    tmp=$CACHE/$key.tgz
+    for it in "$tmp" "/mnt/project-files/toolchain/$key.tgz" "${RELEASE%/*}/$key.tgz"; do
+      case $it in
+        "$tmp") ;;
+        https:*) curl -fsSL --retry 3 -o "$tmp" "$it" 2> /dev/null ;;
+        *) [[ -f $it ]] && cp "$it" "$tmp" ;;
+      esac
+      [[ -f $tmp && $(sha_of "$tmp") == "${sha%% *}" ]] || continue
+      tar -C "$STD" --no-same-owner -xzf "$tmp" && break
+      note "can't unpack $tmp"
+      find "$STD" -maxdepth 1 -name '*.ok' -delete
+    done
+    [[ -e $STD/std.ok ]] || note 'no packed std with a pinned sha256, so proving it (9 min on 4 cores)'
+  fi
+  [[ ! -f $STD/logic.list.in ]] || sed "s|=@STD@/|=$STD/|; s|=@SRC@/|=$SRC/|" "$STD/logic.list.in" > "$STD/logic.list"
+}
+
+# Packs the proved std for others, and prints its line for std.sha256.
+pack() {
+  find_compiler || die "$WHY"
+  find_source || die "$WHY"
+  begin_std
+  [[ -e $STD/std.ok ]] || die 'std is not proved; run a build first'
+  tar -C "$STD" --sort=name --owner=0 --group=0 --numeric-owner --exclude=logic.list -cf - . | gzip -1n > "$STD.tgz" || die 'tar failed'
+  (cd "$OUT" && sha256sum "${STD##*/}.tgz")
+}
+
+## commands
+
+# Sets PICKED.
+pick() {
+  local it
+  PICKED=("${@%/}")
+  ((${#PICKED[@]})) || for it in "$ROOT"/*/CRATE.txt; do it=${it%/CRATE.txt} && PICKED+=("${it##*/}"); done
+}
+
+build() {
+  local mode=$1 units=(s:logic) it file crates
+  pick "${@:2}"
+  ((${#PICKED[@]})) || { note 'no crate has a CRATE.txt'; finish; }
+  for it in "${PICKED[@]}"; do ! is_std "$it" || die "bad crate name $it"; done
+  closure "${PICKED[@]}"
+  crates=("${BELOW[@]}")
+  find_compiler || die "$WHY"
+  find_source || die "$WHY"
+  mkdir -p "$OUT"
+  exec 7> "$OUT/.lock"
+  flock -n 7 || { note 'waiting for another vz'; flock 7; }
+  begin_std
+  for it in "${STD_CRATES[@]}"; do units+=("s:$it"); done
+  for it in "${crates[@]}"; do
+    ! is_std "$it" || continue
+    units+=("c:$it")
+    [[ $mode == test && " ${PICKED[*]} " == *" $it "* ]] || continue
+    for file in "$ROOT/$it"/tests/*.rt; do
+      file=${file##*/} file=${file%.rt}
+      [[ $file != common ]] || continue
+      fits "$file" || die "bad test name $it/tests/$file.rt"
+      units+=("t:$it:$file")
+    done
+  done
+  run_units "${units[@]}"
+  finish
+}
+
+# With no $RATTLE_FORMAT it only cuts white space at the ends of lines and files, so no literal may rely on that.
+format() {
+  local it files=() changed=0 before
+  pick "$@"
+  for it in "${PICKED[@]}"; do
+    [[ -d $ROOT/$it ]] || die "no crate $it"
+    mapfile -t -O "${#files[@]}" files < <(find "$ROOT/$it" -type f \( -name '*.rt' -o -name '*.antt' \) | sort)
+  done
+  for it in "${files[@]}"; do
+    before=$(sha_of "$it")
+    # shellcheck disable=SC1003
+    sed -i -e 's/[[:blank:]\r]*$//' -e '$a\' "$it"
+    if [[ -n ${RATTLE_FORMAT:-} && $it == *.rt ]] && ! "$RATTLE_FORMAT" "$it" >&2; then
+      FAILS=$((FAILS + 1))
+      say "FAIL ${it#"$ROOT/"} fmt 0s"
+      continue
+    fi
+    [[ $(sha_of "$it") == "$before" ]] || changed=$((changed + 1))
+    OKS=$((OKS + 1))
+  done
+  [[ -n ${RATTLE_FORMAT:-} ]] || note "fmt: white space only, as \$RATTLE_FORMAT is unset"
+  note "fmt: changed $changed files"
+  finish
+}
+
+MAIN=$$
+case ${1:-} in
+  build | test) build "$@" ;;
+  fmt) format "${@:2}" ;;
+  pack) pack ;;
+  compiler) if find_compiler; then echo "$COMPILER"; else note "$WHY"; exit 2; fi ;;
+  *) sed -n '3,/^set /{/^#/p}' "$SELF" >&2; exit 2 ;;
+esac
