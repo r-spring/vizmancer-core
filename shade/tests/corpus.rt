@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Compiles every program of the corpus. The good ones must give modules that `common/spv.rt` accepts and that
+//! have the host's interface, and the bad ones must be refused at the right place.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod common {
+    pub mod corpus;
+    pub mod spv;
+}
+
+use common::{corpus, spv};
+use shade::{compile, fullscreen_vs, Module};
+
+fn interface_error(m: &Module, info: &spv::Info) -> Option<String> {
+    let mut bindings = Vec::new();
+    if !m.params.is_empty() {
+        bindings.push((0, 0, false));
+    }
+    for i in 0..m.inputs.len() {
+        bindings.push((0, i as u32 + 1, true));
+    }
+    let mut offs = Vec::new();
+    let mut end = 0;
+    for p in &m.params {
+        offs.push(p.off);
+        end = p.off;
+    }
+    if info.entry_model != 4 {
+        return Some("not a fragment shader".to_string());
+    }
+    if info.bindings != bindings {
+        return Some(format!("bindings {:?}, wanted {:?}", info.bindings, bindings));
+    }
+    if info.ubo_offsets != offs {
+        return Some(format!("uniform offsets {:?}, wanted {:?}", info.ubo_offsets, offs));
+    }
+    if m.ubo_len % 16 != 0 || (!offs.is_empty() && m.ubo_len <= end) || (offs.is_empty() && m.ubo_len != 0) {
+        return Some(format!("uniform length {}", m.ubo_len));
+    }
+    if info.push_offsets != vec![0, 4, 8, 12, 16, 24] {
+        return Some(format!("push offsets {:?}", info.push_offsets));
+    }
+    if info.inputs != vec![0] || info.outputs != vec![0] {
+        return Some("wrong locations".to_string());
+    }
+    None
+}
+
+fn good() -> u32 {
+    let mut failed = 0;
+    for (name, src) in &corpus::good() {
+        let problem = match compile(src.as_str()) {
+            Err(d) => Some(format!("{}:{}: {}", d.line, d.col, d.msg)),
+            Ok(m) => match spv::check(&m.fs) {
+                Err(e) => Some(e),
+                Ok(info) => interface_error(&m, &info),
+            },
+        };
+        if let Some(p) = problem {
+            println!("FAIL good {}: {}", name, p);
+            failed += 1;
+        }
+    }
+    failed
+}
+
+fn bad() -> u32 {
+    let mut failed = 0;
+    for (name, src, line, col) in &corpus::bad() {
+        match compile(src.as_str()) {
+            Ok(_) => {
+                println!("FAIL bad {}: accepted, wanted an error at {}:{}", name, line, col);
+                failed += 1;
+            }
+            Err(d) => {
+                if d.line != *line || d.col != *col {
+                    println!("FAIL bad {}: error at {}:{}, wanted {}:{}: {}", name, d.line, d.col, line, col, d.msg);
+                    failed += 1;
+                }
+            }
+        }
+    }
+    failed
+}
+
+fn main() -> u8 {
+    let mut failed = good() + bad();
+    match spv::check(&fullscreen_vs()) {
+        Err(e) => {
+            println!("FAIL vertex shader: {}", e);
+            failed += 1;
+        }
+        Ok(info) => {
+            if info.entry_model != 0 || info.outputs != vec![0] {
+                println!("FAIL vertex shader: wrong interface");
+                failed += 1;
+            }
+        }
+    }
+    if failed == 0 {
+        println!("corpus: ok");
+        0
+    } else {
+        println!("corpus: {} failed", failed);
+        1
+    }
+}
