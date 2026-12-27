@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+//! resampler tests
+use dsp::{resample, Resampler, E_PARAM, E_SHAPE};
+
+const PI: f64 = 3.141592653589793;
+
+fn run(pcm: &[f32], ch: usize, i: u32, o: u32) -> Vec<f32> {
+    match resample(pcm, ch, i, o) {
+        Ok(v) => v,
+        Err(_) => panic!("resample failed"),
+    }
+}
+
+fn tone(freq: f64, rate: u32, n: usize) -> Vec<f32> {
+    let mut v = Vec::new();
+    for k in 0..n {
+        v.push((2.0 * PI * freq * k as f64 / rate as f64).sin() as f32);
+    }
+    v
+}
+
+fn next(s: &mut u64) -> u64 {
+    *s ^= *s << 13;
+    *s ^= *s >> 7;
+    *s ^= *s << 17;
+    *s
+}
+
+fn noise(s: &mut u64, n: usize) -> Vec<f32> {
+    let mut v = Vec::new();
+    for _ in 0..n {
+        v.push((next(s) % 2001) as f32 / 2000.0 - 0.5);
+    }
+    v
+}
+
+fn same_bits(a: &[f32], b: &[f32]) {
+    assert!(a.len() == b.len());
+    for k in 0..a.len() {
+        assert!(a[k].to_bits() == b[k].to_bits());
+    }
+}
+
+fn check_len() {
+    let rates: [(u32, u32); 7] =
+        [(44100, 48000), (48000, 44100), (48000, 16000), (8000, 48000), (3, 7), (768000, 3000), (1000, 256000)];
+    let lens: [usize; 5] = [0, 1, 2, 7, 100];
+    for r in 0..rates.len() {
+        let (i, o) = rates[r];
+        for l in 0..lens.len() {
+            let n = lens[l];
+            let x = noise(&mut 5u64, n);
+            let want = (n as u64 * o as u64 + i as u64 - 1) / i as u64;
+            assert!(run(&x, 1, i, o).len() as u64 == want);
+        }
+    }
+}
+
+fn check_dc() {
+    let cases: [(u32, u32, usize); 6] = [
+        (44100, 48000, 3000),
+        (48000, 44100, 3000),
+        (48000, 16000, 3000),
+        (8000, 48000, 3000),
+        (768000, 3000, 40000),
+        (1000, 256000, 100),
+    ];
+    for r in 0..cases.len() {
+        let (i, o, n) = cases[r];
+        let mut x = Vec::new();
+        for _ in 0..n {
+            x.push(0.5f32);
+        }
+        let y = run(&x, 1, i, o);
+        // edges see the zeros outside the input; filter half width <= 17*max(1, i/o) input frames
+        let half = if i > o { 17 * i as usize / o as usize + 2 } else { 19 };
+        let skip = half * o as usize / i as usize + 2;
+        assert!(y.len() > 2 * skip);
+        for k in skip..y.len() - skip {
+            assert!((y[k] - 0.5).abs() < 1.0e-6);
+        }
+    }
+}
+
+/// max |resampled tone - ideal| away from the edges
+fn tone_error(freq: f64, i: u32, o: u32) -> f32 {
+    let y = run(&tone(freq, i, 4800), 1, i, o);
+    let want = tone(freq, o, y.len());
+    let mut worst = 0.0f32;
+    for k in 100..y.len() - 100 {
+        let e = (y[k] - want[k]).abs();
+        if e > worst {
+            worst = e;
+        }
+    }
+    worst
+}
+
+fn check_sine() {
+    assert!(tone_error(1000.0, 44100, 48000) < 1.0e-4);
+    assert!(tone_error(1000.0, 48000, 44100) < 1.0e-4);
+    assert!(tone_error(1000.0, 48000, 16000) < 1.0e-4);
+}
+
+fn check_alias() {
+    let freqs: [f64; 3] = [10000.0, 12000.0, 20000.0];
+    for f in 0..freqs.len() {
+        let y = run(&tone(freqs[f], 48000, 4800), 1, 48000, 16000);
+        for k in 100..y.len() - 100 {
+            assert!(y[k].abs() < 1.0e-4);
+        }
+    }
+}
+
+fn check_equal_rates() {
+    let x = noise(&mut 9u64, 200);
+    same_bits(&run(&x, 2, 44100, 44100), &x);
+    let mut r = match Resampler::new(8000, 8000, 2) {
+        Ok(r) => r,
+        Err(_) => panic!("new failed"),
+    };
+    let mut out = Vec::new();
+    assert!(r.push(&x, &mut out).is_ok());
+    same_bits(&out, &x);
+    r.finish(&mut out);
+    same_bits(&out, &x);
+}
+
+fn check_streaming() {
+    let rates: [(u32, u32); 5] = [(44100, 48000), (48000, 44100), (48000, 16000), (8000, 48000), (768000, 3000)];
+    let mut seed = 0x9e3779b97f4a7c15u64;
+    for c in 0..rates.len() {
+        let (i, o) = rates[c];
+        let x = noise(&mut seed, 6000);
+        let want = run(&x, 2, i, o);
+        let mut r = match Resampler::new(i, o, 2) {
+            Ok(r) => r,
+            Err(_) => panic!("new failed"),
+        };
+        // second pass checks that finish resets
+        for _ in 0..2 {
+            let mut out = Vec::new();
+            let mut at = 0;
+            while at < x.len() {
+                let mut end = at + 2 * (next(&mut seed) % 701) as usize;
+                if end > x.len() {
+                    end = x.len();
+                }
+                assert!(r.push(&x[at..end], &mut out).is_ok());
+                at = end;
+            }
+            r.finish(&mut out);
+            same_bits(&out, &want);
+        }
+    }
+}
+
+fn check_stereo() {
+    let mut seed = 77u64;
+    let left = noise(&mut seed, 2000);
+    let right = noise(&mut seed, 2000);
+    let mut both = Vec::new();
+    for k in 0..left.len() {
+        both.push(left[k]);
+        both.push(right[k]);
+    }
+    let y = run(&both, 2, 44100, 48000);
+    let l = run(&left, 1, 44100, 48000);
+    let r = run(&right, 1, 44100, 48000);
+    assert!(y.len() == 2 * l.len() && l.len() == r.len());
+    for k in 0..l.len() {
+        assert!(y[2 * k].to_bits() == l[k].to_bits());
+        assert!(y[2 * k + 1].to_bits() == r[k].to_bits());
+    }
+}
+
+fn new_code(i: u32, o: u32, ch: usize) -> i32 {
+    match Resampler::new(i, o, ch) {
+        Ok(_) => 0,
+        Err(e) => e.code,
+    }
+}
+
+fn check_errors() {
+    assert!(new_code(0, 48000, 1) == E_PARAM);
+    assert!(new_code(48000, 0, 1) == E_PARAM);
+    assert!(new_code(768001, 48000, 1) == E_PARAM);
+    assert!(new_code(48000, 768001, 1) == E_PARAM);
+    assert!(new_code(257000, 1000, 1) == E_PARAM);
+    assert!(new_code(1000, 257000, 1) == E_PARAM);
+    assert!(new_code(256000, 1000, 1) == 0);
+    assert!(new_code(48000, 44100, 0) == E_SHAPE);
+    assert!(new_code(48000, 44100, 65) == E_SHAPE);
+    assert!(new_code(48000, 44100, 64) == 0);
+    let odd = noise(&mut 3u64, 3);
+    match resample(&odd, 2, 48000, 44100) {
+        Ok(_) => panic!("odd length accepted"),
+        Err(e) => assert!(e.code == E_SHAPE),
+    }
+    // a refused push changes nothing
+    let x = noise(&mut 4u64, 400);
+    let mut r = match Resampler::new(48000, 44100, 2) {
+        Ok(r) => r,
+        Err(_) => panic!("new failed"),
+    };
+    let mut out = Vec::new();
+    assert!(r.push(&x[..200], &mut out).is_ok());
+    let before = out.len();
+    assert!(r.push(&odd, &mut out).is_err());
+    assert!(out.len() == before);
+    assert!(r.push(&x[200..], &mut out).is_ok());
+    r.finish(&mut out);
+    same_bits(&out, &run(&x, 2, 48000, 44100));
+}
+
+fn main() {
+    check_len();
+    check_dc();
+    check_sine();
+    check_alias();
+    check_equal_rates();
+    check_streaming();
+    check_stereo();
+    check_errors();
+}
