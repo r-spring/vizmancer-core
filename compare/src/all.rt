@@ -10,7 +10,9 @@
 pub struct Fail { pub code: i32, pub msg: String }
 // codes: 1 = size/shape mismatch; 2 = invalid tolerance (abs<0, frac_bad outside [0,1], or NaN); 3 = ch==0 or len%ch!=0
 
-fn fail(code: i32, msg: &str) -> Fail {
+fn fail(code: i32, msg: &str) -> Fail
+    ensures code { result.code ≡ code }
+{
     Fail { code: code, msg: String::from(msg) }
 }
 
@@ -20,7 +22,9 @@ fn tol_ok(t: Tol) -> bool {
 }
 
 // shape: len == w*h*4; checked_mul since (2^32-1)^2*4 > u64::MAX
-fn img_shape_ok(a: &[u8], b: &[u8], w: u32, h: u32) -> bool {
+fn img_shape_ok(a: &[u8], b: &[u8], w: u32, h: u32) -> bool
+    ensures shape { result ≡ true → (length a.now ≡ w * h * 4) × (length b.now ≡ w * h * 4) }
+{
     match (w as u64 * h as u64).checked_mul(4) {
         Some(len) => a.len() as u64 == len && b.len() as u64 == len,
         None => false,
