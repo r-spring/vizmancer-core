@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! CPU reader of the tile stream; reference for the shader
+#![dialect(Rust)]
+
+use crate::{Enc, Fail, fail, BAD_ARG};
+
+/// linear premultiplied, row-major, px.len() == w*h
+pub struct Img {
+    pub w: u32,
+    pub h: u32,
+    pub px: Vec<[f32; 4]>,
+}
+
+/// bg must match the scene size; images fill slots 0.. ; missing slot or malformed stream -> Err(BAD_ARG)
+pub fn render(_e: &Enc, _bg: Option<&Img>, _images: &[&Img]) -> Result<Img, Fail> {
+    fail(BAD_ARG, "todo")
+}
+
+/// one pixel, same arithmetic as the shader; out-of-range stream reads give zeros
+pub fn pixel(_e: &Enc, _x: u32, _y: u32, _bg: [f32; 4], _images: &[&Img]) -> [f32; 4] {
+    [0.0; 4]
+}
+
+/// un-premultiply, clamp to [0,1], optional sRGB transfer (IEC 61966-2-1), round to nearest
+pub fn to_img8(i: &Img, _srgb: bool) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.resize(i.px.len() * 4, 0u8);
+    v
+}

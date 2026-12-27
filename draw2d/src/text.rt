@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! text -> Path. `Glyphs` is the only view of a font; font_glyphs.rt implements it over crate `font`
+#![dialect(Rust)]
+
+use crate::{Fail, Path, fail, BAD_ARG};
+
+/// font units, y up; descent is negative
+#[derive(Clone, Copy, Debug)]
+pub struct Metrics {
+    pub ascent: f32,
+    pub descent: f32,
+    pub gap: f32,
+    pub per_em: f32,
+}
+
+pub trait Glyphs {
+    fn metrics(&self) -> Metrics;
+    /// 0 = missing glyph
+    fn glyph(&self, c: char) -> u32;
+    fn advance(&self, g: u32) -> f32;
+    /// added to the advance of a when b follows
+    fn kern(&self, a: u32, b: u32) -> f32;
+    /// font units, y up; empty for blanks
+    fn outline(&self, g: u32) -> Result<Path, Fail>;
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TextStyle {
+    /// em size in path units
+    pub size: f32,
+    pub align: Align,
+    /// multiplies ascent - descent + gap
+    pub leading: f32,
+    /// extra advance per glyph, path units
+    pub tracking: f32,
+    /// break at spaces to fit; <=0 = no wrap; a longer word stays whole
+    pub wrap: f32,
+}
+
+impl TextStyle {
+    pub fn new(size: f32) -> TextStyle {
+        TextStyle { size, align: Align::Left, leading: 1.0, tracking: 0.0, wrap: 0.0 }
+    }
+}
+
+/// one laid-out glyph; (x,y) = baseline origin, y down
+#[derive(Clone, Copy, Debug)]
+pub struct Placed {
+    pub glyph: u32,
+    pub x: f32,
+    pub y: f32,
+}
+
+pub struct Layout {
+    pub glyphs: Vec<Placed>,
+    /// widest line; height = lines * line step
+    pub w: f32,
+    pub h: f32,
+    pub lines: u32,
+}
+
+/// first baseline at y = ascent; x=0 is the left edge, centre or right edge by align. '\n' breaks, '\r' ignored,
+/// '\t' = 4 spaces. Err(BAD_ARG): size not > 0 or non-finite style, per_em not > 0. no shaping, no bidi
+pub fn layout<G: Glyphs>(_f: &G, _t: &str, _s: &TextStyle) -> Result<Layout, Fail> {
+    fail(BAD_ARG, "todo")
+}
+
+/// layout + outlines, y flipped to down; fill with Rule::NonZero
+pub fn text_path<G: Glyphs>(_f: &G, _t: &str, _s: &TextStyle) -> Result<Path, Fail> {
+    fail(BAD_ARG, "todo")
+}

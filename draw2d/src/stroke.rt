@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! stroke outline as closed polygons to fill with Rule::NonZero
+#![dialect(Rust)]
+
+use crate::{Fail, Poly, fail, BAD_ARG};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Cap {
+    Butt,
+    Round,
+    Square,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Join {
+    Miter,
+    Round,
+    Bevel,
+}
+
+#[derive(Clone, Debug)]
+pub struct Stroke {
+    pub width: f32,
+    pub cap: Cap,
+    pub join: Join,
+    /// miter length / width limit; beyond it the join is a bevel
+    pub miter: f32,
+    /// on,off,on,.. lengths; empty = solid; odd count repeats twice
+    pub dash: Vec<f32>,
+    pub dash_at: f32,
+}
+
+impl Stroke {
+    /// Butt, Miter, limit 4, solid
+    pub fn new(width: f32) -> Stroke {
+        Stroke { width, cap: Cap::Butt, join: Join::Miter, miter: 4.0, dash: Vec::new(), dash_at: 0.0 }
+    }
+}
+
+/// `lines` are in the space where width is measured; arcs within `tol` of true.
+/// result: closed Polys; filled NonZero = union of the stroke; open input gets caps, closed input gets a join at the seam.
+/// width<=0 -> empty. Err(BAD_ARG): non-finite field, tol not > 0, negative dash, dash sum 0, > 1e6 dashes
+pub fn outline(_lines: &[Poly], _s: &Stroke, _tol: f32) -> Result<Vec<Poly>, Fail> {
+    fail(BAD_ARG, "todo")
+}
+
+/// split into open Polys along the pattern; a closed contour whose start is "on" joins last and first dash
+pub fn dash(_lines: &[Poly], _pattern: &[f32], _at: f32) -> Result<Vec<Poly>, Fail> {
+    fail(BAD_ARG, "todo")
+}

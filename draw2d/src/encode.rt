@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Scene -> tile stream read by soft.rt and the fragment shader. Format = STREAM.md, the only truth for both.
+#![dialect(Rust)]
+
+use crate::{Fail, Scene, fail, TOO_LARGE};
+
+/// data texture width; texel i sits at (i % ROW, i / ROW)
+pub const ROW: u32 = 4096;
+/// indices stay exact in f32
+pub const MAX_TEXELS: usize = 16777216;
+
+pub struct Enc {
+    pub cols: u32,
+    pub rows: u32,
+    pub data: Vec<[f32; 4]>,
+}
+
+/// deterministic. Err(TOO_LARGE) past MAX_TEXELS
+pub fn encode(_s: &Scene) -> Result<Enc, Fail> {
+    fail(TOO_LARGE, "todo")
+}

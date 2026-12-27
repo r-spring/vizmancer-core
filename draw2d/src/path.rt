@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! path building + curve flattening
+#![dialect(Rust)]
+
+use crate::{Affine, Fail, fail, BAD_ARG};
+
+#[derive(Clone, Copy, Debug)]
+pub enum Seg {
+    Move([f32; 2]),
+    Line([f32; 2]),
+    Quad([f32; 2], [f32; 2]),
+    Cubic([f32; 2], [f32; 2], [f32; 2]),
+    Close,
+}
+
+/// builder never fails; drawing before any `Move` starts at (0,0); after `Close` the pen is at the contour start
+#[derive(Clone, Debug)]
+pub struct Path {
+    pub segs: Vec<Seg>,
+}
+
+/// flattened contour; no repeated last==first point when closed
+#[derive(Clone, Debug)]
+pub struct Poly {
+    pub pts: Vec<[f32; 2]>,
+    pub closed: bool,
+}
+
+impl Path {
+    pub fn new() -> Path {
+        Path { segs: Vec::new() }
+    }
+    pub fn move_to(&mut self, x: f32, y: f32) {
+        self.segs.push(Seg::Move([x, y]));
+    }
+    pub fn line_to(&mut self, x: f32, y: f32) {
+        self.segs.push(Seg::Line([x, y]));
+    }
+    pub fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.segs.push(Seg::Quad([cx, cy], [x, y]));
+    }
+    pub fn cubic_to(&mut self, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
+        self.segs.push(Seg::Cubic([ax, ay], [bx, by], [x, y]));
+    }
+    pub fn close(&mut self) {
+        self.segs.push(Seg::Close);
+    }
+    /// append `p` mapped by `m`
+    pub fn append(&mut self, _p: &Path, _m: &Affine) {}
+
+    /// closed, wound +x then +y (clockwise on screen); all closed shapes below wind the same way
+    pub fn rect(_x: f32, _y: f32, _w: f32, _h: f32) -> Path {
+        Path::new()
+    }
+    /// radii clamp to [0, min(|w|,|h|)/2]
+    pub fn round_rect(_x: f32, _y: f32, _w: f32, _h: f32, _r: f32) -> Path {
+        Path::new()
+    }
+    pub fn ellipse(_cx: f32, _cy: f32, _rx: f32, _ry: f32) -> Path {
+        Path::new()
+    }
+    /// open arc of a circle, radians from +x toward +y; |sweep| clamps to 2 pi
+    pub fn arc(_cx: f32, _cy: f32, _r: f32, _start: f32, _sweep: f32) -> Path {
+        Path::new()
+    }
+    pub fn line(_a: [f32; 2], _b: [f32; 2]) -> Path {
+        Path::new()
+    }
+    pub fn polygon(_pts: &[[f32; 2]], _closed: bool) -> Path {
+        Path::new()
+    }
+    /// n outer points, n>=2, first point up; else empty
+    pub fn star(_cx: f32, _cy: f32, _outer: f32, _inner: f32, _n: u32) -> Path {
+        Path::new()
+    }
+
+    /// curves -> lines after mapping by `m`; distance to the true curve <= tol (device px, tol>0).
+    /// <=256 lines per curve. contours with <2 distinct points: kept only as a 1-point Poly (for round/square caps).
+    /// Err(BAD_ARG) if any mapped coordinate is not finite or |v| > 1e6, or tol is not > 0
+    pub fn flatten(&self, _m: &Affine, _tol: f32) -> Result<Vec<Poly>, Fail> {
+        fail(BAD_ARG, "todo")
+    }
+}
