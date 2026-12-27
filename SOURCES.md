@@ -4,3 +4,4 @@ root|license text|GPL-3.0-or-later|/usr/share/common-licenses/GPL-3 (Debian), sh
 build|foreign link steps imports->cc image->link|rattle 3237c1496|rattle/compiler/backend/abi/ffi/README.md "Building"
 build|unproved build, std crate order|rattle 3237c1496|rattle/README.md "Building without proofs"
 build|compiler bootstrap stages|rattle 3237c1496|rattle/bootstrap/README.md
+osc|codec layout: tag i f s b T F N I, bundle "#bundle\0"+u64 timetag+i32 size items|OSC 1.0 spec|http://opensoundcontrol.org/spec-1_0 (Data Types, Message, Bundle, Address Patterns)

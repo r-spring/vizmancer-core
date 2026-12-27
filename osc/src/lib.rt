@@ -1,0 +1,114 @@
+// osc: OSC 1.0 codec, bytes <-> messages/bundles. No sockets.
+// Source: OSC 1.0 spec, http://opensoundcontrol.org/spec-1_0 (see SOURCES.md).
+// STATUS: signatures+contracts only. Bodies are stubs. Proofs UNCHECKED (no compiler yet).
+// Contract names prefixed `specs.` are defined in osc/specs/Osc.antt (next PR).
+#![targets("x86_64-linux")]
+
+// Error. Codes:
+// 1 E_TRUNC  input ends before a field is complete
+// 2 E_ADDR   address not '/'-led or has byte outside 0x21..0x7E
+// 3 E_TAG    unknown type tag
+// 4 E_FMT    bad padding, bad string (not NUL-terminated/UTF-8), bad bundle header
+// 5 E_LIMIT  size field exceeds input or i32 max
+#[derive(Drop)]
+pub struct Fail {
+    pub code: i32,
+    pub msg: String,
+}
+
+pub const E_TRUNC: i32 = 1;
+pub const E_ADDR: i32 = 2;
+pub const E_TAG: i32 = 3;
+pub const E_FMT: i32 = 4;
+pub const E_LIMIT: i32 = 5;
+
+// NTP timetag value meaning "immediately" (OSC 1.0).
+pub const TIME_NOW: u64 = 1;
+
+// Argument. Tags: i f s b T F N I.
+// Tag T->True, F->False, N->Nil, I->Impulse (no data bytes).
+// F(f32): NaN payloads are not rejected by the codec. OPEN: rattle may
+// require MaybeNan<f32> here; see INTERFACES note in PR body.
+#[derive(Drop)]
+pub enum Arg {
+    I(i32),
+    F(f32),
+    S(String),
+    B(Vec<u8>),
+    True,
+    False,
+    Nil,
+    Impulse,
+}
+
+#[derive(Drop)]
+pub struct Msg {
+    pub addr: String,
+    pub args: Vec<Arg>,
+}
+
+#[derive(Drop)]
+pub enum Packet {
+    Msg(Msg),
+    Bundle(Bundle),
+}
+
+// Bundle elements are Msg or nested Bundle. time: NTP 64-bit, TIME_NOW = now.
+#[derive(Drop)]
+pub struct Bundle {
+    pub time: u64,
+    pub items: Vec<Packet>,
+}
+
+// Address valid iff non-empty, starts '/', all bytes in 0x21..0x7E.
+// Pattern chars (* ? [ ] { } ,) are allowed here; they are rejected by encode only
+// for addresses (not patterns). Encode rejects invalid addr with E_ADDR.
+#[total]
+pub fn encode_msg(m: &Msg) -> Result<Vec<u8>, Fail>
+    ensures { specs.EncMsg m.now result }
+{
+    Err(Fail { code: E_FMT, msg: String::from("stub") })
+}
+
+#[total]
+pub fn decode_msg(b: &[u8]) -> Result<Msg, Fail>
+    ensures { specs.DecMsg b result }
+{
+    Err(Fail { code: E_FMT, msg: String::from("stub") })
+}
+
+// Bundle encodes as "#bundle\0", u64 BE time, then per item: i32 BE size + bytes.
+#[total]
+pub fn encode_packet(p: &Packet) -> Result<Vec<u8>, Fail>
+    ensures { specs.EncPacket p.now result }
+{
+    Err(Fail { code: E_FMT, msg: String::from("stub") })
+}
+
+// Dispatches on first byte: '/' message, '#' bundle, else E_FMT.
+// Requires no trailing bytes beyond declared sizes (E_FMT).
+#[total]
+pub fn decode_packet(b: &[u8]) -> Result<Packet, Fail>
+    ensures { specs.DecPacket b result }
+{
+    Err(Fail { code: E_FMT, msg: String::from("stub") })
+}
+
+// True iff b starts with "#bundle\0" (8 bytes). Never fails.
+#[total]
+pub fn is_bundle(b: &[u8]) -> bool
+    ensures { result ≡ specs.IsBundleBytes b }
+{
+    false
+}
+
+// OSC 1.0 address pattern match of one full address against a pattern.
+// Operators: ? one char, * zero+ chars, [..] / [!..] class with a-z ranges,
+// {a,b} alternatives. Matching is per '/'-separated part; '*' never crosses '/'.
+// Err E_FMT on unclosed [ or {.
+#[total]
+pub fn addr_match(pat: &str, addr: &str) -> Result<bool, Fail>
+    ensures { specs.PatMatch pat addr result }
+{
+    Err(Fail { code: E_FMT, msg: String::from("stub") })
+}
