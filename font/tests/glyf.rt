@@ -1,0 +1,380 @@
+//! loca + glyf, through Font::outline on fonts built here
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use font::{Font, Seg, ERR_FORMAT, ERR_RANGE};
+
+fn put(v: &mut Vec<u8>, b: &[u8]) {
+    let mut i = 0;
+    while i < b.len() {
+        v.push(b[i]);
+        i += 1;
+    }
+}
+
+fn w16(v: &mut Vec<u8>, x: u16) {
+    v.push((x >> 8) as u8);
+    v.push(x as u8);
+}
+
+fn w32(v: &mut Vec<u8>, x: u32) {
+    w16(v, (x >> 16) as u16);
+    w16(v, x as u16);
+}
+
+fn zeros(n: usize) -> Vec<u8> {
+    let mut v = Vec::new();
+    while v.len() < n {
+        v.push(0u8);
+    }
+    v
+}
+
+fn set16(v: &mut Vec<u8>, at: usize, x: u16) {
+    v[at] = (x >> 8) as u8;
+    v[at + 1] = x as u8;
+}
+
+/// minimal sfnt around the given glyphs
+fn sfnt(glyphs: &[Vec<u8>], long: bool) -> Vec<u8> {
+    let n = glyphs.len() as u16;
+    let mut glyf = Vec::new();
+    let mut loca = Vec::new();
+    let mut i = 0;
+    while i <= glyphs.len() {
+        if long {
+            w32(&mut loca, glyf.len() as u32);
+        } else {
+            w16(&mut loca, (glyf.len() / 2) as u16);
+        }
+        if i < glyphs.len() {
+            put(&mut glyf, &glyphs[i]);
+            if glyf.len() % 2 == 1 {
+                glyf.push(0);
+            }
+        }
+        i += 1;
+    }
+
+    let mut head = zeros(54);
+    set16(&mut head, 0, 1);
+    set16(&mut head, 12, 0x5F0F);
+    set16(&mut head, 14, 0x3CF5);
+    set16(&mut head, 18, 1000);
+    set16(&mut head, 50, if long { 1 } else { 0 });
+    let mut maxp = zeros(32);
+    set16(&mut maxp, 0, 1);
+    set16(&mut maxp, 4, n);
+    let mut hhea = zeros(36);
+    set16(&mut hhea, 0, 1);
+    set16(&mut hhea, 4, 800);
+    set16(&mut hhea, 34, 1);
+    let hmtx = zeros(4 + 2 * (glyphs.len() - 1));
+    let mut cmap = Vec::new();
+    w16(&mut cmap, 0);
+    w16(&mut cmap, 1);
+    w16(&mut cmap, 3);
+    w16(&mut cmap, 1);
+    w32(&mut cmap, 12);
+    let sub: [u16; 12] = [4, 24, 0, 2, 2, 0, 0, 0xFFFF, 0, 0xFFFF, 1, 0];
+    let mut s = 0;
+    while s < 12 {
+        w16(&mut cmap, sub[s]);
+        s += 1;
+    }
+
+    // tag order
+    let tags: [u32; 7] = [0x636D6170, 0x676C7966, 0x68656164, 0x68686561, 0x686D7478, 0x6C6F6361, 0x6D617870];
+    let mut tables: Vec<Vec<u8>> = Vec::new();
+    tables.push(cmap);
+    tables.push(glyf);
+    tables.push(head);
+    tables.push(hhea);
+    tables.push(hmtx);
+    tables.push(loca);
+    tables.push(maxp);
+
+    let mut f = Vec::new();
+    w32(&mut f, 0x00010000);
+    w16(&mut f, 7);
+    w16(&mut f, 64);
+    w16(&mut f, 2);
+    w16(&mut f, 48);
+    let mut off: usize = 12 + 7 * 16;
+    let mut t = 0;
+    while t < 7 {
+        w32(&mut f, tags[t]);
+        w32(&mut f, 0);
+        w32(&mut f, off as u32);
+        w32(&mut f, tables[t].len() as u32);
+        off += (tables[t].len() + 3) / 4 * 4;
+        t += 1;
+    }
+    t = 0;
+    while t < 7 {
+        put(&mut f, &tables[t]);
+        while f.len() % 4 != 0 {
+            f.push(0);
+        }
+        t += 1;
+    }
+    f
+}
+
+fn header(contours: u16) -> Vec<u8> {
+    let mut v = zeros(10);
+    set16(&mut v, 0, contours);
+    v
+}
+
+/// one contour, word deltas
+fn simple(p: &[(i16, i16, bool)]) -> Vec<u8> {
+    let mut v = header(1);
+    w16(&mut v, (p.len() - 1) as u16);
+    w16(&mut v, 0);
+    let mut i = 0;
+    while i < p.len() {
+        v.push(if p[i].2 { 1 } else { 0 });
+        i += 1;
+    }
+    let mut last: i16 = 0;
+    i = 0;
+    while i < p.len() {
+        w16(&mut v, (p[i].0 - last) as u16);
+        last = p[i].0;
+        i += 1;
+    }
+    last = 0;
+    i = 0;
+    while i < p.len() {
+        w16(&mut v, (p[i].1 - last) as u16);
+        last = p[i].1;
+        i += 1;
+    }
+    v
+}
+
+fn triangle() -> Vec<u8> {
+    simple(&[(0, 0, true), (100, 0, true), (0, 100, true)])
+}
+
+/// component with word args; tail = scale fields
+fn comp(v: &mut Vec<u8>, flags: u16, g: u16, a: i16, b: i16, tail: &[u16]) {
+    w16(v, flags | 1);
+    w16(v, g);
+    w16(v, a as u16);
+    w16(v, b as u16);
+    let mut i = 0;
+    while i < tail.len() {
+        w16(v, tail[i]);
+        i += 1;
+    }
+}
+
+fn composite() -> Vec<u8> {
+    header(0xFFFF)
+}
+
+fn same(a: Seg, b: Seg) -> bool {
+    match (a, b) {
+        (Seg::Move(x, y), Seg::Move(p, q)) => x == p && y == q,
+        (Seg::Line(x, y), Seg::Line(p, q)) => x == p && y == q,
+        (Seg::Quad(x, y, z, w), Seg::Quad(p, q, r, s)) => x == p && y == q && z == r && w == s,
+        (Seg::Close, Seg::Close) => true,
+        _ => false,
+    }
+}
+
+/// outline of glyph g matches want
+fn check(glyphs: &[Vec<u8>], long: bool, g: u16, want: &[Seg]) {
+    let bytes = sfnt(glyphs, long);
+    match Font::parse(&bytes) {
+        Ok(font) => match font.outline(g) {
+            Ok(got) => {
+                assert!(got.len() == want.len());
+                let mut i = 0;
+                while i < want.len() {
+                    assert!(same(got[i], want[i]));
+                    i += 1;
+                }
+            }
+            Err(_) => panic!(),
+        },
+        Err(_) => panic!(),
+    }
+}
+
+fn check_err(glyphs: &[Vec<u8>], g: u16, code: i32) {
+    let bytes = sfnt(glyphs, true);
+    match Font::parse(&bytes) {
+        Ok(font) => match font.outline(g) {
+            Ok(_) => panic!(),
+            Err(e) => assert!(e.code == code),
+        },
+        Err(_) => panic!(),
+    }
+}
+
+#[test]
+fn lines_and_empty_both_loca_formats() {
+    let glyphs = [Vec::new(), triangle()];
+    let want = [Seg::Move(0.0, 0.0), Seg::Line(100.0, 0.0), Seg::Line(0.0, 100.0), Seg::Close];
+    check(&glyphs, false, 1, &want);
+    check(&glyphs, true, 1, &want);
+    check(&glyphs, false, 0, &[]);
+}
+
+#[test]
+fn repeat_short_and_same_flags() {
+    let mut g = header(1);
+    w16(&mut g, 3);
+    w16(&mut g, 0);
+    // (10,0) (10,20) (5,20) (5,15), all on curve
+    put(&mut g, &[0x33, 0x35, 0x23, 0x15]);
+    put(&mut g, &[10, 5]);
+    put(&mut g, &[20, 5]);
+    let want = [
+        Seg::Move(10.0, 0.0),
+        Seg::Line(10.0, 20.0),
+        Seg::Line(5.0, 20.0),
+        Seg::Line(5.0, 15.0),
+        Seg::Close,
+    ];
+    check(&[g], false, 0, &want);
+
+    let mut r = header(1);
+    w16(&mut r, 2);
+    w16(&mut r, 0);
+    // one flag repeated twice: short positive x and y
+    put(&mut r, &[0x3F, 2, 1, 2, 3, 4, 5, 6]);
+    let want = [Seg::Move(1.0, 4.0), Seg::Line(3.0, 9.0), Seg::Line(6.0, 15.0), Seg::Close];
+    check(&[r], false, 0, &want);
+}
+
+#[test]
+fn implied_midpoints() {
+    let g = simple(&[(0, 0, true), (10, 0, false), (10, 10, false), (0, 10, true)]);
+    let want = [
+        Seg::Move(0.0, 0.0),
+        Seg::Quad(10.0, 0.0, 10.0, 5.0),
+        Seg::Quad(10.0, 10.0, 0.0, 10.0),
+        Seg::Close,
+    ];
+    check(&[g], false, 0, &want);
+}
+
+#[test]
+fn starts_off_curve() {
+    let last_on = simple(&[(10, 0, false), (0, 0, true)]);
+    check(&[last_on], false, 0, &[Seg::Move(0.0, 0.0), Seg::Quad(10.0, 0.0, 0.0, 0.0), Seg::Close]);
+
+    let all_off = simple(&[(0, 0, false), (10, 0, false), (10, 10, false), (0, 10, false)]);
+    let want = [
+        Seg::Move(0.0, 5.0),
+        Seg::Quad(0.0, 0.0, 5.0, 0.0),
+        Seg::Quad(10.0, 0.0, 10.0, 5.0),
+        Seg::Quad(10.0, 10.0, 5.0, 10.0),
+        Seg::Quad(0.0, 10.0, 0.0, 5.0),
+        Seg::Close,
+    ];
+    check(&[all_off], false, 0, &want);
+}
+
+#[test]
+fn single_point_contour_draws_nothing() {
+    check(&[simple(&[(5, 5, true)])], false, 0, &[]);
+}
+
+#[test]
+fn composite_offset_and_scales() {
+    let mut off = composite();
+    comp(&mut off, 0x0002, 0, 10, -20, &[]);
+    let mut half = composite();
+    // unscaled offset by default
+    comp(&mut half, 0x000A, 0, 10, 0, &[0x2000]);
+    let mut scaled = composite();
+    comp(&mut scaled, 0x080A, 0, 10, 0, &[0x2000]);
+    let mut xy = composite();
+    comp(&mut xy, 0x0042, 0, 0, 0, &[0x2000, 0xC000]);
+    let mut two = composite();
+    // rotate 90 degrees: b=1, c=-1
+    comp(&mut two, 0x0082, 0, 0, 0, &[0, 0x4000, 0xC000, 0]);
+    let glyphs = [triangle(), off, half, scaled, xy, two];
+    check(&glyphs, false, 1, &[Seg::Move(10.0, -20.0), Seg::Line(110.0, -20.0), Seg::Line(10.0, 80.0), Seg::Close]);
+    check(&glyphs, false, 2, &[Seg::Move(10.0, 0.0), Seg::Line(60.0, 0.0), Seg::Line(10.0, 50.0), Seg::Close]);
+    check(&glyphs, false, 3, &[Seg::Move(5.0, 0.0), Seg::Line(55.0, 0.0), Seg::Line(5.0, 50.0), Seg::Close]);
+    check(&glyphs, false, 4, &[Seg::Move(0.0, 0.0), Seg::Line(50.0, 0.0), Seg::Line(0.0, -100.0), Seg::Close]);
+    check(&glyphs, false, 5, &[Seg::Move(0.0, 0.0), Seg::Line(0.0, 100.0), Seg::Line(-100.0, 0.0), Seg::Close]);
+}
+
+#[test]
+fn composite_point_matching() {
+    let mut g = composite();
+    comp(&mut g, 0x0022, 0, 0, 0, &[]);
+    // child point 0 onto parent point 1
+    comp(&mut g, 0x0000, 0, 1, 0, &[]);
+    let want = [
+        Seg::Move(0.0, 0.0),
+        Seg::Line(100.0, 0.0),
+        Seg::Line(0.0, 100.0),
+        Seg::Close,
+        Seg::Move(100.0, 0.0),
+        Seg::Line(200.0, 0.0),
+        Seg::Line(100.0, 100.0),
+        Seg::Close,
+    ];
+    check(&[triangle(), g], false, 1, &want);
+
+    let mut bad = composite();
+    comp(&mut bad, 0x0000, 0, 0, 0, &[]);
+    check_err(&[triangle(), bad], 1, ERR_FORMAT);
+}
+
+#[test]
+fn cycle_is_bounded() {
+    let mut g = composite();
+    comp(&mut g, 0x0002, 0, 0, 0, &[]);
+    check_err(&[g], 0, ERR_RANGE);
+}
+
+#[test]
+fn fan_out_is_bounded() {
+    let mut glyphs: Vec<Vec<u8>> = Vec::new();
+    glyphs.push(triangle());
+    let mut level: u16 = 1;
+    while level <= 6 {
+        let mut g = composite();
+        let mut i = 0;
+        while i < 16 {
+            comp(&mut g, if i < 15 { 0x0022 } else { 0x0002 }, level - 1, 0, 0, &[]);
+            i += 1;
+        }
+        glyphs.push(g);
+        level += 1;
+    }
+    check_err(&glyphs, 6, ERR_RANGE);
+}
+
+#[test]
+fn malformed() {
+    check_err(&[header(1)], 0, ERR_FORMAT);
+    let mut short = Vec::new();
+    w16(&mut short, 1);
+    check_err(&[short], 0, ERR_FORMAT);
+
+    let mut order = header(2);
+    w16(&mut order, 3);
+    w16(&mut order, 3);
+    w16(&mut order, 0);
+    check_err(&[order], 0, ERR_FORMAT);
+
+    let mut repeat = header(1);
+    w16(&mut repeat, 1);
+    w16(&mut repeat, 0);
+    put(&mut repeat, &[0x39, 5]);
+    check_err(&[repeat], 0, ERR_FORMAT);
+
+    let mut child = composite();
+    comp(&mut child, 0x0002, 9, 0, 0, &[]);
+    check_err(&[child], 0, ERR_FORMAT);
+}

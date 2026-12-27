@@ -4,3 +4,9 @@ root|license text|GPL-3.0-or-later|/usr/share/common-licenses/GPL-3 (Debian), sh
 build|foreign link steps imports->cc image->link|rattle 3237c1496|rattle/compiler/backend/abi/ffi/README.md "Building"
 build|unproved build, std crate order|rattle 3237c1496|rattle/README.md "Building without proofs"
 build|compiler bootstrap stages|rattle 3237c1496|rattle/bootstrap/README.md
+font|sfnt directory, head, maxp, hhea, hmtx|Microsoft OpenType spec|https://learn.microsoft.com/en-us/typography/opentype/spec/otff , /head , /maxp , /hhea , /hmtx
+font|cmap subtable choice, formats 0/4/6/12, symbol F0xx|Microsoft OpenType spec|https://learn.microsoft.com/en-us/typography/opentype/spec/cmap
+font|loca, simple+composite glyf|Microsoft OpenType spec|https://learn.microsoft.com/en-us/typography/opentype/spec/loca , /glyf
+font|GPOS pair adjustment|Microsoft OpenType spec|https://learn.microsoft.com/en-us/typography/opentype/spec/gpos , /chapter2
+font|kern table|Microsoft OpenType spec; Apple TrueType RM|https://learn.microsoft.com/en-us/typography/opentype/spec/kern ; https://developer.apple.com/fonts/TrueType-Reference-Manual/RM06/Chap6kern.html
+font|coverage rasteriser (signed area accumulation), quad flattening bound|own derivation|geometry

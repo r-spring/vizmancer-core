@@ -1,9 +1,365 @@
 //! loca + glyf -> segments
 #![dialect(Rust)]
 
-use crate::{fail, Fail, Seg, ERR_UNSUPPORTED};
+use crate::read::{i16at, u16at, u32at, u8at};
+use crate::{fail, Fail, Seg, ERR_FORMAT, ERR_RANGE};
+
+const MAX_DEPTH: u32 = 8;
+const MAX_COMPONENTS: u32 = 4096;
+const MAX_POINTS: usize = 262144;
+const MAX_SEGS: usize = 524288;
+
+// simple glyph flags
+const ON_CURVE: u8 = 0x01;
+const X_SHORT: u8 = 0x02;
+const Y_SHORT: u8 = 0x04;
+const REPEAT: u8 = 0x08;
+const X_SAME_OR_POS: u8 = 0x10;
+const Y_SAME_OR_POS: u8 = 0x20;
+
+// component flags
+const ARG_WORDS: u16 = 0x0001;
+const ARGS_ARE_XY: u16 = 0x0002;
+const HAVE_SCALE: u16 = 0x0008;
+const MORE: u16 = 0x0020;
+const HAVE_XY_SCALE: u16 = 0x0040;
+const HAVE_2X2: u16 = 0x0080;
+const SCALED_OFFSET: u16 = 0x0800;
+const UNSCALED_OFFSET: u16 = 0x1000;
+
+#[derive(Clone, Copy)]
+struct Pt {
+    x: f32,
+    y: f32,
+    on: bool,
+}
+
+struct Loader<'a> {
+    glyf: &'a [u8],
+    loca: &'a [u8],
+    long_loca: bool,
+    num_glyphs: u16,
+    pts: Vec<Pt>,
+    ends: Vec<usize>, // exclusive end in pts, per contour
+    components: u32,
+}
 
 /// g < num_glyphs. empty glyph => empty Vec. composites resolved, depth and size bounded.
 pub fn outline(glyf: &[u8], loca: &[u8], long_loca: bool, num_glyphs: u16, g: u16) -> Result<Vec<Seg>, Fail> {
-    Err(fail(ERR_UNSUPPORTED, "not implemented"))
+    let mut l = Loader { glyf, loca, long_loca, num_glyphs, pts: Vec::new(), ends: Vec::new(), components: 0 };
+    l.glyph(g, 0)?;
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < l.ends.len() {
+        let end = l.ends[i];
+        contour(&l.pts, start, end, &mut out);
+        if out.len() > MAX_SEGS {
+            return Err(fail(ERR_RANGE, "too many segments"));
+        }
+        start = end;
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn bad() -> Fail {
+    fail(ERR_FORMAT, "bad glyf/loca")
+}
+
+fn need<T>(v: Option<T>) -> Result<T, Fail> {
+    match v {
+        Some(x) => Ok(x),
+        None => Err(bad()),
+    }
+}
+
+fn f2dot14(d: &[u8], at: usize) -> Result<f32, Fail> {
+    let v = need(i16at(d, at))?;
+    Ok(v as f32 / 16384.0)
+}
+
+/// one coordinate delta; advances `at`
+fn delta(d: &[u8], at: &mut usize, flag: u8, short: u8, same_or_pos: u8) -> Result<i32, Fail> {
+    if flag & short != 0 {
+        let v = need(u8at(d, *at))? as i32;
+        *at += 1;
+        if flag & same_or_pos != 0 {
+            Ok(v)
+        } else {
+            Ok(0 - v)
+        }
+    } else if flag & same_or_pos != 0 {
+        Ok(0)
+    } else {
+        let v = need(i16at(d, *at))? as i32;
+        *at += 2;
+        Ok(v)
+    }
+}
+
+impl<'a> Loader<'a> {
+    /// bytes of glyph g; empty => no outline
+    fn bytes(&self, g: u16) -> Result<&'a [u8], Fail> {
+        if g >= self.num_glyphs {
+            return Err(bad());
+        }
+        let i = g as usize;
+        let start;
+        let end;
+        if self.long_loca {
+            start = need(u32at(self.loca, i * 4))? as usize;
+            end = need(u32at(self.loca, i * 4 + 4))? as usize;
+        } else {
+            start = need(u16at(self.loca, i * 2))? as usize * 2;
+            end = need(u16at(self.loca, i * 2 + 2))? as usize * 2;
+        }
+        let glyf: &'a [u8] = self.glyf;
+        need(glyf.get(start..end))
+    }
+
+    /// append points and contours of glyph g, in its own coordinates
+    fn glyph(&mut self, g: u16, depth: u32) -> Result<(), Fail> {
+        let d = self.bytes(g)?;
+        if d.len() == 0 {
+            return Ok(());
+        }
+        if d.len() < 10 {
+            return Err(bad());
+        }
+        let n = need(i16at(d, 0))?;
+        if n >= 0 {
+            self.simple(d, n as usize)
+        } else {
+            self.composite(d, depth)
+        }
+    }
+
+    fn simple(&mut self, d: &[u8], contours: usize) -> Result<(), Fail> {
+        if contours == 0 {
+            return Ok(());
+        }
+        let base = self.pts.len();
+        let mut count: usize = 0;
+        let mut i = 0;
+        while i < contours {
+            let last = need(u16at(d, 10 + i * 2))? as usize;
+            if last < count {
+                return Err(bad());
+            }
+            count = last + 1;
+            self.ends.push(base + count);
+            i += 1;
+        }
+        if base + count > MAX_POINTS {
+            return Err(fail(ERR_RANGE, "too many points"));
+        }
+        let mut at = 10 + contours * 2;
+        let ins = need(u16at(d, at))? as usize;
+        at += 2 + ins;
+
+        let mut flags: Vec<u8> = Vec::new();
+        while flags.len() < count {
+            let f = need(u8at(d, at))?;
+            at += 1;
+            flags.push(f);
+            if f & REPEAT != 0 {
+                let mut r = need(u8at(d, at))?;
+                at += 1;
+                if r as usize > count - flags.len() {
+                    return Err(bad());
+                }
+                while r > 0 {
+                    flags.push(f);
+                    r -= 1;
+                }
+            }
+        }
+
+        let mut x: i32 = 0;
+        let mut k = 0;
+        while k < count {
+            let f = flags[k];
+            x = x.wrapping_add(delta(d, &mut at, f, X_SHORT, X_SAME_OR_POS)?);
+            self.pts.push(Pt { x: x as f32, y: 0.0, on: f & ON_CURVE != 0 });
+            k += 1;
+        }
+        let mut y: i32 = 0;
+        k = 0;
+        while k < count {
+            let f = flags[k];
+            y = y.wrapping_add(delta(d, &mut at, f, Y_SHORT, Y_SAME_OR_POS)?);
+            let mut p = self.pts[base + k];
+            p.y = y as f32;
+            self.pts[base + k] = p;
+            k += 1;
+        }
+        Ok(())
+    }
+
+    fn composite(&mut self, d: &[u8], depth: u32) -> Result<(), Fail> {
+        if depth >= MAX_DEPTH {
+            return Err(fail(ERR_RANGE, "composite too deep"));
+        }
+        let base = self.pts.len();
+        let mut at: usize = 10;
+        loop {
+            if self.components >= MAX_COMPONENTS {
+                return Err(fail(ERR_RANGE, "too many components"));
+            }
+            self.components += 1;
+            let flags = need(u16at(d, at))?;
+            let child = need(u16at(d, at + 2))?;
+            at += 4;
+            let xy = flags & ARGS_ARE_XY != 0;
+            // offsets are signed, point numbers unsigned
+            let arg1: i32;
+            let arg2: i32;
+            if flags & ARG_WORDS != 0 {
+                let u = need(u16at(d, at))?;
+                let v = need(u16at(d, at + 2))?;
+                at += 4;
+                if xy {
+                    arg1 = u as i16 as i32;
+                    arg2 = v as i16 as i32;
+                } else {
+                    arg1 = u as i32;
+                    arg2 = v as i32;
+                }
+            } else {
+                let u = need(u8at(d, at))?;
+                let v = need(u8at(d, at + 1))?;
+                at += 2;
+                if xy {
+                    arg1 = u as i8 as i32;
+                    arg2 = v as i8 as i32;
+                } else {
+                    arg1 = u as i32;
+                    arg2 = v as i32;
+                }
+            }
+
+            // x' = a x + c y + e; y' = b x + dd y + f
+            let mut a: f32 = 1.0;
+            let mut b: f32 = 0.0;
+            let mut c: f32 = 0.0;
+            let mut dd: f32 = 1.0;
+            let kind = flags & (HAVE_SCALE | HAVE_XY_SCALE | HAVE_2X2);
+            if kind == HAVE_SCALE {
+                a = f2dot14(d, at)?;
+                dd = a;
+                at += 2;
+            } else if kind == HAVE_XY_SCALE {
+                a = f2dot14(d, at)?;
+                dd = f2dot14(d, at + 2)?;
+                at += 4;
+            } else if kind == HAVE_2X2 {
+                a = f2dot14(d, at)?;
+                b = f2dot14(d, at + 2)?;
+                c = f2dot14(d, at + 4)?;
+                dd = f2dot14(d, at + 6)?;
+                at += 8;
+            } else if kind != 0 {
+                return Err(bad());
+            }
+
+            let first = self.pts.len();
+            self.glyph(child, depth + 1)?;
+            let after = self.pts.len();
+
+            let mut k = first;
+            while k < after {
+                let p = self.pts[k];
+                self.pts[k] = Pt { x: a * p.x + c * p.y, y: b * p.x + dd * p.y, on: p.on };
+                k += 1;
+            }
+
+            let e: f32;
+            let f: f32;
+            if xy {
+                let dx = arg1 as f32;
+                let dy = arg2 as f32;
+                if flags & SCALED_OFFSET != 0 && flags & UNSCALED_OFFSET == 0 {
+                    e = a * dx + c * dy;
+                    f = b * dx + dd * dy;
+                } else {
+                    e = dx;
+                    f = dy;
+                }
+            } else {
+                // arg1: point of this composite so far; arg2: point of the child
+                let i = arg1 as usize;
+                let j = arg2 as usize;
+                if i >= first - base || j >= after - first {
+                    return Err(bad());
+                }
+                let p = self.pts[base + i];
+                let q = self.pts[first + j];
+                e = p.x - q.x;
+                f = p.y - q.y;
+            }
+
+            k = first;
+            while k < after {
+                let p = self.pts[k];
+                self.pts[k] = Pt { x: p.x + e, y: p.y + f, on: p.on };
+                k += 1;
+            }
+
+            if flags & MORE == 0 {
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn mid(p: Pt, q: Pt) -> Pt {
+    Pt { x: (p.x + q.x) * 0.5, y: (p.y + q.y) * 0.5, on: true }
+}
+
+/// pts[start..end]; fewer than 2 points draws nothing
+fn contour(pts: &[Pt], start: usize, end: usize, out: &mut Vec<Seg>) {
+    if end > pts.len() || end < start || end - start < 2 {
+        return;
+    }
+    let head = pts[start];
+    let tail = pts[end - 1];
+    let mut i = start;
+    let mut stop = end;
+    let origin;
+    if head.on {
+        origin = head;
+        i += 1;
+    } else if tail.on {
+        origin = tail;
+        stop -= 1;
+    } else {
+        origin = mid(tail, head);
+    }
+    out.push(Seg::Move(origin.x, origin.y));
+    let mut pending = false;
+    let mut ctrl = origin;
+    while i < stop {
+        let p = pts[i];
+        if p.on {
+            if pending {
+                out.push(Seg::Quad(ctrl.x, ctrl.y, p.x, p.y));
+            } else {
+                out.push(Seg::Line(p.x, p.y));
+            }
+            pending = false;
+        } else {
+            if pending {
+                let m = mid(ctrl, p);
+                out.push(Seg::Quad(ctrl.x, ctrl.y, m.x, m.y));
+            }
+            ctrl = p;
+            pending = true;
+        }
+        i += 1;
+    }
+    if pending {
+        out.push(Seg::Quad(ctrl.x, ctrl.y, origin.x, origin.y));
+    }
+    out.push(Seg::Close);
 }

@@ -1,13 +1,32 @@
 //! hmtx table
 #![dialect(Rust)]
 
+use crate::read;
+
 /// g < num_glyphs; n = numberOfHMetrics. 0 if truncated.
 #[never_panics]
 pub fn advance(t: &[u8], n: u16, g: u16) -> u16 {
-    0
+    if n == 0 {
+        return 0;
+    }
+    // trailing glyphs reuse the last record
+    let i = if g < n { g } else { n.wrapping_sub(1) };
+    match read::u16at(t, (i as usize).wrapping_mul(4)) {
+        Some(v) => v,
+        None => 0,
+    }
 }
 
 #[never_panics]
 pub fn lsb(t: &[u8], n: u16, g: u16) -> i16 {
-    0
+    let at = if g < n {
+        (g as usize).wrapping_mul(4).wrapping_add(2)
+    } else {
+        let extra = g.wrapping_sub(n) as usize;
+        (n as usize).wrapping_mul(4).wrapping_add(extra.wrapping_mul(2))
+    };
+    match read::i16at(t, at) {
+        Some(v) => v,
+        None => 0,
+    }
 }
