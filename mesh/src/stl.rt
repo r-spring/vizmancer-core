@@ -2,7 +2,6 @@
 // v1 limitation: no welding. Each triangle gets 3 new vertices, so shared
 // vertices are not preserved by stl_read(stl_write(m)).
 #![dialect(Rust)]
-#![targets("x86_64-linux")]
 
 use std::str::{from_utf8, SplitAsciiWhitespace};
 

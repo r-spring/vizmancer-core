@@ -3,7 +3,6 @@
 // are ignored. Faces are fan-triangulated. Extra numbers on v/vt/vn (w, colors) are ignored.
 // Fail codes: 1 = bad input or invalid mesh, 2 = unsupported (one vertex needs two uvs/normals).
 #![dialect(Rust)]
-#![targets("x86_64-linux")]
 
 use crate::all::{valid, Fail, Mesh};
 

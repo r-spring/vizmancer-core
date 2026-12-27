@@ -1,4 +1,7 @@
 // mesh crate root. Plain root per rattle docs/REFERENCE.md: `mod all; pub use all::*;`
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
 mod all;
 mod obj;
 mod ply;
