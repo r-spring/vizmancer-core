@@ -1,0 +1,8 @@
+//! cmap table -> glyph id
+#![dialect(Rust)]
+
+/// `t` = whole cmap table. unicode code point -> glyph id; 0 if unmapped or malformed.
+#[never_panics]
+pub fn lookup(t: &[u8], c: u32) -> u16 {
+    0
+}

@@ -1,0 +1,9 @@
+//! segments -> coverage mask
+#![dialect(Rust)]
+
+use crate::{fail, Bitmap, Fail, Seg, ERR_UNSUPPORTED};
+
+/// see crate::raster
+pub fn raster(segs: &[Seg], scale: f32) -> Result<Bitmap, Fail> {
+    Err(fail(ERR_UNSUPPORTED, "not implemented"))
+}

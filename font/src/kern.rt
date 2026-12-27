@@ -1,0 +1,8 @@
+//! pair kerning: GPOS pair adjustment, else kern table
+#![dialect(Rust)]
+
+/// `gpos`,`kern` = whole tables, empty if absent. 0 if none or malformed.
+#[never_panics]
+pub fn lookup(gpos: &[u8], kern: &[u8], left: u16, right: u16) -> i16 {
+    0
+}

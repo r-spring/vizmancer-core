@@ -1,0 +1,30 @@
+//! table directory + head, maxp, hhea
+#![dialect(Rust)]
+
+use crate::{fail, Fail, Metrics, ERR_UNSUPPORTED};
+
+/// byte range in file; start==end==0 => absent. else start<=end<=len
+#[derive(Clone, Copy)]
+pub struct Range {
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct Dir {
+    pub metrics: Metrics,
+    pub num_glyphs: u16,   // >=1
+    pub num_hmetrics: u16, // 1..=num_glyphs
+    pub long_loca: bool,   // head.indexToLocFormat==1
+    pub cmap: Range,
+    pub glyf: Range,
+    pub loca: Range,
+    pub hmtx: Range,
+    pub kern: Range, // optional
+    pub gpos: Range, // optional
+}
+
+/// required: head maxp hhea hmtx cmap loca glyf
+pub fn parse(b: &[u8]) -> Result<Dir, Fail> {
+    Err(fail(ERR_UNSUPPORTED, "not implemented"))
+}

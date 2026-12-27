@@ -1,0 +1,13 @@
+//! hmtx table
+#![dialect(Rust)]
+
+/// g < num_glyphs; n = numberOfHMetrics. 0 if truncated.
+#[never_panics]
+pub fn advance(t: &[u8], n: u16, g: u16) -> u16 {
+    0
+}
+
+#[never_panics]
+pub fn lsb(t: &[u8], n: u16, g: u16) -> i16 {
+    0
+}

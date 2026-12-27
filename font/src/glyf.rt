@@ -1,0 +1,9 @@
+//! loca + glyf -> segments
+#![dialect(Rust)]
+
+use crate::{fail, Fail, Seg, ERR_UNSUPPORTED};
+
+/// g < num_glyphs. empty glyph => empty Vec. composites resolved, depth and size bounded.
+pub fn outline(glyf: &[u8], loca: &[u8], long_loca: bool, num_glyphs: u16, g: u16) -> Result<Vec<Seg>, Fail> {
+    Err(fail(ERR_UNSUPPORTED, "not implemented"))
+}

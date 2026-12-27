@@ -1,0 +1,151 @@
+//! TrueType outlines + rasteriser, no hinting.
+//! units: font units, y up, origin=pen on baseline. bad input => Fail, never panic.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod cmap;
+mod glyf;
+mod hmtx;
+mod kern;
+mod raster;
+mod read;
+mod sfnt;
+
+/// Fail.code
+pub const ERR_FORMAT: i32 = 1; // malformed or truncated
+pub const ERR_UNSUPPORTED: i32 = 2; // valid but not handled (CFF, collection, ..)
+pub const ERR_RANGE: i32 = 3; // bad argument or size limit
+
+#[derive(Drop)]
+pub struct Fail {
+    pub code: i32,
+    pub msg: String,
+}
+
+/// font units. descent<0 below baseline. line advance = ascent - descent + line_gap
+#[derive(Clone, Copy)]
+pub struct Metrics {
+    pub units_per_em: u16, // 16..=16384
+    pub ascent: i16,
+    pub descent: i16,
+    pub line_gap: i16,
+}
+
+/// contour = Move, (Line|Quad)*, Close. Close = straight edge back to Move point.
+/// Quad(cx,cy,x,y). composites already resolved. fill rule = nonzero.
+#[derive(Clone, Copy)]
+pub enum Seg {
+    Move(f32, f32),
+    Line(f32, f32),
+    Quad(f32, f32, f32, f32),
+    Close,
+}
+
+/// coverage mask, row-major top row first, stride=w, len=w*h, 0..=255.
+/// left = px from pen x to column 0; top = px from baseline UP to row 0's top edge.
+/// empty outline => w=h=0.
+pub struct Bitmap {
+    pub w: u32,
+    pub h: u32,
+    pub left: i32,
+    pub top: i32,
+    pub cov: Vec<u8>,
+}
+
+/// max Bitmap w and h
+pub const MAX_SIDE: u32 = 4096;
+
+pub struct Font {
+    data: Vec<u8>,
+    dir: sfnt::Dir,
+}
+
+impl Font {
+    /// sfnt with glyf outlines. copies `b`.
+    pub fn parse(b: &[u8]) -> Result<Font, Fail> {
+        let dir = sfnt::parse(b)?;
+        Ok(Font { data: b.to_vec(), dir })
+    }
+
+    #[never_panics]
+    pub fn metrics(&self) -> Metrics {
+        self.dir.metrics
+    }
+
+    #[never_panics]
+    pub fn glyph_count(&self) -> u16 {
+        self.dir.num_glyphs
+    }
+
+    /// 0 = missing glyph. result < glyph_count().
+    #[never_panics]
+    pub fn glyph_id(&self, c: char) -> u16 {
+        let g = cmap::lookup(self.table(self.dir.cmap), c as u32);
+        if g < self.dir.num_glyphs { g } else { 0 }
+    }
+
+    /// advance width. 0 if g out of range.
+    #[never_panics]
+    pub fn advance(&self, g: u16) -> u16 {
+        if g >= self.dir.num_glyphs {
+            return 0;
+        }
+        hmtx::advance(self.table(self.dir.hmtx), self.dir.num_hmetrics, g)
+    }
+
+    /// left side bearing. 0 if g out of range.
+    #[never_panics]
+    pub fn lsb(&self, g: u16) -> i16 {
+        if g >= self.dir.num_glyphs {
+            return 0;
+        }
+        hmtx::lsb(self.table(self.dir.hmtx), self.dir.num_hmetrics, g)
+    }
+
+    /// add to advance of `left` when followed by `right`. 0 if none.
+    /// source: GPOS 'kern' pair adjustment if present, else kern table.
+    #[never_panics]
+    pub fn kern(&self, left: u16, right: u16) -> i16 {
+        kern::lookup(self.table(self.dir.gpos), self.table(self.dir.kern), left, right)
+    }
+
+    /// no-outline glyph (space) => empty Vec. g out of range => ERR_RANGE.
+    pub fn outline(&self, g: u16) -> Result<Vec<Seg>, Fail> {
+        if g >= self.dir.num_glyphs {
+            return Err(fail(ERR_RANGE, "glyph id out of range"));
+        }
+        glyf::outline(
+            self.table(self.dir.glyf),
+            self.table(self.dir.loca),
+            self.dir.long_loca,
+            self.dir.num_glyphs,
+            g,
+        )
+    }
+
+    /// pixels per font unit for an em of `px` pixels
+    #[never_panics]
+    pub fn scale(&self, px: f32) -> f32 {
+        px / self.dir.metrics.units_per_em as f32
+    }
+
+    /// table bytes; empty if absent
+    #[never_panics]
+    fn table(&self, r: sfnt::Range) -> &[u8] {
+        match self.data.get(r.start..r.end) {
+            Some(s) => s,
+            None => &[],
+        }
+    }
+}
+
+/// scale = pixels per font unit, finite and > 0, else ERR_RANGE.
+/// side > MAX_SIDE => ERR_RANGE. antialiased by area coverage, nonzero winding.
+pub fn raster(segs: &[Seg], scale: f32) -> Result<Bitmap, Fail> {
+    raster::raster(segs, scale)
+}
+
+#[never_panics]
+pub(crate) fn fail(code: i32, msg: &str) -> Fail {
+    Fail { code, msg: String::from(msg) }
+}
