@@ -71,7 +71,7 @@ fn check_reject(ch: usize, w: &[f32]) {
     }
 }
 
-fn main() {
+fn main() -> u8 {
     check_values();
     check_small(Window::Rect);
     check_small(Window::Hann);
@@ -85,4 +85,5 @@ fn main() {
     check_reject(4, &w);
     check_reject(1, &w);
     check_reject(3, &w);
+    0
 }

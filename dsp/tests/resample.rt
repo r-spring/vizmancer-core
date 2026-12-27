@@ -215,7 +215,7 @@ fn check_errors() {
     same_bits(&out, &run(&x, 2, 48000, 44100));
 }
 
-fn main() {
+fn main() -> u8 {
     check_len();
     check_dc();
     check_sine();
@@ -224,4 +224,5 @@ fn main() {
     check_streaming();
     check_stereo();
     check_errors();
+    0
 }

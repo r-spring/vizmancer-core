@@ -261,7 +261,7 @@ fn check_state() {
     assert!(h[1] == 0.0);
 }
 
-fn main() {
+fn main() -> u8 {
     check_params();
     check_shape();
     check_gains();
@@ -269,4 +269,5 @@ fn main() {
     check_channels();
     check_non_finite();
     check_state();
+    0
 }
