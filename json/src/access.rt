@@ -2,26 +2,32 @@
 // UNCHECKED: no compiler run, no proofs. Accessors over api::Value. Err codes: 3 type mismatch, 4 missing.
 use crate::api::{Value, Fail};
 
+#[never_panics]
 pub fn is_null(v: &Value) -> bool {
     match v { Value::Null => true, _ => false }
 }
 
+#[never_panics]
 pub fn is_bool(v: &Value) -> bool {
     match v { Value::Bool(_) => true, _ => false }
 }
 
+#[never_panics]
 pub fn is_num(v: &Value) -> bool {
     match v { Value::Num { text: _, f: _ } => true, _ => false }
 }
 
+#[never_panics]
 pub fn is_str(v: &Value) -> bool {
     match v { Value::Str(_) => true, _ => false }
 }
 
+#[never_panics]
 pub fn is_arr(v: &Value) -> bool {
     match v { Value::Arr(_) => true, _ => false }
 }
 
+#[never_panics]
 pub fn is_obj(v: &Value) -> bool {
     match v { Value::Obj(_) => true, _ => false }
 }
@@ -30,6 +36,7 @@ fn mismatch(what: &str) -> Fail {
     Fail { code: 3, msg: format!("expected {}", what) }
 }
 
+#[never_panics]
 pub fn as_bool(v: &Value) -> Result<bool, Fail> {
     match v {
         Value::Bool(b) => Ok(*b),
@@ -37,6 +44,7 @@ pub fn as_bool(v: &Value) -> Result<bool, Fail> {
     }
 }
 
+#[never_panics]
 pub fn as_str(v: &Value) -> Result<&str, Fail> {
     match v {
         Value::Str(s) => Ok(s.as_str()),
@@ -44,6 +52,7 @@ pub fn as_str(v: &Value) -> Result<&str, Fail> {
     }
 }
 
+#[never_panics]
 pub fn as_f64(v: &Value) -> Result<f64, Fail> {
     match v {
         Value::Num { text: _, f } => Ok(*f),
@@ -52,6 +61,7 @@ pub fn as_f64(v: &Value) -> Result<f64, Fail> {
 }
 
 // Exact: text must be an integer literal (no fraction, no exponent) in range.
+#[never_panics]
 pub fn as_u64(v: &Value) -> Result<u64, Fail> {
     match v {
         Value::Num { text, f: _ } => match text.parse::<u64>() {
@@ -62,6 +72,7 @@ pub fn as_u64(v: &Value) -> Result<u64, Fail> {
     }
 }
 
+#[never_panics]
 pub fn as_i64(v: &Value) -> Result<i64, Fail> {
     match v {
         Value::Num { text, f: _ } => match text.parse::<i64>() {
@@ -72,6 +83,7 @@ pub fn as_i64(v: &Value) -> Result<i64, Fail> {
     }
 }
 
+#[never_panics]
 pub fn len(v: &Value) -> Result<usize, Fail> {
     match v {
         Value::Arr(xs) => Ok(xs.len()),
@@ -80,6 +92,7 @@ pub fn len(v: &Value) -> Result<usize, Fail> {
     }
 }
 
+#[never_panics]
 pub fn index(v: &Value, i: usize) -> Result<&Value, Fail> {
     match v {
         Value::Arr(xs) => {
@@ -93,6 +106,7 @@ pub fn index(v: &Value, i: usize) -> Result<&Value, Fail> {
     }
 }
 
+#[never_panics]
 pub fn get(v: &Value, key: &str) -> Result<&Value, Fail> {
     match v {
         Value::Obj(kv) => {
@@ -107,6 +121,7 @@ pub fn get(v: &Value, key: &str) -> Result<&Value, Fail> {
     }
 }
 
+#[never_panics]
 pub fn find(v: &Value, key: &str) -> Result<Option<&Value>, Fail> {
     match v {
         Value::Obj(kv) => {
@@ -121,6 +136,7 @@ pub fn find(v: &Value, key: &str) -> Result<Option<&Value>, Fail> {
     }
 }
 
+#[never_panics]
 pub fn keys(v: &Value) -> Result<Vec<&str>, Fail> {
     match v {
         Value::Obj(kv) => {
