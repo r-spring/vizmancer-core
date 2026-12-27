@@ -17,7 +17,6 @@ use crate::api::{Fail, Value, MAX_DEPTH};
 const SYNTAX: i32 = 1;
 const TOO_DEEP: i32 = 2;
 
-#[never_panics]
 pub fn parse(b: &[u8]) -> Result<Value, Fail> {
     if std::str::from_utf8(b).is_err() {
         return Err(syntax("invalid UTF-8"));
