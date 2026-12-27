@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Band-limited resampler: Kaiser-windowed sinc, polyphase table + linear interpolation between phases.
+use super::{check_ch, fail, Fail, E_PARAM, E_SHAPE, MAX_CH, MAX_RATE};
+
+/// Output frame k = input signal at time k*in_rate/out_rate (no added delay); input before start / after end = 0.
+/// Total after finish == ceil(in_frames*out_rate/in_rate).
+pub struct Resampler {
+    in_step: u64,
+    out_step: u64,
+    ch: usize,
+    half: usize,
+    table: Vec<f32>,
+    buf: Vec<f32>,
+    base: u64,
+    frames_in: u64,
+    frames_out: u64,
+}
+
+impl Resampler {
+    /// Err(E_PARAM) unless rates in 1..=MAX_RATE and in_rate<=256*out_rate and out_rate<=256*in_rate;
+    /// Err(E_SHAPE) unless 1<=ch<=MAX_CH.
+    pub fn new(in_rate: u32, out_rate: u32, ch: usize) -> Result<Resampler, Fail> {
+        todo!()
+    }
+
+    /// feed interleaved frames; append every output frame whose filter support is fully available.
+    /// Err(E_SHAPE) if len%ch!=0, nothing changed.
+    pub fn push(&mut self, pcm: &[f32], out: &mut Vec<f32>) -> Result<(), Fail> {
+        todo!()
+    }
+
+    /// append remaining tail, then reset to the initial state.
+    pub fn finish(&mut self, out: &mut Vec<f32>) {
+        todo!()
+    }
+}
+
+/// one-shot: new + push + finish. in_rate==out_rate -> exact copy.
+pub fn resample(pcm: &[f32], ch: usize, in_rate: u32, out_rate: u32) -> Result<Vec<f32>, Fail> {
+    todo!()
+}

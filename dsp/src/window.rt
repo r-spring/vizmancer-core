@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Window functions.
+use super::{check_ch, fail, Fail, E_SHAPE};
+
+#[derive(Clone, Copy)]
+pub enum Window {
+    Rect,
+    Hann,
+    Hamming,
+    Blackman,
+    /// 4-term, -92 dB
+    BlackmanHarris,
+}
+
+/// n coefficients. periodic: denominator n (spectral analysis); else n-1 (symmetric).
+/// n==0 -> empty; n==1 -> [1.0].
+pub fn window(kind: Window, n: usize, periodic: bool) -> Vec<f32>
+    ensures { length result ≡ n }
+{
+    todo!()
+}
+
+/// pcm[f*ch+c] *= w[f]; requires pcm.len()==w.len()*ch else Err(E_SHAPE), pcm untouched.
+pub fn apply_window(pcm: &mut [f32], ch: usize, w: &[f32]) -> Result<(), Fail>
+    ensures { length pcm.new ≡ length pcm.old }
+{
+    todo!()
+}

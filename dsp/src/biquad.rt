@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Biquad filters. Formulas: W3C Audio EQ Cookbook.
+use super::{check_ch, fail, Fail, E_PARAM, E_SHAPE, MAX_CH, MAX_RATE};
+
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Lowpass,
+    Highpass,
+    /// constant 0 dB peak gain
+    Bandpass,
+    Notch,
+    Allpass,
+    Peak,
+    LowShelf,
+    HighShelf,
+}
+
+/// normalized: a0==1; y = b0 x + b1 x1 + b2 x2 - a1 y1 - a2 y2
+#[derive(Clone, Copy)]
+pub struct Coeffs {
+    pub b0: f64,
+    pub b1: f64,
+    pub b2: f64,
+    pub a1: f64,
+    pub a2: f64,
+}
+
+/// Err(E_PARAM) unless 0<rate<=MAX_RATE, 0<freq<rate/2, q finite >0, gain_db finite |gain_db|<=120.
+/// alpha = sin w0/(2q) for all kinds; gain_db used by Peak/LowShelf/HighShelf only.
+pub fn design(kind: Kind, rate: u32, freq: f32, q: f32, gain_db: f32) -> Result<Coeffs, Fail> {
+    todo!()
+}
+
+/// streaming filter, independent state per channel
+pub struct Biquad {
+    c: Coeffs,
+    ch: usize,
+    z: Vec<f64>,
+}
+
+impl Biquad {
+    /// Err(E_SHAPE) unless 1<=ch<=MAX_CH
+    pub fn new(c: Coeffs, ch: usize) -> Result<Biquad, Fail> {
+        todo!()
+    }
+
+    /// replace coefficients, keep state
+    pub fn set(&mut self, c: Coeffs) {
+        todo!()
+    }
+
+    /// zero state
+    pub fn reset(&mut self) {
+        todo!()
+    }
+
+    /// in place. Err(E_SHAPE) if len%ch!=0, pcm untouched. non-finite input sample -> treated as 0.
+    /// state magnitude <1e-30 flushed to 0. split blocks == one block.
+    pub fn process(&mut self, pcm: &mut [f32]) -> Result<(), Fail>
+        ensures { length pcm.new ≡ length pcm.old }
+    {
+        todo!()
+    }
+}
