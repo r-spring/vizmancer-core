@@ -105,7 +105,6 @@ fn pair2() -> Vec<u16> {
     ]
 }
 
-#[test]
 fn gpos_format1() {
     let f = make(&gpos(b"kern", 2, &pair1()), &[]);
     assert_eq!(f.kern(3, 5), -50);
@@ -114,7 +113,6 @@ fn gpos_format1() {
     assert_eq!(f.kern(2, 5), 0);
 }
 
-#[test]
 fn gpos_format2() {
     let f = make(&gpos(b"kern", 2, &pair2()), &[]);
     assert_eq!(f.kern(3, 6), -30);
@@ -123,7 +121,6 @@ fn gpos_format2() {
     assert_eq!(f.kern(5, 6), 0);
 }
 
-#[test]
 fn gpos_extension() {
     let mut sub = vec![1, 2, 0, 8];
     sub.extend_from_slice(&pair1());
@@ -135,7 +132,6 @@ fn kern0() -> Vec<u8> {
     words(&[0, 1, 0, 26, 1, 2, 0, 0, 0, 3, 5, neg(20), 4, 6, 15])
 }
 
-#[test]
 fn kern_table() {
     let f = make(&[], &kern0());
     assert_eq!(f.kern(3, 5), -20);
@@ -143,14 +139,12 @@ fn kern_table() {
     assert_eq!(f.kern(5, 3), 0);
 }
 
-#[test]
 fn kern_apple() {
     let k = words(&[1, 0, 0, 1, 0, 22, 0, 0, 1, 0, 0, 0, 3, 5, neg(25)]);
     let f = make(&[], &k);
     assert_eq!(f.kern(3, 5), -25);
 }
 
-#[test]
 fn source_priority() {
     let with = make(&gpos(b"kern", 2, &pair1()), &kern0());
     assert_eq!(with.kern(3, 5), -50);
@@ -159,7 +153,6 @@ fn source_priority() {
     assert_eq!(without.kern(3, 5), -20);
 }
 
-#[test]
 fn truncated_is_safe() {
     let full = gpos(b"kern", 2, &pair2());
     for n in 0..full.len() {
@@ -167,4 +160,15 @@ fn truncated_is_safe() {
         let v = f.kern(3, 6);
         assert!(v == 0 || v == -30);
     }
+}
+
+fn main() -> u8 {
+    gpos_format1();
+    gpos_format2();
+    gpos_extension();
+    kern_table();
+    kern_apple();
+    source_priority();
+    truncated_is_safe();
+    0
 }

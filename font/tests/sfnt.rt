@@ -129,7 +129,6 @@ fn code(b: &[u8]) -> i32 {
     }
 }
 
-#[test]
 fn parses_metrics_and_hmtx() {
     let b = font_bytes(good());
     match Font::parse(&b) {
@@ -154,7 +153,6 @@ fn parses_metrics_and_hmtx() {
     }
 }
 
-#[test]
 fn rejects_cff_and_collection() {
     let mut c = good();
     c.version = 0x4F54_544F;
@@ -163,7 +161,6 @@ fn rejects_cff_and_collection() {
     assert!(code(&font_bytes(c)) == ERR_UNSUPPORTED);
 }
 
-#[test]
 fn rejects_missing_tables() {
     let tags: [u32; 7] = [
         0x636D_6170,
@@ -181,7 +178,6 @@ fn rejects_missing_tables() {
     }
 }
 
-#[test]
 fn rejects_bad_values() {
     let mut c = good();
     c.upem = 15;
@@ -198,7 +194,6 @@ fn rejects_bad_values() {
     assert!(code(&font_bytes(c)) == ERR_FORMAT);
 }
 
-#[test]
 fn rejects_bad_offset() {
     let mut b = font_bytes(good());
     // first record's offset
@@ -206,7 +201,6 @@ fn rejects_bad_offset() {
     assert!(code(&b) == ERR_FORMAT);
 }
 
-#[test]
 fn truncation_never_panics() {
     let b = font_bytes(good());
     let mut cut = Vec::new();
@@ -215,4 +209,14 @@ fn truncation_never_panics() {
         cut.push(b[i]);
     }
     assert!(code(&cut) == 0);
+}
+
+fn main() -> u8 {
+    parses_metrics_and_hmtx();
+    rejects_cff_and_collection();
+    rejects_missing_tables();
+    rejects_bad_values();
+    rejects_bad_offset();
+    truncation_never_panics();
+    0
 }

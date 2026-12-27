@@ -159,7 +159,6 @@ fn f12() -> Vec<u8> {
     s
 }
 
-#[test]
 fn format4_delta_and_array() {
     let t = one(3, 1, &f4());
     assert_eq!(gid(&t, 'A'), 10);
@@ -172,7 +171,6 @@ fn format4_delta_and_array() {
     assert_eq!(gid(&t, '\u{1F600}'), 0);
 }
 
-#[test]
 fn format12_groups() {
     let t = one(3, 10, &f12());
     assert_eq!(gid(&t, 'B'), 31);
@@ -181,7 +179,6 @@ fn format12_groups() {
     assert_eq!(gid(&t, 'z'), 0);
 }
 
-#[test]
 fn format12_preferred() {
     let a = f4();
     let b = f12();
@@ -199,7 +196,6 @@ fn format12_preferred() {
     assert_eq!(gid(&t, 'A'), 30);
 }
 
-#[test]
 fn symbol_f000() {
     let mut s = Vec::new();
     for x in [6u16, 12, 0, 0xF041, 1, 7] {
@@ -220,7 +216,6 @@ fn symbol_f000() {
     assert_eq!(gid(&one(3, 0, &s), 'A'), 7);
 }
 
-#[test]
 fn format6_and_0() {
     let mut s = Vec::new();
     for x in [6u16, 14, 0, 0x41, 2, 5, 6] {
@@ -239,7 +234,6 @@ fn format6_and_0() {
     assert_eq!(gid(&t, '\u{C4}'), 0);
 }
 
-#[test]
 fn hostile() {
     assert_eq!(gid(&[0], 'A'), 0);
     assert_eq!(gid(&[0, 0, 0xFF, 0xFF], 'A'), 0);
@@ -255,4 +249,14 @@ fn hostile() {
     s[12] = 0xFF;
     s[13] = 0xFF;
     assert_eq!(gid(&one(3, 10, &s), '\u{10FFFF}'), 0);
+}
+
+fn main() -> u8 {
+    format4_delta_and_array();
+    format12_groups();
+    format12_preferred();
+    symbol_f000();
+    format6_and_0();
+    hostile();
+    0
 }

@@ -37,7 +37,6 @@ fn rect(out: &mut Vec<Seg>, x0: f32, y0: f32, x1: f32, y1: f32, rev: bool) {
     out.push(Seg::Close);
 }
 
-#[test]
 fn square_full() {
     let mut s = Vec::new();
     rect(&mut s, 0.0, 0.0, 4.0, 4.0, false);
@@ -49,7 +48,6 @@ fn square_full() {
     }
 }
 
-#[test]
 fn half_pixel_vertical_edges() {
     let mut s = Vec::new();
     rect(&mut s, 0.5, 0.0, 2.5, 1.0, false);
@@ -58,7 +56,6 @@ fn half_pixel_vertical_edges() {
     assert!(cov == vec![128u8, 255, 128]);
 }
 
-#[test]
 fn half_pixel_horizontal_edges() {
     let mut s = Vec::new();
     rect(&mut s, 0.0, -0.5, 1.0, 0.5, true);
@@ -67,7 +64,6 @@ fn half_pixel_horizontal_edges() {
     assert!(cov == vec![128u8, 128]);
 }
 
-#[test]
 fn diagonal_without_close() {
     let s = vec![Seg::Move(0.0, 0.0), Seg::Line(2.0, 0.0), Seg::Line(0.0, 2.0)];
     let (w, h, _, _, cov) = run(&s, 1.0);
@@ -75,7 +71,6 @@ fn diagonal_without_close() {
     assert!(cov == vec![255u8, 128, 128, 0]);
 }
 
-#[test]
 fn opposite_windings_cancel() {
     let mut s = Vec::new();
     rect(&mut s, 0.0, 0.0, 3.0, 3.0, false);
@@ -84,7 +79,6 @@ fn opposite_windings_cancel() {
     assert!(cov == vec![255u8, 255, 255, 255, 0, 255, 255, 255, 255]);
 }
 
-#[test]
 fn same_windings_fill() {
     let mut s = Vec::new();
     rect(&mut s, 0.0, 0.0, 3.0, 3.0, false);
@@ -96,7 +90,6 @@ fn same_windings_fill() {
     }
 }
 
-#[test]
 fn quad_area_and_bounds() {
     // parabolic segment area = 2/3 of the control triangle (128)
     let s = vec![Seg::Move(0.0, 0.0), Seg::Quad(8.0, 16.0, 16.0, 0.0), Seg::Close];
@@ -110,14 +103,12 @@ fn quad_area_and_bounds() {
     assert!(sum > 82 * 255 && sum < 86 * 255);
 }
 
-#[test]
 fn empty_outline() {
     let s: Vec<Seg> = Vec::new();
     let (w, h, _, _, cov) = run(&s, 1.0);
     assert!(w == 0 && h == 0 && cov.len() == 0);
 }
 
-#[test]
 fn bad_input() {
     let mut s = Vec::new();
     rect(&mut s, 0.0, 0.0, 1.0, 1.0, false);
@@ -129,4 +120,17 @@ fn bad_input() {
     assert!(code(&s, 1.0e30) == ERR_RANGE);
     assert!(code(&[Seg::Move(f32::NAN, 0.0)], 1.0) == ERR_RANGE);
     assert!(code(&[Seg::Quad(0.0, f32::INFINITY, 0.0, 0.0)], 1.0) == ERR_RANGE);
+}
+
+fn main() -> u8 {
+    square_full();
+    half_pixel_vertical_edges();
+    half_pixel_horizontal_edges();
+    diagonal_without_close();
+    opposite_windings_cancel();
+    same_windings_fill();
+    quad_area_and_bounds();
+    empty_outline();
+    bad_input();
+    0
 }

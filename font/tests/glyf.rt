@@ -215,7 +215,6 @@ fn check_err(glyphs: &[Vec<u8>], g: u16, code: i32) {
     }
 }
 
-#[test]
 fn lines_and_empty_both_loca_formats() {
     let glyphs = [Vec::new(), triangle()];
     let want = [Seg::Move(0.0, 0.0), Seg::Line(100.0, 0.0), Seg::Line(0.0, 100.0), Seg::Close];
@@ -224,7 +223,6 @@ fn lines_and_empty_both_loca_formats() {
     check(&glyphs, false, 0, &[]);
 }
 
-#[test]
 fn repeat_short_and_same_flags() {
     let mut g = header(1);
     w16(&mut g, 3);
@@ -251,7 +249,6 @@ fn repeat_short_and_same_flags() {
     check(&[r], false, 0, &want);
 }
 
-#[test]
 fn implied_midpoints() {
     let g = simple(&[(0, 0, true), (10, 0, false), (10, 10, false), (0, 10, true)]);
     let want = [
@@ -263,7 +260,6 @@ fn implied_midpoints() {
     check(&[g], false, 0, &want);
 }
 
-#[test]
 fn starts_off_curve() {
     let last_on = simple(&[(10, 0, false), (0, 0, true)]);
     check(&[last_on], false, 0, &[Seg::Move(0.0, 0.0), Seg::Quad(10.0, 0.0, 0.0, 0.0), Seg::Close]);
@@ -280,12 +276,10 @@ fn starts_off_curve() {
     check(&[all_off], false, 0, &want);
 }
 
-#[test]
 fn single_point_contour_draws_nothing() {
     check(&[simple(&[(5, 5, true)])], false, 0, &[]);
 }
 
-#[test]
 fn composite_offset_and_scales() {
     let mut off = composite();
     comp(&mut off, 0x0002, 0, 10, -20, &[]);
@@ -307,7 +301,6 @@ fn composite_offset_and_scales() {
     check(&glyphs, false, 5, &[Seg::Move(0.0, 0.0), Seg::Line(0.0, 100.0), Seg::Line(-100.0, 0.0), Seg::Close]);
 }
 
-#[test]
 fn composite_point_matching() {
     let mut g = composite();
     comp(&mut g, 0x0022, 0, 0, 0, &[]);
@@ -330,14 +323,12 @@ fn composite_point_matching() {
     check_err(&[triangle(), bad], 1, ERR_FORMAT);
 }
 
-#[test]
 fn cycle_is_bounded() {
     let mut g = composite();
     comp(&mut g, 0x0002, 0, 0, 0, &[]);
     check_err(&[g], 0, ERR_RANGE);
 }
 
-#[test]
 fn fan_out_is_bounded() {
     let mut glyphs: Vec<Vec<u8>> = Vec::new();
     glyphs.push(triangle());
@@ -355,7 +346,6 @@ fn fan_out_is_bounded() {
     check_err(&glyphs, 6, ERR_RANGE);
 }
 
-#[test]
 fn malformed() {
     check_err(&[header(1)], 0, ERR_FORMAT);
     let mut short = Vec::new();
@@ -377,4 +367,18 @@ fn malformed() {
     let mut child = composite();
     comp(&mut child, 0x0002, 9, 0, 0, &[]);
     check_err(&[child], 0, ERR_FORMAT);
+}
+
+fn main() -> u8 {
+    lines_and_empty_both_loca_formats();
+    repeat_short_and_same_flags();
+    implied_midpoints();
+    starts_off_curve();
+    single_point_contour_draws_nothing();
+    composite_offset_and_scales();
+    composite_point_matching();
+    cycle_is_bounded();
+    fan_out_is_bounded();
+    malformed();
+    0
 }
