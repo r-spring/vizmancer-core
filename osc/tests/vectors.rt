@@ -1,0 +1,65 @@
+// Known-vector test. Standalone program: fn main() -> u8, 0 = pass, nonzero = index of first failed check.
+// Public API only (osc::*). UNCHECKED until codec proofs pass.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use osc::*;
+
+fn check(ok: bool, n: u8) -> u8 {
+    if ok { 0 } else { n }
+}
+
+fn main() -> u8 {
+    // 1. enc int: "/a" ",i" 1
+    let m1 = Msg { addr: String::from("/a"), args: vec![Arg::I(1)] };
+    let e1 = encode_msg(&m1).unwrap();
+    let r = check(e1 == vec![0x2F, 0x61, 0, 0, 0x2C, 0x69, 0, 0, 0, 0, 0, 1], 1);
+    if r != 0 { return r; }
+
+    // 2. enc str: "/s" ",s" "hi"
+    let m2 = Msg { addr: String::from("/s"), args: vec![Arg::S(String::from("hi"))] };
+    let r = check(encode_msg(&m2).unwrap() == vec![0x2F, 0x73, 0, 0, 0x2C, 0x73, 0, 0, 0x68, 0x69, 0, 0], 2);
+    if r != 0 { return r; }
+
+    // 3. enc blob [1,2,3]
+    let m3 = Msg { addr: String::from("/b"), args: vec![Arg::B(vec![1, 2, 3])] };
+    let r = check(encode_msg(&m3).unwrap() == vec![0x2F, 0x62, 0, 0, 0x2C, 0x62, 0, 0, 0, 0, 0, 3, 1, 2, 3, 0], 3);
+    if r != 0 { return r; }
+
+    // 4. enc no args "/x" ","
+    let m4 = Msg { addr: String::from("/x"), args: vec![] };
+    let r = check(encode_msg(&m4).unwrap() == vec![0x2F, 0x78, 0, 0, 0x2C, 0, 0, 0], 4);
+    if r != 0 { return r; }
+
+    // 5. bad address
+    let m5 = Msg { addr: String::from("x"), args: vec![] };
+    let r = check(encode_msg(&m5).is_err(), 5);
+    if r != 0 { return r; }
+
+    // 6. decode int round trip addr
+    let d6 = decode_msg(&vec![0x2F, 0x61, 0, 0, 0x2C, 0x69, 0, 0, 0, 0, 0, 1]).unwrap();
+    let r = check(d6.addr == String::from("/a") && d6.args.len() == 1, 6);
+    if r != 0 { return r; }
+
+    // 7. truncated input is an error
+    let r = check(decode_msg(&vec![0x2F, 0x61, 0, 0, 0x2C]).is_err(), 7);
+    if r != 0 { return r; }
+
+    // 8. empty bundle encodes to 16 bytes
+    let p8 = Packet::Bundle(Bundle { time: TIME_NOW, items: vec![] });
+    let r = check(encode_packet(&p8).unwrap() == vec![0x23, 0x62, 0x75, 0x6E, 0x64, 0x6C, 0x65, 0, 0, 0, 0, 0, 0, 0, 0, 1], 8);
+    if r != 0 { return r; }
+
+    // 9. is_bundle
+    let r = check(is_bundle(&vec![0x23, 0x62, 0x75, 0x6E, 0x64, 0x6C, 0x65, 0]) && !is_bundle(&vec![0x2F, 0x61, 0, 0]), 9);
+    if r != 0 { return r; }
+
+    // 10. address patterns
+    let r = check(addr_match("/a/*", "/a/xyz").unwrap() && !addr_match("/a/*", "/a/x/y").unwrap(), 10);
+    if r != 0 { return r; }
+    let r = check(addr_match("/[a-c]x", "/bx").unwrap() && !addr_match("/[!a-c]x", "/bx").unwrap(), 11);
+    if r != 0 { return r; }
+    let r = check(addr_match("/{foo,bar}", "/bar").unwrap(), 12);
+    if r != 0 { return r; }
+    check(addr_match("/[a", "/a").is_err(), 13)
+}
