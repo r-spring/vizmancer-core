@@ -47,16 +47,16 @@ swizzle on f2..f4 only, component must exist
 unspecified value: pow x<0; sqrt/log <0; asin/acos |x|>1; normalize(0); x/0 per IEEE driver
 
 ## globals (immutable)
-uv:f2 (0,0=top-left) time:f1 dt:f1 frame:i1 res:f2 pi:f1 tau:f1
+uv:f2 (0,0=bottom-left, v up) time:f1 dt:f1 frame:i1 res:f2 pi:f1 tau:f1
 
 ## builtins (G=f1..f4; "bc"=f1 arg broadcasts to widest)
 G->G: sign abs floor ceil fract round(half even) trunc sin cos tan asin acos atan sinh cosh tanh exp log exp2 log2 sqrt invsqrt radians degrees dx dy ; sat(clamp 0..1)
 i1->i1: abs sign
 bc: min max atan2 pow step(edge,x) clamp(x,lo,hi) mix(a,b,t) smoothstep(e0,e1,x; falling edges ok, equal edges unspecified) ; min max clamp also all-i1->i1
 len(G)->f1 dist(G,G)->f1 dot(G,G)->f1 cross(f3,f3)->f3 norm(G)->G reflect(i,n)->G refract(i,n,eta:f1)->G
-rot(v:f2,a:f1)->f2 = (x cos a - y sin a, x sin a + y cos a)
+rot(v:f2,a:f1)->f2 = (x cos a - y sin a, x sin a + y cos a) ; counterclockwise
 luma(f3)->f1 = dot(c,(0.2126,0.7152,0.0722))
-IN(p:f2)->f4 for each input IN: sampler filter/wrap set by host, lod 0 ; texel(IN,x:i1,y:i1)->f4 clamped to edge ; size(IN)->f2 pixels
+IN(p:f2)->f4 for each input IN: sampler filter/wrap set by host, lod 0 ; texel(IN,x:i1,y:i1)->f4 clamped to edge, y=0 is the bottom row ; size(IN)->f2 pixels
 
 ## params
 def omitted=0 (b1 false); scalar def splats to fN; tuple arity=N; range default lo=min(0,def..) hi=max(1,def..); range must lo<=hi, every def component in range; b1 no range
