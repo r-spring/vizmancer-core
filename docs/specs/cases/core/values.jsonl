@@ -1,0 +1,151 @@
+{"t":"T1","rule":["R11"],"fn":"str","args":[0.1],"want":"0.1"}
+{"t":"T2","rule":["R11"],"fn":"str","args":[1],"want":"1.0"}
+{"t":"T3","rule":["R11"],"fn":"str","args":[-0.0],"want":"-0.0"}
+{"t":"T4","rule":["R11"],"fn":"str","args":[-2.5],"want":"-2.5"}
+{"t":"T5","rule":["R11"],"fn":"str","args":[1000000000000000.0],"want":"1000000000000000.0"}
+{"t":"T6","rule":["R11"],"fn":"str","args":[1e+16],"want":"1e+16"}
+{"t":"T7","rule":["R11"],"fn":"str","args":[2.5e+17],"want":"2.5e+17"}
+{"t":"T8","rule":["R11"],"fn":"str","args":[0.0001],"want":"0.0001"}
+{"t":"T9","rule":["R11"],"fn":"str","args":[1e-05],"want":"1e-05"}
+{"t":"T10","rule":["R11"],"fn":"str","args":[0.30000000000000004],"want":"0.30000000000000004"}
+{"t":"T11","rule":["R11"],"fn":"str","args":[0.3333333333333333],"want":"0.3333333333333333"}
+{"t":"T12","rule":["R11"],"fn":"str","args":[123456.789],"want":"123456.789"}
+{"t":"T13","rule":["R11"],"fn":"str","args":[1234567890123.5],"want":"1234567890123.5"}
+{"t":"T14","rule":["R11"],"fn":"str","args":[1.5e+300],"want":"1.5e+300"}
+{"t":"T15","rule":["R11"],"fn":"str","args":[5e-324],"want":"5e-324"}
+{"t":"T16","rule":["R11"],"fn":"str","args":["nan"],"want":"nan"}
+{"t":"T17","rule":["R11"],"fn":"str","args":["-inf"],"want":"-inf"}
+{"t":"T18","rule":["R12"],"fn":"num","args":["1"],"want":1}
+{"t":"T19","rule":["R12"],"fn":"num","args":[" 2.5 "],"want":2.5}
+{"t":"T20","rule":["R12"],"fn":"num","args":[".5"],"want":0.5}
+{"t":"T21","rule":["R12"],"fn":"num","args":["5."],"want":5}
+{"t":"T22","rule":["R12"],"fn":"num","args":["1e3"],"want":1000}
+{"t":"T23","rule":["R12"],"fn":"num","args":["-1.5E-2"],"want":-0.015}
+{"t":"T24","rule":["R12"],"fn":"num","args":["+7"],"want":7}
+{"t":"T25","rule":["R12"],"fn":"num","args":["NaN"],"want":"nan"}
+{"t":"T26","rule":["R12"],"fn":"num","args":["-Infinity"],"want":"-inf"}
+{"t":"T27","rule":["R12"],"fn":"num","args":["inf"],"want":"inf"}
+{"t":"T28","rule":["R12"],"fn":"num","args":[""],"want":null}
+{"t":"T29","rule":["R12"],"fn":"num","args":["1_000"],"want":null}
+{"t":"T30","rule":["R12"],"fn":"num","args":["1,5"],"want":null}
+{"t":"T31","rule":["R12"],"fn":"num","args":["0x10"],"want":null}
+{"t":"T32","rule":["R12"],"fn":"num","args":["1e"],"want":null}
+{"t":"T33","rule":["R12"],"fn":"num","args":["."],"want":null}
+{"t":"T34","rule":["R12"],"fn":"num","args":["--1"],"want":null}
+{"t":"T35","rule":["R12"],"fn":"num","args":["1 2"],"want":null}
+{"t":"T36","rule":["R12"],"fn":"num","args":["\t3\n"],"want":3}
+{"t":"T37","rule":["R13"],"fn":"on","args":["1"],"want":1}
+{"t":"T38","rule":["R13"],"fn":"on","args":["ON"],"want":1}
+{"t":"T39","rule":["R13"],"fn":"on","args":["Yes"],"want":1}
+{"t":"T40","rule":["R13"],"fn":"on","args":["true"],"want":1}
+{"t":"T41","rule":["R13"],"fn":"on","args":["off"],"want":0}
+{"t":"T42","rule":["R13"],"fn":"on","args":[""],"want":0}
+{"t":"T43","rule":["R13"],"fn":"on","args":["no"],"want":0}
+{"t":"T44","rule":["R13"],"fn":"on","args":["0.2"],"want":1}
+{"t":"T45","rule":["R13"],"fn":"on","args":["-3"],"want":0}
+{"t":"T46","rule":["R13"],"fn":"on","args":["2"],"want":1}
+{"t":"T47","rule":["R13"],"fn":"on","args":["maybe"],"want":1}
+{"t":"T48","rule":["R13"],"fn":"on","args":[0.001],"want":1}
+{"t":"T49","rule":["R13"],"fn":"on","args":[0],"want":0}
+{"t":"T50","rule":["R13"],"fn":"on","args":[-1],"want":0}
+{"t":"T51","rule":["R13"],"fn":"on","args":["nan"],"want":0}
+{"t":"T52","rule":["R3"],"fn":"unique","args":[["a","a","a"]],"want":["a","a1","a2"]}
+{"t":"T53","rule":["R3"],"fn":"unique","args":[["a1","a","a"]],"want":["a1","a","a2"]}
+{"t":"T54","rule":["R3"],"fn":"unique","args":[["x","X"]],"want":["x","X"]}
+{"t":"T55","rule":["R3"],"fn":"unique","args":[["a","a","a1"]],"want":["a","a1","a2"]}
+{"t":"T56","rule":["R3"],"fn":"unique","args":[[]],"want":[]}
+{"t":"T57","rule":["R14"],"fn":"hash","args":[0,0,0],"want":"fbe988335f36c931"}
+{"t":"T58","rule":["R14"],"fn":"hash","args":[0,0,1],"want":"2d17e7f11bf9caf5"}
+{"t":"T59","rule":["R14"],"fn":"hash","args":[0,1,0],"want":"38ba90420059bfd9"}
+{"t":"T60","rule":["R14"],"fn":"hash","args":[1,0,0],"want":"70a31cccf5ad2fc1"}
+{"t":"T61","rule":["R14"],"fn":"hash","args":[-1.5,3,-1],"want":"467a21e1c44c49df"}
+{"t":"T62","rule":["R14"],"fn":"hash","args":[0.1,2,1000000],"want":"9e0f9c52cdcaaec8"}
+{"t":"T63","rule":["R14"],"fn":"hash","args":[-0.0,0,0],"want":"fbe988335f36c931"}
+{"t":"T64","rule":["R15"],"fn":"rand","args":[0,0,0],"want":0.9840321660442114,"tol":0}
+{"t":"T65","rule":["R15"],"fn":"rand","args":[1,0,5],"want":0.3387737036126024,"tol":0}
+{"t":"T66","rule":["R15"],"fn":"rand","args":[7,2,-3],"want":0.002125192986289326,"tol":0}
+{"t":"T67","rule":["R15"],"fn":"randn","args":[0,0,0],"want":1.2874229455768662,"tol":1e-12}
+{"t":"T68","rule":["R15"],"fn":"randn","args":[1,0,5],"want":0.2952897779257354,"tol":1e-12}
+{"t":"T69","rule":["R15"],"fn":"randn","args":[7,2,-3],"want":-1.5300290767213904,"tol":1e-12}
+{"t":"T70","rule":["R1"],"check":"a CHOP value cannot be made with two channels of different length, with rate 0 or with less than 0 samples"}
+{"t":"T71","rule":["R2"],"check":"the type that holds channel names refuses `a b`, `a*`, `a.b` and an empty name"}
+{"t":"T72","rule":["R4"],"check":"an image of 2x2 written with row 0 = red and row 1 = blue is read back with red at the bottom"}
+{"t":"T73","rule":["R5"],"check":"table 1x1 with cell `x` and text `x` are not the same data; table with 0 rows and 2 columns exists"}
+{"t":"T74","rule":["R6"],"check":"the type that names families has exactly CHOP TOP SOP POP DAT MAT and COMP, and a COMP cannot be asked for data without naming an output"}
+{"t":"T75","rule":["R7"],"check":"two readers of one output get the same copy: address or reference count shows it"}
+{"t":"T76","rule":["R8"],"check":"empty CHOP: 0 channels, rate 60, start 0, says length 1; empty image: 128x128 rgba8fixed, all 0; empty DAT: text of length 0"}
+{"t":"T77","rule":["R9"],"check":"CHOP data that differ only in the sign of zero, or both have nan at one place, are the same; that differ in start are not"}
+{"t":"T78","rule":["R10"],"check":"1e300 written to a 32-bit edge gives infinity, 0.1 gives 0.100000001490116"}
+{"t":"T79","rule":["E1"],"check":"making a CHOP from channels of 2 and 3 samples without a rule of an operator: error text `channel lengths differ`"}
+{"t":"T80","rule":["E2"],"check":"rows `a b c` and `d` make a table of 2x3 whose last two cells are empty"}
+{"t":"T81","rule":["E4"],"check":"sum of nan and 1 is nan and raises nothing"}
+{"t":"T82","rule":["R2"],"fn":"channelname","args":["chan1"],"want":"chan1"}
+{"t":"T85","rule":["R2"],"fn":"channelname","args":["a*"],"want":"a_"}
+{"t":"T86","rule":["R2"],"fn":"channelname","args":["tx[0]"],"want":"tx_0_"}
+{"t":"T87","rule":["R2"],"fn":"channelname","args":["a:b/c"],"want":"a:b/c"}
+{"t":"T88","rule":["R2"],"fn":"channelname","args":["ä"],"want":"_"}
+{"t":"T89","rule":["R2"],"fn":"channelname","args":["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],"want":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}
+{"t":"T91","rule":["R12"],"fn":"num","args":["1e999"],"want":"inf"}
+{"t":"T92","rule":["R13"],"fn":"on","args":[" on "],"want":1}
+{"t":"T93","rule":["R16"],"fn":"fraction","args":[60],"want":[60,1]}
+{"t":"T94","rule":["R16"],"fn":"fraction","args":[59.94],"want":[2997,50]}
+{"t":"T95","rule":["R16"],"fn":"fraction","args":[29.97],"want":[2997,100]}
+{"t":"T96","rule":["R16"],"fn":"fraction","args":[29.97002997002997],"want":[30000,1001]}
+{"t":"T97","rule":["R16"],"fn":"fraction","args":[43.06640625],"want":[11025,256]}
+{"t":"T98","rule":["R16"],"fn":"fraction","args":[44100],"want":[44100,1]}
+{"t":"T99","rule":["R16"],"fn":"fraction","args":[0.1],"want":[1,10]}
+{"t":"T100","rule":["R16"],"fn":"fraction","args":[0.3333333333333333],"want":[1,3]}
+{"t":"T101","rule":["R16"],"fn":"fraction","args":[0],"want":[1,1000]}
+{"t":"T102","rule":["R16"],"fn":"fraction","args":[1000000000.0],"want":[10000000,1]}
+{"t":"T103","rule":["R16"],"fn":"fraction","args":[23.976],"want":[2997,125]}
+{"t":"T104","rule":["R16"],"fn":"fraction","args":[192000.1],"want":[1920001,10]}
+{"t":"T105","rule":["R16"],"fn":"fraction","args":[3.141592653589793],"want":[1146408,364913]}
+{"t":"T106","rule":["R3","R2"],"fn":"unique","args":[["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"]],"want":["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx1"]}
+{"t":"T107","rule":["R17"],"fn":"sampletext","args":[0.1],"want":"0.1"}
+{"t":"T108","rule":["R17"],"fn":"sampletext","args":[1],"want":"1"}
+{"t":"T109","rule":["R17"],"fn":"sampletext","args":[-0.0],"want":"0"}
+{"t":"T110","rule":["R17"],"fn":"sampletext","args":[0.3333333333333333],"want":"0.33333334"}
+{"t":"T111","rule":["R17"],"fn":"sampletext","args":[1e-05],"want":"0.00001"}
+{"t":"T112","rule":["R17"],"fn":"sampletext","args":[1000000000000000.0],"want":"1e15"}
+{"t":"T113","rule":["R17"],"fn":"sampletext","args":[1e+16],"want":"1e16"}
+{"t":"T114","rule":["R17"],"fn":"sampletext","args":[1e+17],"want":"1e17"}
+{"t":"T115","rule":["R17"],"fn":"sampletext","args":[123456.789],"want":"123456.79"}
+{"t":"T116","rule":["R17"],"fn":"sampletext","args":[0.30000000000000004],"want":"0.3"}
+{"t":"T117","rule":["R17"],"fn":"sampletext","args":[-2.5],"want":"-2.5"}
+{"t":"T118","rule":["R17"],"fn":"sampletext","args":[100000],"want":"100000"}
+{"t":"T119","rule":["R17"],"fn":"sampletext","args":[1234567],"want":"1234567"}
+{"t":"T120","rule":["R17"],"fn":"sampletext","args":[0.0001],"want":"0.0001"}
+{"t":"T121","rule":["R17"],"fn":"sampletext","args":[16777217],"want":"16777216"}
+{"t":"T122","rule":["R17"],"fn":"sampletext","args":[1e+300],"want":"inf"}
+{"t":"T123","rule":["R17"],"fn":"sampletext","args":[1e-50],"want":"0"}
+{"t":"T124","rule":["R17"],"fn":"sampletext","args":["nan"],"want":"nan"}
+{"t":"T125","rule":["R17"],"fn":"sampletext","args":["-inf"],"want":"-inf"}
+{"t":"T126","rule":["R11"],"fn":"str","args":[0],"want":"0.0"}
+{"t":"T127","rule":["R11"],"fn":"str","args":[1e+20],"want":"1e+20"}
+{"t":"T128","rule":["R11"],"fn":"str","args":[-1234.5],"want":"-1234.5"}
+{"t":"T129","rule":["R13"],"fn":"on","args":["b"],"want":1}
+{"t":"T130","rule":["R13"],"fn":"on","args":["False"],"want":0}
+{"t":"T131","rule":["R13"],"fn":"on","args":["inf"],"want":1}
+{"t":"T132","rule":["R13"],"fn":"on","args":[" "],"want":0}
+{"t":"T133","rule":["R3"],"fn":"unique","args":[["a2","a2","a2"]],"want":["a2","a3","a4"]}
+{"t":"T134","rule":["R3"],"fn":"unique","args":[["a","a1","a","a"]],"want":["a","a1","a2","a3"]}
+{"t":"T135","rule":["R3"],"fn":"unique","args":[["tx","ty","ty","tx","tz"]],"want":["tx","ty","ty1","tx1","tz"]}
+{"t":"T136","rule":["R3"],"fn":"unique","args":[["a","a1","a2","a10","a1"]],"want":["a","a1","a2","a10","a11"]}
+{"t":"T137","rule":["R3"],"fn":"unique","args":[["a1","a","a1","a2","a10"]],"want":["a1","a","a2","a3","a10"]}
+{"t":"T138","rule":["R3"],"fn":"unique","args":[["b1","a","a1","a2","a10","b1","c"]],"want":["b1","a","a1","a2","a10","b2","c"]}
+{"t":"T139","rule":["R3"],"fn":"unique","args":[["a007","a007"]],"want":["a007","a8"]}
+{"t":"T140","rule":["R2"],"fn":"channelname","args":["a.b"],"want":"a_b"}
+{"t":"T141","rule":["R2"],"fn":"channelname","args":["a-b"],"want":"a-b"}
+{"t":"T142","rule":["R2"],"fn":"channelname","args":["_a"],"want":"_a"}
+{"t":"T143","rule":["R2"],"fn":"channelname","args":["1"],"want":"1"}
+{"t":"T144","rule":["R2"],"fn":"channelname","args":["A"],"want":"A"}
+{"t":"T145","rule":["R16"],"fn":"fraction","args":["nan"],"want":[60,1]}
+{"t":"T146","rule":["R16"],"fn":"fraction","args":["inf"],"want":[10000000,1]}
+{"t":"T147","rule":["R16"],"fn":"fraction","args":["-inf"],"want":[1,1000]}
+{"t":"T148","rule":["R16"],"fn":"fraction","args":[-5],"want":[1,1000]}
+{"t":"T149","rule":["R16"],"fn":"fraction","args":[0.001],"want":[1,1000]}
+{"t":"T150","rule":["R16"],"fn":"fraction","args":[12.5],"want":[25,2]}
+{"t":"T151","rule":["R14"],"fn":"hash","args":["nan",0,0],"want":"d890453245d73318"}
+{"t":"T152","rule":["R14"],"fn":"hash","args":["inf",0,0],"want":"12df92e286138379"}
+{"t":"T153","rule":["R14"],"fn":"hash","args":["-inf",0,0],"want":"624fb86371a583c1"}
+{"t":"T154","rule":["R16"],"fn":"fraction","args":[9999999.00003],"want":[9999999,1]}

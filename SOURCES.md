@@ -7,3 +7,4 @@ build|compiler bootstrap stages|rattle 3237c1496|rattle/bootstrap/README.md
 build|proving steps, std options|rattle 3237c1496|rattle/bazel/{rules,proofs,logic}.bzl, library/*/BUILD.bazel
 build|call table, logic hashes|rattle 3237c1496|rattle/bootstrap/steps.sh, bazel/hash_library.sh
 build|cache deletion|rattle 3237c1496|rattle/docs/THREAT_MODEL.md "Stale AnTT caches"
+specs|values, network, cooking, task plan|user-supplied spec pack core-1 (2026-12-27)|docs/specs/, hashes docs/specs/packs.jsonl
