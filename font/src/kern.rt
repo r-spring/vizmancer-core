@@ -1,0 +1,390 @@
+//! pair kerning: GPOS pair adjustment, else kern table
+#![dialect(Rust)]
+
+use crate::read::{i16at, u16at, u32at};
+
+// work caps for hostile input
+const MAX_LOOKUPS: usize = 512;
+const MAX_INDICES: u32 = 4096;
+const MAX_SUBTABLES: u32 = 4096;
+const MAX_KERN_TABLES: u32 = 32;
+
+const TAG_KERN: u32 = 0x6B65_726E;
+
+/// `gpos`,`kern` = whole tables, empty if absent. 0 if none or malformed.
+#[never_panics]
+pub fn lookup(gpos: &[u8], kern: &[u8], left: u16, right: u16) -> i16 {
+    match from_gpos(gpos, left, right) {
+        Some(v) => v,
+        None => from_kern(kern, left, right),
+    }
+}
+
+#[never_panics]
+fn add(a: usize, b: usize) -> usize {
+    a.saturating_add(b)
+}
+
+/// base + i*size
+#[never_panics]
+fn elem(base: usize, i: usize, size: usize) -> usize {
+    base.saturating_add(i.saturating_mul(size))
+}
+
+/// u16 at `at`, as an offset from `base`
+#[never_panics]
+fn off16(t: &[u8], at: usize, base: usize) -> Option<usize> {
+    Some(add(base, u16at(t, at)? as usize))
+}
+
+/// None => no usable 'kern' feature
+#[never_panics]
+fn from_gpos(t: &[u8], left: u16, right: u16) -> Option<i16> {
+    match u16at(t, 0) {
+        Some(1) => {}
+        _ => return None,
+    }
+    let features = off16(t, 6, 0)?;
+    let lookups = off16(t, 8, 0)?;
+    let count = u16at(t, features)? as usize;
+    let mut wanted = [false; MAX_LOOKUPS];
+    let mut found = false;
+    let mut budget: u32 = MAX_INDICES;
+    for i in 0..count {
+        let rec = elem(add(features, 2), i, 6);
+        let tag = match u32at(t, rec) {
+            Some(x) => x,
+            None => break,
+        };
+        if tag != TAG_KERN {
+            continue;
+        }
+        found = true;
+        let feature = match off16(t, add(rec, 4), features) {
+            Some(x) => x,
+            None => continue,
+        };
+        let n = match u16at(t, add(feature, 2)) {
+            Some(x) => x as usize,
+            None => continue,
+        };
+        for j in 0..n {
+            if budget == 0 {
+                break;
+            }
+            budget = budget.saturating_sub(1);
+            let index = match u16at(t, elem(add(feature, 4), j, 2)) {
+                Some(x) => x as usize,
+                None => break,
+            };
+            match wanted.get_mut(index) {
+                Some(slot) => *slot = true,
+                None => {}
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+    // LookupList order; each lookup once
+    let total = match u16at(t, lookups) {
+        Some(x) => x as usize,
+        None => return Some(0),
+    };
+    let mut sum: i16 = 0;
+    let mut work: u32 = MAX_SUBTABLES;
+    for index in 0..MAX_LOOKUPS {
+        if index >= total {
+            break;
+        }
+        match wanted.get(index) {
+            Some(&true) => {}
+            _ => continue,
+        }
+        let table = match off16(t, elem(add(lookups, 2), index, 2), lookups) {
+            Some(x) => x,
+            None => continue,
+        };
+        let kind = match u16at(t, table) {
+            Some(x) => x,
+            None => continue,
+        };
+        if kind != 2 && kind != 9 {
+            continue;
+        }
+        let n = match u16at(t, add(table, 4)) {
+            Some(x) => x as usize,
+            None => continue,
+        };
+        // first matching subtable wins
+        for j in 0..n {
+            if work == 0 {
+                break;
+            }
+            work = work.saturating_sub(1);
+            let sub = match off16(t, elem(add(table, 6), j, 2), table) {
+                Some(x) => x,
+                None => break,
+            };
+            let found_value = if kind == 9 { extension(t, sub, left, right) } else { pair_pos(t, sub, left, right) };
+            match found_value {
+                Some(v) => {
+                    sum = sum.saturating_add(v);
+                    break;
+                }
+                None => {}
+            }
+        }
+    }
+    Some(sum)
+}
+
+#[never_panics]
+fn extension(t: &[u8], at: usize, left: u16, right: u16) -> Option<i16> {
+    if u16at(t, at)? != 1 || u16at(t, add(at, 2))? != 2 {
+        return None;
+    }
+    let offset = u32at(t, add(at, 4))? as usize;
+    pair_pos(t, add(at, offset), left, right)
+}
+
+/// bytes in a ValueRecord = 2 per set flag bit
+#[never_panics]
+fn value_size(format: u16) -> usize {
+    let mut size: usize = 0;
+    let mut bit: u16 = 1;
+    for _ in 0..8 {
+        if format & bit != 0 {
+            size = size.saturating_add(2);
+        }
+        bit = bit.saturating_mul(2);
+    }
+    size
+}
+
+/// XAdvance of the ValueRecord at `at`; 0 if the format has none
+#[never_panics]
+fn x_advance(t: &[u8], at: usize, format: u16) -> Option<i16> {
+    if format & 4 == 0 {
+        return Some(0);
+    }
+    i16at(t, add(at, value_size(format & 3)))
+}
+
+/// None => subtable doesn't apply
+#[never_panics]
+fn pair_pos(t: &[u8], at: usize, left: u16, right: u16) -> Option<i16> {
+    let format = u16at(t, at)?;
+    let cov = off16(t, add(at, 2), at)?;
+    let f1 = u16at(t, add(at, 4))?;
+    let f2 = u16at(t, add(at, 6))?;
+    let covered = coverage(t, cov, left)?;
+    let size1 = value_size(f1);
+    let size = add(size1, value_size(f2));
+    if format == 1 {
+        let sets = u16at(t, add(at, 8))? as usize;
+        if covered >= sets {
+            return None;
+        }
+        let set = off16(t, elem(add(at, 10), covered, 2), at)?;
+        let mut lo: usize = 0;
+        let mut hi = u16at(t, set)? as usize;
+        let stride = add(size, 2);
+        for _ in 0..17 {
+            if lo >= hi {
+                break;
+            }
+            let mid = lo.midpoint(hi);
+            let rec = elem(add(set, 2), mid, stride);
+            let second = u16at(t, rec)?;
+            if second == right {
+                return x_advance(t, add(rec, 2), f1);
+            }
+            if second < right {
+                lo = mid.saturating_add(1);
+            } else {
+                hi = mid;
+            }
+        }
+        None
+    } else if format == 2 {
+        let def1 = off16(t, add(at, 8), at)?;
+        let def2 = off16(t, add(at, 10), at)?;
+        let n1 = u16at(t, add(at, 12))? as usize;
+        let n2 = u16at(t, add(at, 14))? as usize;
+        let c1 = class_of(t, def1, left)? as usize;
+        let c2 = class_of(t, def2, right)? as usize;
+        if c1 >= n1 || c2 >= n2 {
+            return None;
+        }
+        let index = add(c1.saturating_mul(n2), c2);
+        x_advance(t, elem(add(at, 16), index, size), f1)
+    } else {
+        None
+    }
+}
+
+/// coverage index of `g`
+#[never_panics]
+fn coverage(t: &[u8], at: usize, g: u16) -> Option<usize> {
+    let format = u16at(t, at)?;
+    let mut lo: usize = 0;
+    let mut hi = u16at(t, add(at, 2))? as usize;
+    let first = add(at, 4);
+    for _ in 0..17 {
+        if lo >= hi {
+            break;
+        }
+        let mid = lo.midpoint(hi);
+        if format == 1 {
+            let x = u16at(t, elem(first, mid, 2))?;
+            if x == g {
+                return Some(mid);
+            }
+            if x < g {
+                lo = mid.saturating_add(1);
+            } else {
+                hi = mid;
+            }
+        } else if format == 2 {
+            let rec = elem(first, mid, 6);
+            let start = u16at(t, rec)?;
+            let end = u16at(t, add(rec, 2))?;
+            if g < start {
+                hi = mid;
+            } else if g > end {
+                lo = mid.saturating_add(1);
+            } else {
+                let base = u16at(t, add(rec, 4))? as usize;
+                return Some(add(base, g.saturating_sub(start) as usize));
+            }
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+/// ClassDef; unlisted glyph = class 0
+#[never_panics]
+fn class_of(t: &[u8], at: usize, g: u16) -> Option<u16> {
+    let format = u16at(t, at)?;
+    if format == 1 {
+        let start = u16at(t, add(at, 2))?;
+        let n = u16at(t, add(at, 4))?;
+        if g < start || g.saturating_sub(start) >= n {
+            return Some(0);
+        }
+        u16at(t, elem(add(at, 6), g.saturating_sub(start) as usize, 2))
+    } else if format == 2 {
+        let mut lo: usize = 0;
+        let mut hi = u16at(t, add(at, 2))? as usize;
+        for _ in 0..17 {
+            if lo >= hi {
+                break;
+            }
+            let mid = lo.midpoint(hi);
+            let rec = elem(add(at, 4), mid, 6);
+            let start = u16at(t, rec)?;
+            let end = u16at(t, add(rec, 2))?;
+            if g < start {
+                hi = mid;
+            } else if g > end {
+                lo = mid.saturating_add(1);
+            } else {
+                return u16at(t, add(rec, 4));
+            }
+        }
+        Some(0)
+    } else {
+        None
+    }
+}
+
+/// `kern` table: OpenType version 0 or Apple version 1.0; format 0 only
+#[never_panics]
+fn from_kern(t: &[u8], left: u16, right: u16) -> i16 {
+    let apple = match u32at(t, 0) {
+        Some(x) => x == 0x0001_0000,
+        None => return 0,
+    };
+    let count = if apple {
+        match u32at(t, 4) {
+            Some(x) => x,
+            None => return 0,
+        }
+    } else {
+        match (u16at(t, 0), u16at(t, 2)) {
+            (Some(0), Some(n)) => n as u32,
+            _ => return 0,
+        }
+    };
+    let mut at: usize = if apple { 8 } else { 4 };
+    let mut sum: i16 = 0;
+    for i in 0..MAX_KERN_TABLES {
+        if i >= count {
+            break;
+        }
+        let (length, usable, replace, header) = if apple {
+            let length = match u32at(t, at) {
+                Some(x) => x as usize,
+                None => break,
+            };
+            let cov = match u16at(t, add(at, 4)) {
+                Some(x) => x,
+                None => break,
+            };
+            // vertical, cross-stream, variation, format
+            (length, cov & 0xE0FF == 0, false, 8)
+        } else {
+            let length = match u16at(t, add(at, 2)) {
+                Some(x) => x as usize,
+                None => break,
+            };
+            let cov = match u16at(t, add(at, 4)) {
+                Some(x) => x,
+                None => break,
+            };
+            // format 0, horizontal, not minimum, not cross-stream
+            (length, cov & 0xFF07 == 1, cov & 8 != 0, 6)
+        };
+        if usable {
+            match format0(t, add(at, header), left, right) {
+                Some(v) => {
+                    sum = if replace { v } else { sum.saturating_add(v) };
+                }
+                None => {}
+            }
+        }
+        if length < header {
+            break;
+        }
+        at = add(at, length);
+    }
+    sum
+}
+
+// not bounded by the subtable's u16 length, which large tables overflow
+#[never_panics]
+fn format0(t: &[u8], at: usize, left: u16, right: u16) -> Option<i16> {
+    let key = (left as u32).saturating_mul(0x1_0000).saturating_add(right as u32);
+    let mut lo: usize = 0;
+    let mut hi = u16at(t, at)? as usize;
+    for _ in 0..17 {
+        if lo >= hi {
+            break;
+        }
+        let mid = lo.midpoint(hi);
+        let rec = elem(add(at, 8), mid, 6);
+        let pair = u32at(t, rec)?;
+        if pair == key {
+            return i16at(t, add(rec, 4));
+        }
+        if pair < key {
+            lo = mid.saturating_add(1);
+        } else {
+            hi = mid;
+        }
+    }
+    None
+}

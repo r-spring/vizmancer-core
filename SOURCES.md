@@ -10,6 +10,35 @@ win|WM_NAME WM_CLASS WM_DELETE_WINDOW|ICCCM (X.Org)|secs 4.1.2,4.2.8
 win|_NET_WM_NAME _NET_WM_PING|EWMH (freedesktop.org)|specifications.freedesktop.org/wm-spec
 win|cookie file format|Xsecurity, Xau docs (X.Org)|x.org/releases/current/doc/man/man7/Xsecurity.7.xhtml
 win|fake input (tests only)|XTEST extension protocol (X.Org)|x.org/releases/current/doc/xextproto/xtest.html
+dsp|biquad coefficients|W3C Note Audio EQ Cookbook|https://www.w3.org/TR/audio-eq-cookbook/
+dsp|window functions (rect, Hann, Hamming, Blackman, 4-term Blackman-Harris)|F.J. Harris, "On the use of windows for harmonic analysis with the DFT", Proc. IEEE 66(1), 1978|DOI 10.1109/PROC.1978.10837
+dsp|resampler: band-limited reconstruction by Kaiser-windowed sinc|C.E. Shannon, "Communication in the presence of noise", Proc. IRE 37(1), 1949; J.F. Kaiser window as in Harris 1978|DOI 10.1109/JRPROC.1949.232969
+draw2d|exact pixel area of a line by integrating a clamped linear function, winding as signed area|own derivation (Green's theorem)|draw2d/STREAM.md
+draw2d|16px tile lists, winding carried from the left per pixel row, one fullscreen pass|own derivation|draw2d/STREAM.md
+draw2d|over, multiply, screen, plus on premultiplied color|W3C Compositing and Blending Level 1|https://www.w3.org/TR/compositing-1/
+draw2d|sRGB transfer function|IEC 61966-2-1 values as restated by W3C CSS Color 4|https://www.w3.org/TR/css-color-4/
+draw2d|tiles.frag language|GLSL 4.60 specification|https://registry.khronos.org/OpenGL/specs/gl/GLSLangSpec.4.60.html
+font|sfnt directory, head, maxp, hhea, hmtx|Microsoft OpenType spec|https://learn.microsoft.com/en-us/typography/opentype/spec/otff , /head , /maxp , /hhea , /hmtx
+font|cmap subtable choice, formats 0/4/6/12, symbol F0xx|Microsoft OpenType spec|https://learn.microsoft.com/en-us/typography/opentype/spec/cmap
+font|loca, simple+composite glyf|Microsoft OpenType spec|https://learn.microsoft.com/en-us/typography/opentype/spec/loca , /glyf
+font|GPOS pair adjustment|Microsoft OpenType spec|https://learn.microsoft.com/en-us/typography/opentype/spec/gpos , /chapter2
+font|kern table|Microsoft OpenType spec; Apple TrueType RM|https://learn.microsoft.com/en-us/typography/opentype/spec/kern ; https://developer.apple.com/fonts/TrueType-Reference-Manual/RM06/Chap6kern.html
+font|coverage rasteriser (signed area accumulation), quad flattening bound|own derivation|geometry
+shade|language syntax, types, scoping, limits|own design for this project|shade/LANG.md
+shade|SPIR-V words, layout, structured control flow|Khronos SPIR-V unified1|spirv.core.grammar.json + spirv.h (Ubuntu spirv-headers); spec sec 2.4, 2.11
+shade|elementary functions|Khronos GLSL.std.450|extinst.glsl.std.450.grammar.json + GLSL.std.450.h
+shade|uniform layout std140; undefined SRem/SMod signs|Khronos Vulkan 1.3|chapters "Shader Interfaces", "Vulkan Environment for SPIR-V"
+shade|luma weights 0.2126 0.7152 0.0722|ITU-R BT.709|sec 3 luminance
+shade|test generator xorshift 13,17,5|Marsaglia 2003, "Xorshift RNGs", J. Stat. Software 8(14)|sec 3
+midi|messages, running status|MIDI 1.0 Detailed Specification (MIDI Manufacturers Association)|channel/system messages
+midi|file read/write, tempo map|Standard MIDI Files 1.0 (RP-001)|chunks, track events, meta events
+midi|sequencer ioctls, event records, limits|Linux UAPI headers|sound/asequencer.h
+midi|SysEx event flags, constants cross-check|alsa-lib 1.2.11 public headers|seq_event.h, seq.h, seqmid.h
+png|chunks, filters, Adam7, sample scaling, tRNS/PLTE rules, CRC-32|W3C PNG 3rd ed|https://www.w3.org/TR/png-3/ s5 s7-s13 annex D
+png|zlib frame, Adler-32|RFC 1950|https://www.rfc-editor.org/rfc/rfc1950
+png|deflate format, canonical codes, hashed chains, lazy matching|RFC 1951|https://www.rfc-editor.org/rfc/rfc1951 s3 s4
+png|two-queue Huffman build, code length limit by halving frequencies, 10-bit decode table, block cost choice|own design|png/src/all/huffman.rt deflate.rt
+png|test fixtures|own scratch generator from PNG3 + zlib module of Python; pixels compared with Pillow|png/tests/common/fixtures.rt
 build|proving steps, std options|rattle 3237c1496|rattle/bazel/{rules,proofs,logic}.bzl, library/*/BUILD.bazel
 build|call table, logic hashes|rattle 3237c1496|rattle/bootstrap/steps.sh, bazel/hash_library.sh
 build|cache deletion|rattle 3237c1496|rattle/docs/THREAT_MODEL.md "Stale AnTT caches"

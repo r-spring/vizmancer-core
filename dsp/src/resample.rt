@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Band-limited resampler: Kaiser-windowed sinc, polyphase table + linear interpolation between phases.
+use super::{check_ch, fail, Fail, E_PARAM, E_SHAPE, MAX_CH, MAX_RATE};
+
+const PHASES: u64 = 512;
+const BETA: f64 = 9.0;
+const PI: f64 = 3.141592653589793;
+
+/// Output frame k = input signal at time k*in_rate/out_rate (no added delay); input before start / after end = 0.
+/// Total after finish == ceil(in_frames*out_rate/in_rate).
+pub struct Resampler {
+    // rates divided by their gcd; equal (both 1) means bypass: output is an exact copy of input
+    in_step: u64,
+    out_step: u64,
+    ch: usize,
+    // taps on each side; taps per phase = 2*half
+    half: usize,
+    // PHASES+1 rows of 2*half
+    table: Vec<f32>,
+    // interleaved history
+    buf: Vec<f32>,
+    // next output sits at buf frame pos + rem/out_step; advanced incrementally, so nothing grows with stream length
+    pos: usize,
+    rem: u64,
+}
+
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+/// modified Bessel I0, power series
+fn bessel_i0(x: f64) -> f64 {
+    let mut term = 1.0f64;
+    let mut sum = 1.0f64;
+    for k in 1..50u32 {
+        let q = x / (2.0 * k as f64);
+        term *= q * q;
+        sum += term;
+        if term < 1.0e-18 * sum {
+            break;
+        }
+    }
+    sum
+}
+
+/// h(d), d in input samples
+fn kernel(d: f64, fc: f64, width: f64, i0_beta: f64) -> f64 {
+    let x = d / width;
+    if x.abs() >= 1.0 {
+        return 0.0;
+    }
+    let y = PI * fc * d;
+    let sinc = if y == 0.0 { 1.0 } else { y.sin() / y };
+    fc * sinc * bessel_i0(BETA * (1.0 - x * x).sqrt()) / i0_beta
+}
+
+/// each row sums to 1, so DC passes unchanged
+fn make_table(fc: f64, width: f64, half: usize) -> Vec<f32> {
+    let i0_beta = bessel_i0(BETA);
+    let mut table = Vec::new();
+    let mut row: Vec<f64> = Vec::new();
+    for p in 0..PHASES + 1 {
+        let phi = p as f64 / PHASES as f64;
+        row.clear();
+        let mut sum = 0.0f64;
+        for m in 0..2 * half {
+            let d = m as f64 - (half - 1) as f64 - phi;
+            let v = kernel(d, fc, width, i0_beta);
+            row.push(v);
+            sum += v;
+        }
+        for m in 0..2 * half {
+            table.push((row[m] / sum) as f32);
+        }
+    }
+    table
+}
+
+impl Resampler {
+    /// Err(E_PARAM) unless rates in 1..=MAX_RATE and in_rate<=256*out_rate and out_rate<=256*in_rate;
+    /// Err(E_SHAPE) unless 1<=ch<=MAX_CH.
+    pub fn new(in_rate: u32, out_rate: u32, ch: usize) -> Result<Resampler, Fail> {
+        if in_rate == 0 || out_rate == 0 || in_rate > MAX_RATE || out_rate > MAX_RATE {
+            return Err(fail(E_PARAM, "rate out of range"));
+        }
+        let i = in_rate as u64;
+        let o = out_rate as u64;
+        if i > 256 * o || o > 256 * i {
+            return Err(fail(E_PARAM, "rate ratio out of range"));
+        }
+        if ch == 0 || ch > MAX_CH {
+            return Err(fail(E_SHAPE, "bad channel count"));
+        }
+        let g = gcd(i, o);
+        let mut r = Resampler {
+            in_step: i / g,
+            out_step: o / g,
+            ch,
+            half: 0,
+            table: Vec::new(),
+            buf: Vec::new(),
+            pos: 0,
+            rem: 0,
+        };
+        if i != o {
+            let ratio = o as f64 / i as f64;
+            let fc = if ratio < 1.0 { 0.95 * ratio } else { 0.95 };
+            let width = 16.0 / fc;
+            r.half = width.ceil() as usize;
+            r.table = make_table(fc, width, r.half);
+            r.reset();
+        }
+        Ok(r)
+    }
+
+    /// feed interleaved frames; append every output frame whose filter support is fully available.
+    /// Err(E_SHAPE) if len%ch!=0, nothing changed.
+    pub fn push(&mut self, pcm: &[f32], out: &mut Vec<f32>) -> Result<(), Fail> {
+        check_ch(pcm.len(), self.ch)?;
+        if self.in_step == self.out_step {
+            out.extend_from_slice(pcm);
+            return Ok(());
+        }
+        self.buf.extend_from_slice(pcm);
+        let frames = self.buf.len() / self.ch;
+        self.emit(frames, out);
+        // pos >= half-1 always; keep only the history the next output reads
+        let used = self.pos - (self.half - 1);
+        let gone = if used < frames { used } else { frames };
+        self.buf.drain(..gone * self.ch);
+        self.pos -= gone;
+        Ok(())
+    }
+
+    /// append remaining tail, then reset to the initial state.
+    pub fn finish(&mut self, out: &mut Vec<f32>) {
+        if self.in_step == self.out_step {
+            return;
+        }
+        // emit while the position is before the end of real input: total == ceil(in*out_step/in_step)
+        let end = self.buf.len() / self.ch;
+        let len = self.buf.len() + self.half * self.ch;
+        self.buf.resize(len, 0.0);
+        self.emit(end, out);
+        self.reset();
+    }
+
+    /// half-1 frames of zero history, position at input frame 0
+    fn reset(&mut self) {
+        self.buf.clear();
+        let len = (self.half - 1) * self.ch;
+        self.buf.resize(len, 0.0);
+        self.pos = self.half - 1;
+        self.rem = 0;
+    }
+
+    /// outputs with position before `end` and full support in buf
+    fn emit(&mut self, end: usize, out: &mut Vec<f32>) {
+        let frames = self.buf.len() / self.ch;
+        let taps = 2 * self.half;
+        while self.pos < end && self.pos + self.half < frames {
+            let s = self.rem * PHASES;
+            let row = (s / self.out_step) as usize * taps;
+            let a = (s % self.out_step) as f64 / self.out_step as f64;
+            let first = (self.pos + 1 - self.half) * self.ch;
+            for c in 0..self.ch {
+                let mut acc = 0.0f64;
+                for m in 0..taps {
+                    let lo = self.table[row + m] as f64;
+                    // rem < out_step, so row + taps is at most the last row
+                    let hi = self.table[row + taps + m] as f64;
+                    acc += (lo + a * (hi - lo)) * self.buf[first + m * self.ch + c] as f64;
+                }
+                out.push(acc as f32);
+            }
+            self.rem += self.in_step;
+            self.pos += (self.rem / self.out_step) as usize;
+            self.rem %= self.out_step;
+        }
+    }
+}
+
+/// one-shot: new + push + finish. in_rate==out_rate -> exact copy.
+pub fn resample(pcm: &[f32], ch: usize, in_rate: u32, out_rate: u32) -> Result<Vec<f32>, Fail> {
+    let mut r = Resampler::new(in_rate, out_rate, ch)?;
+    let mut out = Vec::new();
+    r.push(pcm, &mut out)?;
+    r.finish(&mut out);
+    Ok(out)
+}

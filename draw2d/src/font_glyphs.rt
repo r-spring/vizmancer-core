@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `Glyphs` over crate `font`. ids above u16 are unknown: 0 advance and kern, Err outline
+#![dialect(Rust)]
+
+use crate::{Fail, Glyphs, Metrics, Path, FONT, fail};
+
+/// largest glyph id of a font
+const MAX_ID: u32 = 65535;
+
+impl Glyphs for font::Font {
+    fn metrics(&self) -> Metrics {
+        let m = font::Font::metrics(self);
+        Metrics {
+            ascent: m.ascent as f32,
+            descent: m.descent as f32,
+            gap: m.line_gap as f32,
+            per_em: m.units_per_em as f32,
+        }
+    }
+
+    fn glyph(&self, c: char) -> u32 {
+        self.glyph_id(c) as u32
+    }
+
+    fn advance(&self, g: u32) -> f32 {
+        if g > MAX_ID {
+            return 0.0;
+        }
+        font::Font::advance(self, g as u16) as f32
+    }
+
+    fn kern(&self, a: u32, b: u32) -> f32 {
+        if a > MAX_ID || b > MAX_ID {
+            return 0.0;
+        }
+        font::Font::kern(self, a as u16, b as u16) as f32
+    }
+
+    fn outline(&self, g: u32) -> Result<Path, Fail> {
+        if g > MAX_ID {
+            return fail(FONT, "glyph id out of range");
+        }
+        let segs = match font::Font::outline(self, g as u16) {
+            Ok(v) => v,
+            Err(e) => return fail(FONT, e.msg.as_str()),
+        };
+        let mut p = Path::new();
+        for i in 0..segs.len() {
+            match segs[i] {
+                font::Seg::Move(x, y) => p.move_to(x, y),
+                font::Seg::Line(x, y) => p.line_to(x, y),
+                font::Seg::Quad(cx, cy, x, y) => p.quad_to(cx, cy, x, y),
+                font::Seg::Close => p.close(),
+            }
+        }
+        Ok(p)
+    }
+}
