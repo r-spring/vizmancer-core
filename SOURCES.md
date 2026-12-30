@@ -9,3 +9,6 @@ gfx|instance/device/memory/image setup, sync2 barriers, dynamic rendering, descr
 gfx|module checks, test shader assembler|SPIR-V specification|https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
 gfx|foreign contracts as axioms, slice as trailing addr+len, one-variant enum as null|rattle 3237c1496|rattle/compiler/backend/abi/ffi/README.md
 gfx|memcpy, bcopy|POSIX.1-2001|memcpy(3) bcopy(3)
+build|proving steps, std options|rattle 3237c1496|rattle/bazel/{rules,proofs,logic}.bzl, library/*/BUILD.bazel
+build|call table, logic hashes|rattle 3237c1496|rattle/bootstrap/steps.sh, bazel/hash_library.sh
+build|cache deletion|rattle 3237c1496|rattle/docs/THREAT_MODEL.md "Stale AnTT caches"
