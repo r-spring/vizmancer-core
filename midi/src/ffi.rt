@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Every foreign contract of this crate, each an axiom of a proved program.
+//! All are libc's `ioctl`, once per request of the kernel's sequencer
+//! (sound/asequencer.h), with x86-64's layouts.
+//!
+//! None has a clause, so each claims only this, at any arguments: the call
+//! returns an `i32`, and touches no memory of ours but `*info`. An enum fixes
+//! the request, whose number holds the size of `*info`. Every bit pattern is a
+//! valid `*info`. An `fd` that is no sequencer gives -1, unless its driver has
+//! a request of the same number, which by Linux's coding has the same size.
+//!
+//! The result is -1 on failure. C has the reason in `errno`, which no safe
+//! import can read.
+
+/// `O_NONBLOCK`.
+pub const NONBLOCK: i32 = 2048;
+
+pub const EIO: i32 = -5;
+pub const EAGAIN: i32 = -11;
+pub const ENOSPC: i32 = -28;
+
+pub const CAP_READ: u32 = 1;
+pub const CAP_WRITE: u32 = 2;
+pub const CAP_DUPLEX: u32 = 16;
+pub const CAP_SUBS_READ: u32 = 32;
+pub const CAP_SUBS_WRITE: u32 = 64;
+pub const CAP_NO_EXPORT: u32 = 128;
+
+/// MIDI_GENERIC and APPLICATION.
+const TYPE_APP: u32 = 1_048_578;
+const USER_CLIENT: i32 = 1;
+
+/// `struct snd_seq_client_info`, 188 bytes.
+#[repr(C)]
+pub struct ClientInfo {
+    pub client: i32,
+    pub kind: i32,
+    pub name: [u8; 64],
+    pub filter: u32,
+    pub multicast_filter: [u8; 8],
+    pub event_filter: [u8; 32],
+    pub num_ports: i32,
+    pub event_lost: i32,
+    pub card: i32,
+    pub pid: i32,
+    pub midi_version: u32,
+    pub group_filter: u32,
+    pub reserved: [u8; 48],
+}
+
+/// `struct snd_seq_port_info`, 168 bytes.
+#[repr(C)]
+pub struct PortData {
+    pub client: u8,
+    pub port: u8,
+    pub name: [u8; 64],
+    /// C's implicit padding.
+    pub pad: [u8; 2],
+    pub capability: u32,
+    pub kind: u32,
+    pub midi_channels: i32,
+    pub midi_voices: i32,
+    pub synth_voices: i32,
+    pub read_use: i32,
+    pub write_use: i32,
+    /// The kernel's own pointer. It refuses a user's port unless this is 0.
+    pub kernel: u64,
+    pub flags: u32,
+    pub time_queue: u8,
+    pub direction: u8,
+    pub ump_group: u8,
+    pub reserved: [u8; 57],
+}
+
+/// `struct snd_seq_client_pool`, 88 bytes.
+#[repr(C)]
+pub struct Pool {
+    pub client: i32,
+    pub output_pool: i32,
+    pub input_pool: i32,
+    pub output_room: i32,
+    pub output_free: i32,
+    pub input_free: i32,
+    pub reserved: [u8; 64],
+}
+
+/// `struct snd_seq_port_subscribe`, 80 bytes.
+#[repr(C)]
+pub struct Link {
+    pub sender_client: u8,
+    pub sender_port: u8,
+    pub dest_client: u8,
+    pub dest_port: u8,
+    pub voices: u32,
+    pub flags: u32,
+    pub queue: u8,
+    pub pad: [u8; 3],
+    pub reserved: [u8; 64],
+}
+
+/// `SNDRV_SEQ_IOCTL_CLIENT_ID`.
+#[derive(Clone, Copy)]
+#[repr(u64)]
+pub enum ClientId {
+    Request = 0x8004_5301,
+}
+
+/// `SNDRV_SEQ_IOCTL_SET_CLIENT_INFO`.
+#[derive(Clone, Copy)]
+#[repr(u64)]
+pub enum SetClientInfo {
+    Request = 0x40bc_5311,
+}
+
+/// `SNDRV_SEQ_IOCTL_CREATE_PORT`.
+#[derive(Clone, Copy)]
+#[repr(u64)]
+pub enum CreatePort {
+    Request = 0xc0a8_5320,
+}
+
+/// `SNDRV_SEQ_IOCTL_SUBSCRIBE_PORT`.
+#[derive(Clone, Copy)]
+#[repr(u64)]
+pub enum Subscribe {
+    Request = 0x4050_5330,
+}
+
+/// `SNDRV_SEQ_IOCTL_UNSUBSCRIBE_PORT`.
+#[derive(Clone, Copy)]
+#[repr(u64)]
+pub enum Unsubscribe {
+    Request = 0x4050_5331,
+}
+
+/// `SNDRV_SEQ_IOCTL_SET_CLIENT_POOL`.
+#[derive(Clone, Copy)]
+#[repr(u64)]
+pub enum SetPool {
+    Request = 0x4058_534c,
+}
+
+/// `SNDRV_SEQ_IOCTL_QUERY_NEXT_CLIENT`.
+#[derive(Clone, Copy)]
+#[repr(u64)]
+pub enum NextClient {
+    Request = 0xc0bc_5351,
+}
+
+/// `SNDRV_SEQ_IOCTL_QUERY_NEXT_PORT`.
+#[derive(Clone, Copy)]
+#[repr(u64)]
+pub enum NextPort {
+    Request = 0xc0a8_5352,
+}
+
+// `ioctl` is variadic, so each list of arguments has its own declaration.
+// Requests that only read `*info` take `&mut` too, which claims less.
+unsafe extern "C" {
+    #[link_name = "ioctl"]
+    pub safe fn client_id(fd: i32, request: ClientId, id: &mut i32) -> i32;
+    #[link_name = "ioctl"]
+    pub safe fn set_client_info(fd: i32, request: SetClientInfo, info: &mut ClientInfo) -> i32;
+    #[link_name = "ioctl"]
+    pub safe fn create_port(fd: i32, request: CreatePort, info: &mut PortData) -> i32;
+    #[link_name = "ioctl"]
+    pub safe fn subscribe(fd: i32, request: Subscribe, info: &mut Link) -> i32;
+    #[link_name = "ioctl"]
+    pub safe fn unsubscribe(fd: i32, request: Unsubscribe, info: &mut Link) -> i32;
+    #[link_name = "ioctl"]
+    pub safe fn set_pool(fd: i32, request: SetPool, info: &mut Pool) -> i32;
+    /// The client after `info.client`, which starts at -1.
+    #[link_name = "ioctl"]
+    pub safe fn next_client(fd: i32, request: NextClient, info: &mut ClientInfo) -> i32;
+    /// The port after `info.port`, which starts at 255.
+    #[link_name = "ioctl"]
+    pub safe fn next_port(fd: i32, request: NextPort, info: &mut PortData) -> i32;
+}
+
+pub fn client_info(client: i32, name: [u8; 64]) -> ClientInfo {
+    ClientInfo {
+        client,
+        kind: USER_CLIENT,
+        name,
+        filter: 0,
+        multicast_filter: [0u8; 8],
+        event_filter: [0u8; 32],
+        num_ports: 0,
+        event_lost: 0,
+        card: 0,
+        pid: 0,
+        midi_version: 0,
+        group_filter: 0,
+        reserved: [0u8; 48],
+    }
+}
+
+/// A port of an application with 16 channels.
+pub fn port_data(client: u8, port: u8, name: [u8; 64], capability: u32) -> PortData {
+    PortData {
+        client,
+        port,
+        name,
+        pad: [0u8; 2],
+        capability,
+        kind: TYPE_APP,
+        midi_channels: 16,
+        midi_voices: 64,
+        synth_voices: 0,
+        read_use: 0,
+        write_use: 0,
+        kernel: 0,
+        flags: 0,
+        time_queue: 0,
+        direction: 0,
+        ump_group: 0,
+        reserved: [0u8; 57],
+    }
+}
+
+/// Sets only the input pool: the kernel leaves alone what is 0.
+pub fn input_pool(client: i32, cells: i32) -> Pool {
+    Pool {
+        client,
+        output_pool: 0,
+        input_pool: cells,
+        output_room: 0,
+        output_free: 0,
+        input_free: 0,
+        reserved: [0u8; 64],
+    }
+}
+
+pub fn link(sender_client: u8, sender_port: u8, dest_client: u8, dest_port: u8) -> Link {
+    Link {
+        sender_client,
+        sender_port,
+        dest_client,
+        dest_port,
+        voices: 0,
+        flags: 0,
+        queue: 0,
+        pad: [0u8; 3],
+        reserved: [0u8; 64],
+    }
+}
+
+/// `None` if `s` is over 63 bytes or has a NUL.
+pub fn name(s: &str) -> Option<[u8; 64]> {
+    let b = s.as_bytes();
+    if b.len() > 63 {
+        return None;
+    }
+    let mut out = [0u8; 64];
+    let mut i: usize = 0;
+    while i < b.len() && i < 63 {
+        if b[i] == 0 {
+            return None;
+        }
+        out[i] = b[i];
+        i += 1;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ClientInfo, Link, Pool, PortData};
+    use std::mem::size_of;
+
+    #[test]
+    fn sizes() {
+        assert!(size_of::<ClientInfo>() == 188);
+        assert!(size_of::<PortData>() == 168);
+        assert!(size_of::<Pool>() == 88);
+        assert!(size_of::<Link>() == 80);
+    }
+}
