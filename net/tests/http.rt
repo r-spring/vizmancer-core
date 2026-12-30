@@ -1,0 +1,678 @@
+// HTTP/1.1 codec. Messages marked (RFC) are the RFCs' own examples.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::thread;
+use std::time::Duration;
+
+use net::http::{
+    fetch, header, parse_request, parse_response, take_request, take_response, write_request, write_response, Header,
+    HttpLimits, Request, Response,
+};
+use net::tcp::{Conn, Limits, Listener};
+use net::{Fail, SocketAddr};
+
+const LIM: HttpLimits = HttpLimits { head: 1024, body: 1024 };
+const CAPS: Limits = Limits { recv: 4096, send: 4096 };
+const TRIES: u32 = 5000; // 1 ms apart
+
+// ---- Helpers
+
+fn field(name: &str, value: &str) -> Header {
+    Header { name: String::from(name), value: String::from(value) }
+}
+
+fn request(method: &str, target: &str, headers: Vec<Header>, body: &[u8]) -> Request {
+    Request { minor: 1, method: String::from(method), target: String::from(target), headers, body: body.to_vec() }
+}
+
+fn response(status: u16, reason: &str, headers: Vec<Header>, body: &[u8]) -> Response {
+    Response { minor: 1, status, reason: String::from(reason), headers, body: body.to_vec() }
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && starts(a, b)
+}
+
+fn starts(a: &[u8], b: &[u8]) -> bool {
+    if a.len() < b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn is(headers: &[Header], name: &str, value: &str) -> bool {
+    match header(headers, name) {
+        Some(v) => v == value,
+        None => false,
+    }
+}
+
+fn req_ok(buf: &[u8], lim: HttpLimits) -> (Request, usize) {
+    match parse_request(buf, lim) {
+        Ok(Some(got)) => got,
+        Ok(None) => panic!("incomplete"),
+        Err(_) => panic!("refused"),
+    }
+}
+
+fn res_ok(buf: &[u8], head_request: bool, eof: bool) -> (Response, usize) {
+    match parse_response(buf, LIM, head_request, eof) {
+        Ok(Some(got)) => got,
+        Ok(None) => panic!("incomplete"),
+        Err(_) => panic!("refused"),
+    }
+}
+
+// Error code, 0 if a message was parsed, -1 if incomplete.
+fn req_code(buf: &[u8], lim: HttpLimits) -> i32 {
+    match parse_request(buf, lim) {
+        Ok(Some(_)) => 0,
+        Ok(None) => -1,
+        Err(e) => e.code,
+    }
+}
+
+fn res_code(buf: &[u8], head_request: bool, eof: bool) -> i32 {
+    match parse_response(buf, LIM, head_request, eof) {
+        Ok(Some(_)) => 0,
+        Ok(None) => -1,
+        Err(e) => e.code,
+    }
+}
+
+fn write_code(got: Result<Vec<u8>, Fail>) -> i32 {
+    match got {
+        Ok(_) => 0,
+        Err(e) => e.code,
+    }
+}
+
+// POST / with the given field lines (each with CR LF) and body.
+fn post(lines: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut m: Vec<u8> = Vec::new();
+    m.extend_from_slice(b"POST / HTTP/1.1\r\nHost: a\r\n");
+    m.extend_from_slice(lines);
+    m.extend_from_slice(b"\r\n");
+    m.extend_from_slice(body);
+    m
+}
+
+fn post_code(lines: &[u8], body: &[u8]) -> i32 {
+    req_code(post(lines, body).as_slice(), LIM)
+}
+
+fn chunked_code(body: &[u8]) -> i32 {
+    post_code(b"Transfer-Encoding: chunked\r\n", body)
+}
+
+// ---- Parsing requests
+
+fn request_example() {
+    // (RFC) 9110 3.9
+    let m = b"GET /hello.txt HTTP/1.1\r\nUser-Agent: curl/7.64.1\r\nHost: www.example.com\r\nAccept-Language: en, mi\r\n\r\n";
+    let (r, used) = req_ok(m, LIM);
+    assert!(used == m.len());
+    assert!(r.method.as_str() == "GET");
+    assert!(r.target.as_str() == "/hello.txt");
+    assert!(r.headers.len() == 3);
+    assert!(is(r.headers.as_slice(), "host", "www.example.com"));
+    assert!(is(r.headers.as_slice(), "ACCEPT-LANGUAGE", "en, mi"));
+    assert!(header(r.headers.as_slice(), "accept").is_none());
+    assert!(r.body.is_empty());
+    let mut n = 0;
+    while n < m.len() {
+        assert!(req_code(&m[..n], LIM) == -1);
+        n += 1;
+    }
+}
+
+fn request_body_and_pipelining() {
+    let m = b"POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabcGET /b HTTP/1.1\r\nHost: a\r\n\r\n";
+    let (r, used) = req_ok(m, LIM);
+    assert!(same(r.body.as_slice(), b"abc"));
+    let (next, rest) = req_ok(&m[used..], LIM);
+    assert!(next.target.as_str() == "/b");
+    assert!(used + rest == m.len());
+    assert!(req_code(&m[..used - 1], LIM) == -1);
+}
+
+fn first_of_repeated_fields_and_trimming() {
+    let (r, _) = req_ok(b"GET / HTTP/1.1\r\nHost:a\r\nX: \t one \t\r\nx: two\r\nEmpty:\r\n\r\n", LIM);
+    assert!(is(r.headers.as_slice(), "X", "one"));
+    assert!(is(r.headers.as_slice(), "empty", ""));
+    assert!(r.headers.len() == 4);
+}
+
+fn leading_empty_line_is_skipped() {
+    let m = b"\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n";
+    let (_, used) = req_ok(m, LIM);
+    assert!(used == m.len());
+    assert!(req_code(b"\r\n\r\n", LIM) == net::E_PROTO);
+}
+
+fn malformed_requests() {
+    let bad = net::E_PROTO;
+    assert!(req_code(b"GET / HTTP/1.1\nHost: a\n\n", LIM) == bad);
+    assert!(req_code(b"GET / HTTP/1.1\r\nHost: a\rb\r\n\r\n", LIM) == bad);
+    assert!(req_code(b"GET / HTTP/1.1\r\nHost : a\r\n\r\n", LIM) == bad);
+    assert!(req_code(b"GET / HTTP/1.1\r\nHost: a\r\nX: b\r\n c\r\n\r\n", LIM) == bad);
+    assert!(req_code(b"GET / HTTP/1.1\r\n Host: a\r\n\r\n", LIM) == bad);
+    assert!(req_code(b"GET / HTTP/1.1\r\nHost: a\r\nX: a\0b\r\n\r\n", LIM) == bad);
+    assert!(req_code(b"GET / HTTP/1.1\r\nHost: a\r\nnocolon\r\n\r\n", LIM) == bad);
+    assert!(req_code(b"GET / HTTP/1.1\r\nHost: a\r\n: v\r\n\r\n", LIM) == bad);
+    assert!(req_code(b"GET /a b HTTP/1.1\r\nHost: a\r\n\r\n", LIM) == bad);
+    assert!(req_code(b"GET  / HTTP/1.1\r\nHost: a\r\n\r\n", LIM) == bad);
+    assert!(req_code(b"GET /\r\nHost: a\r\n\r\n", LIM) == bad);
+    assert!(req_code(b"GET\r\nHost: a\r\n\r\n", LIM) == bad);
+    assert!(req_code(b"G@T / HTTP/1.1\r\nHost: a\r\n\r\n", LIM) == bad);
+    assert!(req_code(b"GET / HTTP/2.0\r\nHost: a\r\n\r\n", LIM) == bad);
+    assert!(req_code(b"GET / http/1.1\r\nHost: a\r\n\r\n", LIM) == bad);
+}
+
+fn host_rule() {
+    // RFC 9112 3.2
+    assert!(req_code(b"GET / HTTP/1.1\r\n\r\n", LIM) == net::E_PROTO);
+    assert!(req_code(b"GET / HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n", LIM) == net::E_PROTO);
+    assert!(req_code(b"GET / HTTP/1.0\r\n\r\n", LIM) == 0);
+}
+
+fn content_length_rules() {
+    assert!(post_code(b"Content-Length: 2\r\nContent-Length: 2\r\n", b"ab") == 0);
+    assert!(post_code(b"Content-Length: 2, 2\r\n", b"ab") == 0);
+    assert!(post_code(b"Content-Length: 2\r\nContent-Length: 1\r\n", b"ab") == net::E_PROTO);
+    assert!(post_code(b"Content-Length: 2, 1\r\n", b"ab") == net::E_PROTO);
+    assert!(post_code(b"Content-Length: +2\r\n", b"ab") == net::E_PROTO);
+    assert!(post_code(b"Content-Length: -2\r\n", b"ab") == net::E_PROTO);
+    assert!(post_code(b"Content-Length: 0x2\r\n", b"ab") == net::E_PROTO);
+    assert!(post_code(b"Content-Length:\r\n", b"ab") == net::E_PROTO);
+    // Refused before any body arrives.
+    assert!(post_code(b"Content-Length: 1025\r\n", b"") == net::E_LIMIT);
+    assert!(post_code(b"Content-Length: 1024\r\n", b"") == -1);
+    assert!(post_code(b"Content-Length: 99999999999999999999999999\r\n", b"") == net::E_LIMIT);
+    let all = HttpLimits { head: 1024, body: usize::MAX };
+    let m = post(b"Content-Length: 99999999999999999999999999\r\n", b"");
+    assert!(req_code(m.as_slice(), all) == net::E_LIMIT);
+}
+
+fn transfer_encoding_rules() {
+    let done = b"0\r\n\r\n";
+    assert!(post_code(b"Transfer-Encoding: Chunked\r\n", done) == 0);
+    assert!(post_code(b"Transfer-Encoding: chunked\r\nContent-Length: 5\r\n", done) == net::E_PROTO);
+    assert!(post_code(b"Content-Length: 5\r\nTransfer-Encoding: chunked\r\n", done) == net::E_PROTO);
+    assert!(post_code(b"Transfer-Encoding: chunked, gzip\r\n", done) == net::E_PROTO);
+    assert!(post_code(b"Transfer-Encoding: gzip\r\n", done) == net::E_PROTO);
+    assert!(post_code(b"Transfer-Encoding: gzip, chunked\r\n", done) == net::E_PROTO);
+    assert!(post_code(b"Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n", done) == net::E_PROTO);
+    assert!(post_code(b"Transfer-Encoding: xchunked\r\n", done) == net::E_PROTO);
+    assert!(post_code(b"Transfer-Encoding:\r\n", done) == net::E_PROTO);
+    // RFC 9112 6.1: faulty framing
+    assert!(req_code(b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", LIM) == net::E_PROTO);
+}
+
+fn chunked_body() {
+    let lines = b"Transfer-Encoding: chunked\r\nTrailer: X\r\n";
+    let body = b"4\r\nWiki\r\n5 ; a=\"b\"\r\npedia\r\n00B\r\n in\r\nchunks\r\n0\r\nX: y\r\n\r\n";
+    let mut m = post(lines, body);
+    let whole = m.len();
+    m.extend_from_slice(b"GET");
+    let (r, used) = req_ok(m.as_slice(), LIM);
+    assert!(used == whole);
+    assert!(same(r.body.as_slice(), b"Wikipedia in\r\nchunks"));
+    assert!(header(r.headers.as_slice(), "x").is_none());
+    let mut n = 0;
+    while n < whole {
+        assert!(req_code(&m[..n], LIM) == -1);
+        n += 1;
+    }
+}
+
+fn malformed_chunks() {
+    let bad = net::E_PROTO;
+    assert!(chunked_code(b"\r\nabc\r\n0\r\n\r\n") == bad);
+    assert!(chunked_code(b"g\r\nabc\r\n0\r\n\r\n") == bad);
+    assert!(chunked_code(b"0x3\r\nabc\r\n0\r\n\r\n") == bad);
+    assert!(chunked_code(b"-3\r\nabc\r\n0\r\n\r\n") == bad);
+    assert!(chunked_code(b"3 \r\nabc\r\n0\r\n\r\n") == bad);
+    assert!(chunked_code(b"3\nabc\r\n0\r\n\r\n") == bad);
+    assert!(chunked_code(b"3;a\nb\r\nabc\r\n0\r\n\r\n") == bad);
+    assert!(chunked_code(b"3\r\nabcd\r\n0\r\n\r\n") == bad);
+    assert!(chunked_code(b"3\r\nabc\n0\r\n\r\n") == bad);
+    assert!(chunked_code(b"0\r\nbad trailer\r\n\r\n") == bad);
+}
+
+fn chunk_limits() {
+    // 0x400 = 1024 = the limit
+    assert!(chunked_code(b"400\r\n") == -1);
+    assert!(chunked_code(b"401\r\n") == net::E_LIMIT);
+    assert!(chunked_code(b"1\r\na\r\n400\r\n") == net::E_LIMIT);
+    assert!(chunked_code(b"ffffffffffffffff\r\n") == net::E_LIMIT);
+    assert!(chunked_code(b"1\r\na\r\nffffffffffffffff\r\n") == net::E_LIMIT);
+    assert!(chunked_code(b"fffffffffffffffffffffffff\r\n") == net::E_LIMIT);
+    let mut long: Vec<u8> = Vec::new();
+    long.extend_from_slice(b"1;");
+    let mut i = 0;
+    while i < 2000 {
+        long.push(b'x');
+        i += 1;
+    }
+    assert!(chunked_code(long.as_slice()) == net::E_LIMIT);
+}
+
+fn head_limit() {
+    let m = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+    let n = m.len();
+    assert!(req_code(m, HttpLimits { head: n, body: 0 }) == 0);
+    assert!(req_code(m, HttpLimits { head: n - 1, body: 0 }) == net::E_LIMIT);
+    assert!(req_code(&m[..n - 1], HttpLimits { head: n, body: 0 }) == -1);
+    assert!(req_code(&m[..n - 1], HttpLimits { head: n - 1, body: 0 }) == net::E_LIMIT);
+}
+
+// ---- Parsing responses
+
+fn response_example() {
+    // (RFC) 9110 3.9
+    let m = b"HTTP/1.1 200 OK\r\nDate: Mon, 27 Jul 2009 12:28:53 GMT\r\nServer: Apache\r\nLast-Modified: Wed, 22 Jul 2009 19:15:56 GMT\r\nETag: \"34aa387-d-1568eb00\"\r\nAccept-Ranges: bytes\r\nContent-Length: 51\r\nVary: Accept-Encoding\r\nContent-Type: text/plain\r\n\r\nHello World! My content includes a trailing CRLF.\r\n";
+    let (r, used) = res_ok(m, false, false);
+    assert!(used == m.len());
+    assert!(r.status == 200);
+    assert!(r.reason.as_str() == "OK");
+    assert!(is(r.headers.as_slice(), "etag", "\"34aa387-d-1568eb00\""));
+    assert!(same(r.body.as_slice(), b"Hello World! My content includes a trailing CRLF.\r\n"));
+    assert!(res_code(&m[..m.len() - 1], false, false) == -1);
+    assert!(res_code(&m[..m.len() - 1], false, true) == -1);
+}
+
+fn bodyless_responses() {
+    let m = b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n";
+    let (r, used) = res_ok(m, true, false);
+    assert!(used == m.len() && r.body.is_empty());
+    let (r, used) = res_ok(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 7\r\n\r\nHTTP", false, false);
+    assert!(used == 48 && r.body.is_empty());
+    let (r, used) = res_ok(b"HTTP/1.1 204 \r\n\r\nx", false, true);
+    assert!(used == 17 && r.reason.is_empty() && r.body.is_empty());
+    let (r, used) = res_ok(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK", false, false);
+    assert!(used == 25 && r.status == 100);
+}
+
+fn response_body_runs_to_eof() {
+    let m = b"HTTP/1.0 200 OK\r\n\r\nabc";
+    assert!(res_code(m, false, false) == -1);
+    let (r, used) = res_ok(m, false, true);
+    assert!(used == m.len());
+    assert!(same(r.body.as_slice(), b"abc"));
+    let tight = HttpLimits { head: 100, body: 2 };
+    match parse_response(m, tight, false, false) {
+        Err(e) => assert!(e.code == net::E_LIMIT),
+        Ok(_) => panic!("over the limit"),
+    }
+}
+
+fn malformed_responses() {
+    let bad = net::E_PROTO;
+    assert!(res_code(b"HTTP/1.1 099 Low\r\n\r\n", false, true) == bad);
+    assert!(res_code(b"HTTP/1.1 20 OK\r\n\r\n", false, true) == bad);
+    assert!(res_code(b"HTTP/1.1 2000 OK\r\n\r\n", false, true) == bad);
+    assert!(res_code(b"HTTP/1.1  200 OK\r\n\r\n", false, true) == bad);
+    assert!(res_code(b"HTTP/1.1 2x0 OK\r\n\r\n", false, true) == bad);
+    assert!(res_code(b"ICY 200 OK\r\n\r\n", false, true) == bad);
+    assert!(res_code(b"\r\n\r\n", false, true) == bad);
+    assert!(res_code(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nabc", false, true) == bad);
+    assert!(res_code(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", true, true) == bad);
+}
+
+// ---- Writing
+
+fn written_requests() {
+    let mut headers = Vec::new();
+    headers.push(field("Host", "www.example.com"));
+    let got = write_request(&request("GET", "/hello.txt", headers, b""));
+    match got {
+        Ok(m) => assert!(same(m.as_slice(), b"GET /hello.txt HTTP/1.1\r\nHost: www.example.com\r\n\r\n")),
+        Err(_) => panic!("refused"),
+    }
+    let mut headers = Vec::new();
+    headers.push(field("Host", "a"));
+    let m = match write_request(&request("POST", "/", headers, b"")) {
+        Ok(m) => m,
+        Err(_) => panic!("refused"),
+    };
+    let (r, used) = req_ok(m.as_slice(), LIM);
+    assert!(used == m.len());
+    assert!(is(r.headers.as_slice(), "Content-Length", "0"));
+    let mut headers = Vec::new();
+    headers.push(field("Host", "a"));
+    let m = match write_request(&request("GET", "/", headers, b"0123456789")) {
+        Ok(m) => m,
+        Err(_) => panic!("refused"),
+    };
+    let (r, _) = req_ok(m.as_slice(), LIM);
+    assert!(is(r.headers.as_slice(), "content-length", "10"));
+    assert!(same(r.body.as_slice(), b"0123456789"));
+}
+
+fn request_code(method: &str, target: &str, name: &str, value: &str) -> i32 {
+    let mut headers = Vec::new();
+    headers.push(field(name, value));
+    write_code(write_request(&request(method, target, headers, b"")))
+}
+
+fn refused_requests() {
+    let bad = net::E_ARG;
+    assert!(request_code("GET", "/", "Host", "a") == 0);
+    assert!(request_code("", "/", "Host", "a") == bad);
+    assert!(request_code("GET /x", "/", "Host", "a") == bad);
+    assert!(request_code("GET", "", "Host", "a") == bad);
+    assert!(request_code("GET", "/a b", "Host", "a") == bad);
+    assert!(request_code("GET", "/\r\nX: y", "Host", "a") == bad);
+    assert!(request_code("GET", "/", "", "a") == bad);
+    assert!(request_code("GET", "/", "Host:", "a") == bad);
+    assert!(request_code("GET", "/", "Host", "a\r\nX: y") == bad);
+    assert!(request_code("GET", "/", "Host", "a\nb") == bad);
+    assert!(request_code("GET", "/", "Host", "a\0b") == bad);
+    assert!(request_code("GET", "/", "content-LENGTH", "0") == bad);
+    assert!(request_code("GET", "/", "Transfer-Encoding", "chunked") == bad);
+}
+
+fn written_responses() {
+    let mut headers = Vec::new();
+    headers.push(field("Server", "Apache"));
+    let m = match write_response(&response(200, "OK", headers, b"hi")) {
+        Ok(m) => m,
+        Err(_) => panic!("refused"),
+    };
+    let (r, used) = res_ok(m.as_slice(), false, false);
+    assert!(used == m.len());
+    assert!(starts(m.as_slice(), b"HTTP/1.1 200 OK\r\n"));
+    assert!(is(r.headers.as_slice(), "server", "Apache"));
+    assert!(is(r.headers.as_slice(), "content-length", "2"));
+    assert!(same(r.body.as_slice(), b"hi"));
+    match write_response(&response(204, "", Vec::new(), b"")) {
+        Ok(m) => assert!(same(m.as_slice(), b"HTTP/1.1 204 \r\n\r\n")),
+        Err(_) => panic!("refused"),
+    }
+    assert!(write_code(write_response(&response(204, "", Vec::new(), b"x"))) == net::E_ARG);
+    assert!(write_code(write_response(&response(304, "", Vec::new(), b"x"))) == net::E_ARG);
+    assert!(write_code(write_response(&response(99, "", Vec::new(), b""))) == net::E_ARG);
+    assert!(write_code(write_response(&response(1000, "", Vec::new(), b""))) == net::E_ARG);
+    assert!(write_code(write_response(&response(200, "a\r\nb", Vec::new(), b""))) == net::E_ARG);
+}
+
+// ---- Sockets
+
+#[unconfined]
+fn nap() {
+    thread::sleep(Duration::from_millis(1));
+}
+
+#[unconfined]
+fn listen() -> (Listener, SocketAddr) {
+    let any = match net::resolve("127.0.0.1", 0) {
+        Ok(a) => a,
+        Err(_) => panic!("resolve"),
+    };
+    let l = match Listener::bind(any) {
+        Ok(l) => l,
+        Err(_) => panic!("bind"),
+    };
+    let addr = match l.local_addr() {
+        Ok(a) => a,
+        Err(_) => panic!("local_addr"),
+    };
+    (l, addr)
+}
+
+#[unconfined]
+fn accept(l: &Listener, lim: Limits) -> Conn {
+    let mut tries = 0;
+    while tries < TRIES {
+        match l.accept(lim) {
+            Ok(Some(c)) => return c,
+            Ok(None) => nap(),
+            Err(_) => panic!("accept"),
+        }
+        tries += 1;
+    }
+    panic!("nothing to accept")
+}
+
+// (client, server)
+#[unconfined]
+fn pair(lim: Limits) -> (Conn, Conn) {
+    let (l, addr) = listen();
+    let c = match Conn::connect(addr, 5000, CAPS) {
+        Ok(c) => c,
+        Err(_) => panic!("connect"),
+    };
+    let s = accept(&l, lim);
+    (c, s)
+}
+
+#[unconfined]
+fn put(c: &mut Conn, data: &[u8]) {
+    assert!(c.send(data).is_ok());
+    let mut tries = 0;
+    while c.pending() > 0 && tries < TRIES {
+        assert!(c.poll().is_ok());
+        nap();
+        tries += 1;
+    }
+    assert!(c.pending() == 0);
+}
+
+// Polls until take_request gives a request or an error.
+#[unconfined]
+fn next_request(s: &mut Conn, lim: HttpLimits) -> Result<Request, i32> {
+    let mut tries = 0;
+    while tries < TRIES {
+        assert!(s.poll().is_ok());
+        match take_request(s, lim) {
+            Ok(Some(r)) => return Ok(r),
+            Ok(None) => nap(),
+            Err(e) => return Err(e.code),
+        }
+        tries += 1;
+    }
+    panic!("no request")
+}
+
+#[unconfined]
+fn takes_requests_in_order_then_closed() {
+    let (mut c, mut s) = pair(CAPS);
+    match take_request(&mut s, LIM) {
+        Ok(None) => {}
+        _ => panic!("nothing was sent"),
+    }
+    put(&mut c, b"GET /1 HTTP/1.1\r\nHost: a\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\n\r\nGET /3");
+    match next_request(&mut s, LIM) {
+        Ok(r) => assert!(r.target.as_str() == "/1"),
+        Err(_) => panic!("first"),
+    }
+    match next_request(&mut s, LIM) {
+        Ok(r) => assert!(r.target.as_str() == "/2"),
+        Err(_) => panic!("second"),
+    }
+    c.close();
+    assert!(c.poll().is_ok());
+    match next_request(&mut s, LIM) {
+        Ok(_) => panic!("the third is cut off"),
+        Err(code) => assert!(code == net::E_CLOSED),
+    }
+}
+
+#[unconfined]
+fn full_queue_is_a_limit() {
+    let (mut c, mut s) = pair(Limits { recv: 16, send: 16 });
+    put(&mut c, b"GET /much-too-long HTTP/1.1\r\nHost: a\r\n\r\n");
+    match next_request(&mut s, LIM) {
+        Ok(_) => panic!("can't fit"),
+        Err(code) => assert!(code == net::E_LIMIT),
+    }
+}
+
+#[unconfined]
+fn takes_response_ended_by_close() {
+    let (mut c, mut s) = pair(CAPS);
+    put(&mut s, b"HTTP/1.1 200 OK\r\n\r\nto the end");
+    s.close();
+    assert!(s.poll().is_ok());
+    let mut tries = 0;
+    while tries < TRIES {
+        assert!(c.poll().is_ok());
+        match take_response(&mut c, LIM, false) {
+            Ok(Some(r)) => {
+                assert!(same(r.body.as_slice(), b"to the end"));
+                return;
+            }
+            Ok(None) => nap(),
+            Err(_) => panic!("refused"),
+        }
+        tries += 1;
+    }
+    panic!("no response")
+}
+
+// Answers one request with `reply`, then closes.
+#[unconfined]
+fn serve(l: Listener, reply: &[u8]) {
+    let mut s = accept(&l, CAPS);
+    match next_request(&mut s, LIM) {
+        Ok(r) => assert!(r.target.as_str() == "/x"),
+        Err(_) => panic!("bad request"),
+    }
+    put(&mut s, reply);
+    s.close();
+    let mut tries = 0;
+    while s.state() != net::tcp::State::Closed && tries < TRIES {
+        if s.poll().is_err() {
+            return;
+        }
+        nap();
+        tries += 1;
+    }
+}
+
+fn get_x(method: &str) -> Request {
+    let mut headers = Vec::new();
+    headers.push(field("Host", "localhost"));
+    request(method, "/x", headers, b"")
+}
+
+#[unconfined]
+fn fetch_skips_interim_responses() {
+    let (l, addr) = listen();
+    let server = thread::spawn(move || {
+        serve(l, b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n")
+    });
+    match fetch(addr, &get_x("GET"), LIM, 5000) {
+        Ok(r) => {
+            assert!(r.status == 200);
+            assert!(same(r.body.as_slice(), b"abc"));
+        }
+        Err(_) => panic!("fetch"),
+    }
+    let _ = server.join();
+}
+
+#[unconfined]
+fn fetch_head_and_cut_off_body() {
+    let (l, addr) = listen();
+    let server = thread::spawn(move || serve(l, b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n"));
+    match fetch(addr, &get_x("HEAD"), LIM, 5000) {
+        Ok(r) => assert!(r.status == 200 && r.body.is_empty()),
+        Err(_) => panic!("fetch"),
+    }
+    let _ = server.join();
+
+    let (l, addr) = listen();
+    let server = thread::spawn(move || serve(l, b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc"));
+    match fetch(addr, &get_x("GET"), LIM, 5000) {
+        Ok(_) => panic!("the body is cut off"),
+        Err(e) => assert!(e.code == net::E_CLOSED),
+    }
+    let _ = server.join();
+}
+
+#[unconfined]
+fn fetch_times_out() {
+    // The connection waits in the backlog and nobody answers.
+    let (_l, addr) = listen();
+    match fetch(addr, &get_x("GET"), LIM, 50) {
+        Ok(_) => panic!("nobody answered"),
+        Err(e) => assert!(e.code == net::E_TIMEOUT),
+    }
+}
+
+fn head_response_announces_the_length_only() {
+    let res = response(200, "OK", Vec::new(), b"");
+    match net::http::write_head_response(&res, 12) {
+        Ok(out) => assert!(same(out.as_slice(), b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n")),
+        Err(_) => assert!(false),
+    }
+    assert!(net::http::write_head_response(&response(204, "No Content", Vec::new(), b""), 0).is_err());
+    assert!(net::http::write_head_response(&response(200, "OK", Vec::new(), b"x"), 1).is_err());
+}
+
+#[unconfined]
+fn main() -> u8 {
+    println!("request_example");
+    request_example();
+    println!("request_body_and_pipelining");
+    request_body_and_pipelining();
+    println!("first_of_repeated_fields_and_trimming");
+    first_of_repeated_fields_and_trimming();
+    println!("leading_empty_line_is_skipped");
+    leading_empty_line_is_skipped();
+    println!("malformed_requests");
+    malformed_requests();
+    println!("host_rule");
+    host_rule();
+    println!("content_length_rules");
+    content_length_rules();
+    println!("transfer_encoding_rules");
+    transfer_encoding_rules();
+    println!("chunked_body");
+    chunked_body();
+    println!("malformed_chunks");
+    malformed_chunks();
+    println!("chunk_limits");
+    chunk_limits();
+    println!("head_limit");
+    head_limit();
+    println!("response_example");
+    response_example();
+    println!("bodyless_responses");
+    bodyless_responses();
+    println!("response_body_runs_to_eof");
+    response_body_runs_to_eof();
+    println!("malformed_responses");
+    malformed_responses();
+    println!("written_requests");
+    written_requests();
+    println!("refused_requests");
+    refused_requests();
+    println!("written_responses");
+    written_responses();
+    println!("takes_requests_in_order_then_closed");
+    takes_requests_in_order_then_closed();
+    println!("full_queue_is_a_limit");
+    full_queue_is_a_limit();
+    println!("takes_response_ended_by_close");
+    takes_response_ended_by_close();
+    println!("fetch_skips_interim_responses");
+    fetch_skips_interim_responses();
+    println!("fetch_head_and_cut_off_body");
+    fetch_head_and_cut_off_body();
+    println!("fetch_times_out");
+    fetch_times_out();
+    println!("head_response_announces_the_length_only");
+    head_response_announces_the_length_only();
+    0
+}

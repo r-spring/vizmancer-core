@@ -1,0 +1,49 @@
+// net: TCP/UDP with bounded queues; HTTP/1.1; WebSocket. Single thread, non-blocking pump (`poll`).
+// Sources: RFC 9110, 9112, 6455, 3174, 4648 (see root SOURCES.md). std::net only: no extern C, no axioms.
+// STATUS: UNCHECKED (no compiler yet).
+// Common contract (all modules): no panic on any peer/caller input; every buffer has a caller-set cap;
+// no call blocks unless its doc says BLOCKS; Err leaves queues unchanged unless stated.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+pub mod base64;
+pub mod http;
+pub mod queue;
+pub mod sha1;
+pub mod tcp;
+pub mod udp;
+pub mod ws;
+
+pub use std::net::SocketAddr;
+
+use std::net::ToSocketAddrs;
+
+pub const E_ARG: i32 = 1; // caller passed an invalid value
+pub const E_IO: i32 = 2; // OS error
+pub const E_FULL: i32 = 3; // bounded queue has no room; retry after poll
+pub const E_CLOSED: i32 = 4; // connection closed
+pub const E_TIMEOUT: i32 = 5;
+pub const E_PROTO: i32 = 6; // peer broke the protocol
+pub const E_LIMIT: i32 = 7; // message exceeds a configured limit
+
+#[derive(Drop)]
+pub struct Fail {
+    pub code: i32,
+    pub msg: String,
+}
+
+pub fn fail(code: i32, msg: &str) -> Fail {
+    Fail { code, msg: String::from(msg) }
+}
+
+/// First address for host:port. BLOCKS (may query DNS). E_IO if none.
+#[unconfined]
+pub fn resolve(host: &str, port: u16) -> Result<SocketAddr, Fail> {
+    match (host, port).to_socket_addrs() {
+        Ok(mut found) => match found.next() {
+            Some(addr) => Ok(addr),
+            None => Err(fail(E_IO, "no address")),
+        },
+        Err(_) => Err(fail(E_IO, "lookup failed")),
+    }
+}

@@ -1,0 +1,824 @@
+// HTTP/1.1 message codec (RFC 9112, semantics RFC 9110) plus helpers over tcp::Conn.
+// Contract: parse_* never consume more than one message; Ok(None) = need more bytes;
+// head (start line + headers, through CRLF CRLF) <= lim.head else E_LIMIT; decoded body <= lim.body else E_LIMIT.
+// Malformed input -> E_PROTO, including: bare CR or LF, whitespace before ':', obs-fold,
+// Content-Length together with Transfer-Encoding, differing Content-Length values,
+// request Transfer-Encoding whose final coding is not chunked. Only the chunked coding is decoded (other -> E_PROTO);
+// chunk extensions and trailers are skipped. Bodies are returned de-chunked.
+
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::tcp::{Conn, Limits, State};
+use crate::{fail, Fail, SocketAddr};
+
+const HT: u8 = 9;
+const LF: u8 = 10;
+const CR: u8 = 13;
+const SP: u8 = 32;
+
+#[derive(Drop)]
+pub struct Header {
+    pub name: String, // token; compared case-insensitively
+    pub value: String, // surrounding SP/HTAB trimmed
+}
+
+#[derive(Drop)]
+pub struct Request {
+    pub minor: u8, // HTTP/1.minor; 0 or 1
+    pub method: String,
+    pub target: String,
+    pub headers: Vec<Header>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Drop)]
+pub struct Response {
+    pub minor: u8, // HTTP/1.minor; 0 or 1
+    pub status: u16, // 100..=999
+    pub reason: String,
+    pub headers: Vec<Header>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+pub struct HttpLimits {
+    pub head: usize,
+    pub body: usize,
+}
+
+/// Value of the first header named `name`.
+pub fn header<'a>(headers: &'a [Header], name: &str) -> Option<&'a str> {
+    let mut i = 0;
+    while i < headers.len() {
+        if headers[i].name.as_str().eq_ignore_ascii_case(name) {
+            return Some(headers[i].value.as_str());
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Some((request, bytes used)). No Content-Length and no Transfer-Encoding = empty body.
+pub fn parse_request(buf: &[u8], lim: HttpLimits) -> Result<Option<(Request, usize)>, Fail> {
+    // RFC 9112 2.2: ignore one empty line before the request line (not counted in lim.head).
+    let mut start = 0;
+    if buf.len() >= 2 && buf[0] == CR && buf[1] == LF {
+        start = 2;
+    }
+    let end = match find_head(buf, start, lim.head)? {
+        Some(end) => end,
+        None => return Ok(None),
+    };
+    let line_at = match line_end(buf, start)? {
+        Some(at) => at,
+        None => return Ok(None),
+    };
+    let (method, target, minor) = request_line(&buf[start..line_at])?;
+    let headers = fields(&buf[line_at + 2..end - 2])?;
+    check_host(headers.as_slice(), minor)?;
+    let frame = framing(headers.as_slice(), minor)?;
+    let got = match frame.coding {
+        Coding::Other => return Err(fail(crate::E_PROTO, "unsupported transfer coding")),
+        Coding::Chunked => chunked(buf, end, lim)?,
+        Coding::Absent => match frame.length {
+            Some(n) => sized(buf, end, n, lim.body)?,
+            None => Some((Vec::new(), end)),
+        },
+    };
+    match got {
+        Some((body, used)) => Ok(Some((Request { minor, method, target, headers, body }, used))),
+        None => Ok(None),
+    }
+}
+
+/// `head_request`: the request was HEAD, so no body. 1xx, 204, 304 have no body.
+/// With neither length header the body runs to `eof` (RFC 9112 6.3).
+pub fn parse_response(buf: &[u8], lim: HttpLimits, head_request: bool, eof: bool) -> Result<Option<(Response, usize)>, Fail> {
+    let end = match find_head(buf, 0, lim.head)? {
+        Some(end) => end,
+        None => return Ok(None),
+    };
+    let line_at = match line_end(buf, 0)? {
+        Some(at) => at,
+        None => return Ok(None),
+    };
+    let (status, reason, minor) = status_line(&buf[..line_at])?;
+    let headers = fields(&buf[line_at + 2..end - 2])?;
+    let frame = framing(headers.as_slice(), minor)?;
+    let got = if head_request || bodyless(status) {
+        Some((Vec::new(), end))
+    } else {
+        match frame.coding {
+            Coding::Other => return Err(fail(crate::E_PROTO, "unsupported transfer coding")),
+            Coding::Chunked => chunked(buf, end, lim)?,
+            Coding::Absent => match frame.length {
+                Some(n) => sized(buf, end, n, lim.body)?,
+                None => {
+                    // The body is everything up to the peer's EOF.
+                    let n = buf.len() - end;
+                    if n > lim.body {
+                        return Err(fail(crate::E_LIMIT, "body too long"));
+                    }
+                    if eof { sized(buf, end, n, lim.body)? } else { None }
+                }
+            },
+        }
+    };
+    match got {
+        Some((body, used)) => Ok(Some((Response { minor, status, reason, headers, body }, used))),
+        None => Ok(None),
+    }
+}
+
+/// Serialises with a Content-Length it computes (omitted when body is empty and method is GET, HEAD, DELETE, OPTIONS).
+/// E_ARG if a field holds CR, LF or NUL, a name or method is not a token, target is empty or holds a byte outside 0x21..0x7E,
+/// minor > 1,
+/// or headers name Content-Length or Transfer-Encoding.
+pub fn write_request(req: &Request) -> Result<Vec<u8>, Fail> {
+    let method = req.method.as_bytes();
+    let target = req.target.as_bytes();
+    if !is_token(method) {
+        return Err(fail(crate::E_ARG, "method is not a token"));
+    }
+    if target.is_empty() || !is_visible(target) {
+        return Err(fail(crate::E_ARG, "bad request target"));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(method);
+    out.push(SP);
+    out.extend_from_slice(target);
+    out.push(SP);
+    write_version(&mut out, req.minor)?;
+    out.extend_from_slice(b"\r\n");
+    write_fields(&mut out, req.headers.as_slice())?;
+    let name = req.method.as_str();
+    let no_length = name == "GET" || name == "HEAD" || name == "DELETE" || name == "OPTIONS";
+    if !(no_length && req.body.is_empty()) {
+        write_length(&mut out, req.body.len());
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(req.body.as_slice());
+    Ok(out)
+}
+
+/// As write_request; Content-Length is omitted for 1xx, 204, 304 (those require an empty body, else E_ARG).
+pub fn write_response(res: &Response) -> Result<Vec<u8>, Fail> {
+    let empty = bodyless(res.status);
+    if empty && !res.body.is_empty() {
+        return Err(fail(crate::E_ARG, "this status has no body"));
+    }
+    let mut out = head_of(res)?;
+    if !empty {
+        write_length(&mut out, res.body.len());
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(res.body.as_slice());
+    Ok(out)
+}
+
+/// Response to HEAD: header section only, announcing `length` (RFC 9110 9.3.2, 8.6).
+/// E_ARG as write_response, or if res.body is not empty or the status has no body.
+pub fn write_head_response(res: &Response, length: usize) -> Result<Vec<u8>, Fail> {
+    if bodyless(res.status) || !res.body.is_empty() {
+        return Err(fail(crate::E_ARG, "not a HEAD response"));
+    }
+    let mut out = head_of(res)?;
+    write_length(&mut out, length);
+    out.extend_from_slice(b"\r\n");
+    Ok(out)
+}
+
+// Status line and caller's fields.
+fn head_of(res: &Response) -> Result<Vec<u8>, Fail> {
+    if res.status < 100 || res.status > 999 {
+        return Err(fail(crate::E_ARG, "status out of range"));
+    }
+    if !is_clean(res.reason.as_bytes()) {
+        return Err(fail(crate::E_ARG, "bad reason"));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    write_version(&mut out, res.minor)?;
+    out.push(SP);
+    out.extend_from_slice(res.status.to_string().as_bytes());
+    out.push(SP);
+    out.extend_from_slice(res.reason.as_bytes());
+    out.extend_from_slice(b"\r\n");
+    write_fields(&mut out, res.headers.as_slice())?;
+    Ok(out)
+}
+
+/// Takes one request out of the receive queue; does not poll.
+/// E_LIMIT if the queue is full and still incomplete; E_CLOSED if the peer closed and no whole request remains.
+pub fn take_request(conn: &mut Conn, lim: HttpLimits) -> Result<Option<Request>, Fail> {
+    match parse_request(conn.received(), lim)? {
+        Some((req, used)) => {
+            conn.consume(used);
+            Ok(Some(req))
+        }
+        None => {
+            check_waiting(conn)?;
+            Ok(None)
+        }
+    }
+}
+
+/// Response counterpart of take_request.
+pub fn take_response(conn: &mut Conn, lim: HttpLimits, head_request: bool) -> Result<Option<Response>, Fail> {
+    // A failed connection's EOF does not end a read-to-EOF body (RFC 9112 8).
+    let eof = conn.state() != State::Open && !conn.failed();
+    match parse_response(conn.received(), lim, head_request, eof)? {
+        Some((res, used)) => {
+            conn.consume(used);
+            Ok(Some(res))
+        }
+        None => {
+            check_waiting(conn)?;
+            Ok(None)
+        }
+    }
+}
+
+/// One request on a new connection; skips 1xx responses; closes. BLOCKS up to timeout_ms overall.
+#[unconfined]
+pub fn fetch(addr: SocketAddr, req: &Request, lim: HttpLimits, timeout_ms: u64) -> Result<Response, Fail> {
+    if req.method.as_str() == "CONNECT" {
+        return Err(fail(crate::E_ARG, "CONNECT opens a tunnel"));
+    }
+    let start = Instant::now();
+    let limit = Duration::from_millis(timeout_ms);
+    let bytes = write_request(req)?;
+    let head_request = req.method.as_str() == "HEAD";
+    // Holds any response within lim: a chunk of n bytes takes at most 6 * n on the wire,
+    // extensions and trailers at most lim.head. The spare bytes let EOF be seen after a body of lim.body.
+    let recv = lim.head.saturating_mul(2).saturating_add(lim.body.saturating_mul(6)).saturating_add(64);
+    let mut conn = Conn::connect(addr, timeout_ms, Limits { recv, send: bytes.len() })?;
+    conn.send(bytes.as_slice())?;
+    loop {
+        // After a socket error a whole response may still be queued, but the error is no EOF.
+        let polled = conn.poll();
+        let eof = polled.is_ok() && conn.state() != State::Open;
+        loop {
+            match parse_response(conn.received(), lim, head_request, eof)? {
+                Some((res, used)) => {
+                    conn.consume(used);
+                    if res.status >= 200 {
+                        conn.close();
+                        return Ok(res);
+                    }
+                }
+                None => break,
+            }
+        }
+        polled?;
+        check_waiting(&conn)?;
+        if start.elapsed() >= limit {
+            return Err(fail(crate::E_TIMEOUT, "no response in time"));
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// An incomplete message can still be completed by the peer.
+fn check_waiting(conn: &Conn) -> Result<(), Fail> {
+    if conn.state() != State::Open {
+        return Err(fail(crate::E_CLOSED, "closed before a whole message"));
+    }
+    if conn.recv_full() {
+        return Err(fail(crate::E_LIMIT, "message exceeds the receive queue"));
+    }
+    Ok(())
+}
+
+// ---- Bytes
+
+fn is_token_byte(b: u8) -> bool {
+    if (b >= b'0' && b <= b'9') || (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') {
+        return true;
+    }
+    has_byte(b"!#$%&'*+-.^_`|~", b)
+}
+
+/// RFC 9110 5.6.2.
+fn is_token(s: &[u8]) -> bool {
+    let mut i = 0;
+    while i < s.len() {
+        if !is_token_byte(s[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    s.len() > 0
+}
+
+/// HTAB, SP, VCHAR and obs-text only.
+fn is_text(s: &[u8]) -> bool {
+    let mut i = 0;
+    while i < s.len() {
+        if (s[i] < SP && s[i] != HT) || s[i] == 127 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn has_byte(s: &[u8], b: u8) -> bool {
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == b {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn is_clean(s: &[u8]) -> bool {
+    !has_byte(s, CR) && !has_byte(s, LF) && !has_byte(s, 0)
+}
+
+/// Without surrounding SP and HTAB.
+fn trim(s: &[u8]) -> &[u8] {
+    let mut from = 0;
+    let mut to = s.len();
+    while from < to && (s[from] == SP || s[from] == HT) {
+        from += 1;
+    }
+    while to > from && (s[to - 1] == SP || s[to - 1] == HT) {
+        to -= 1;
+    }
+    &s[from..to]
+}
+
+/// UTF-8 if valid, else ISO-8859-1 (RFC 9110 5.5 names it as the historical charset).
+fn text(s: &[u8]) -> String {
+    match String::from_utf8(s.to_vec()) {
+        Ok(t) => t,
+        Err(_) => {
+            let mut t = String::new();
+            let mut i = 0;
+            while i < s.len() {
+                t.push(s[i] as char);
+                i += 1;
+            }
+            t
+        }
+    }
+}
+
+// ---- Head
+
+/// Index of the next CR LF at or after `from`; None if not there yet. A bare CR or LF is an error.
+fn line_end(buf: &[u8], from: usize) -> Result<Option<usize>, Fail> {
+    let mut i = from;
+    while i < buf.len() {
+        if buf[i] == LF {
+            return Err(fail(crate::E_PROTO, "bare LF"));
+        }
+        if buf[i] == CR {
+            if i + 1 >= buf.len() {
+                return Ok(None);
+            }
+            if buf[i + 1] != LF {
+                return Err(fail(crate::E_PROTO, "bare CR"));
+            }
+            return Ok(Some(i));
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+/// Index just past the CR LF CR LF of the head that begins at `start` (<= buf.len()).
+fn find_head(buf: &[u8], start: usize, max: usize) -> Result<Option<usize>, Fail> {
+    let have = buf.len() - start;
+    let mut seen = have;
+    if seen > max {
+        seen = max;
+    }
+    let window = &buf[..start + seen];
+    let mut at = start;
+    loop {
+        match line_end(window, at)? {
+            Some(end) => {
+                if end == start {
+                    return Err(fail(crate::E_PROTO, "empty start line"));
+                }
+                if end == at {
+                    return Ok(Some(end + 2));
+                }
+                at = end + 2;
+            }
+            None => break,
+        }
+    }
+    if have >= max {
+        return Err(fail(crate::E_LIMIT, "head too long"));
+    }
+    Ok(None)
+}
+
+/// Minor version of HTTP/1.x (RFC 9112 2.3).
+fn version(s: &[u8]) -> Result<u8, Fail> {
+    if s.len() != 8 || !same(&s[..7], b"HTTP/1.") || s[7] < b'0' || s[7] > b'9' {
+        return Err(fail(crate::E_PROTO, "bad HTTP version"));
+    }
+    Ok(s[7] - b'0')
+}
+
+/// method SP request-target SP HTTP-version
+fn request_line(line: &[u8]) -> Result<(String, String, u8), Fail> {
+    let mut a = 0;
+    while a < line.len() && line[a] != SP {
+        a += 1;
+    }
+    if !is_token(&line[..a]) {
+        return Err(fail(crate::E_PROTO, "bad method"));
+    }
+    if a == line.len() {
+        return Err(fail(crate::E_PROTO, "bad request line"));
+    }
+    let mut b = a + 1;
+    while b < line.len() && line[b] != SP {
+        // A URI is visible ASCII.
+        if line[b] < SP || line[b] >= 127 {
+            return Err(fail(crate::E_PROTO, "bad request target"));
+        }
+        b += 1;
+    }
+    if b == a + 1 || b == line.len() {
+        return Err(fail(crate::E_PROTO, "bad request line"));
+    }
+    let minor = version(&line[b + 1..])?;
+    Ok((text(&line[..a]), text(&line[a + 1..b]), minor))
+}
+
+/// HTTP-version SP 3DIGIT SP [ reason-phrase ]
+fn status_line(line: &[u8]) -> Result<(u16, String, u8), Fail> {
+    if line.len() < 13 || line[8] != SP || line[12] != SP {
+        return Err(fail(crate::E_PROTO, "bad status line"));
+    }
+    let minor = version(&line[..8])?;
+    let mut status: u16 = 0;
+    let mut i = 9;
+    while i < 12 {
+        if line[i] < b'0' || line[i] > b'9' {
+            return Err(fail(crate::E_PROTO, "bad status code"));
+        }
+        status = status * 10 + (line[i] - b'0') as u16;
+        i += 1;
+    }
+    if status < 100 {
+        return Err(fail(crate::E_PROTO, "bad status code"));
+    }
+    if !is_text(&line[13..]) {
+        return Err(fail(crate::E_PROTO, "bad reason"));
+    }
+    Ok((status, text(&line[13..]), minor))
+}
+
+/// One field line without its CR LF. A leading blank (obs-fold) or one before ':' is no token.
+fn field(line: &[u8]) -> Result<Header, Fail> {
+    let mut c = 0;
+    while c < line.len() && line[c] != b':' {
+        c += 1;
+    }
+    if c == line.len() || !is_token(&line[..c]) {
+        return Err(fail(crate::E_PROTO, "bad field name"));
+    }
+    let value = trim(&line[c + 1..]);
+    if !is_text(value) {
+        return Err(fail(crate::E_PROTO, "bad field value"));
+    }
+    Ok(Header { name: text(&line[..c]), value: text(value) })
+}
+
+/// Field lines, each with its CR LF.
+fn fields(part: &[u8]) -> Result<Vec<Header>, Fail> {
+    let mut out: Vec<Header> = Vec::new();
+    let mut at = 0;
+    while at < part.len() {
+        match line_end(part, at)? {
+            Some(end) => {
+                out.push(field(&part[at..end])?);
+                at = end + 2;
+            }
+            None => return Err(fail(crate::E_PROTO, "bad field line")),
+        }
+    }
+    Ok(out)
+}
+
+/// RFC 9112 3.2: never two Host fields; HTTP/1.1 needs one.
+fn check_host(headers: &[Header], minor: u8) -> Result<(), Fail> {
+    let mut count = 0usize;
+    let mut i = 0;
+    while i < headers.len() {
+        if headers[i].name.as_str().eq_ignore_ascii_case("host") {
+            count += 1;
+        }
+        i += 1;
+    }
+    if count > 1 || (count == 0 && minor >= 1) {
+        return Err(fail(crate::E_PROTO, "needs exactly one Host"));
+    }
+    Ok(())
+}
+
+// ---- Body framing (RFC 9112 6)
+
+fn bodyless(status: u16) -> bool {
+    status < 200 || status == 204 || status == 304
+}
+
+enum Coding {
+    Absent,
+    Chunked,
+    Other,
+}
+
+struct Framing {
+    length: Option<usize>, // saturated
+    coding: Coding,
+}
+
+fn framing(headers: &[Header], minor: u8) -> Result<Framing, Fail> {
+    let mut length: Option<usize> = None;
+    let mut coded = false;
+    let mut codings = 0usize;
+    let mut last_chunked = false;
+    let mut i = 0;
+    while i < headers.len() {
+        let name = headers[i].name.as_str();
+        let value = headers[i].value.as_bytes();
+        let is_length = name.eq_ignore_ascii_case("content-length");
+        let is_coding = name.eq_ignore_ascii_case("transfer-encoding");
+        if is_coding {
+            coded = true;
+        }
+        if is_length || is_coding {
+            // Comma-separated list; a repeated field continues it.
+            let mut from = 0;
+            while from <= value.len() {
+                let mut to = from;
+                while to < value.len() && value[to] != b',' {
+                    to += 1;
+                }
+                let item = trim(&value[from..to]);
+                if is_length {
+                    let n = decimal(item)?;
+                    match length {
+                        Some(before) => {
+                            if before != n {
+                                return Err(fail(crate::E_PROTO, "differing Content-Length"));
+                            }
+                        }
+                        None => length = Some(n),
+                    }
+                } else if item.len() > 0 {
+                    codings += 1;
+                    last_chunked = item.eq_ignore_ascii_case(b"chunked");
+                }
+                from = to + 1;
+            }
+        }
+        i += 1;
+    }
+    if !coded {
+        return Ok(Framing { length, coding: Coding::Absent });
+    }
+    if length.is_some() {
+        return Err(fail(crate::E_PROTO, "Content-Length with Transfer-Encoding"));
+    }
+    if minor == 0 {
+        return Err(fail(crate::E_PROTO, "Transfer-Encoding in HTTP/1.0"));
+    }
+    if codings == 1 && last_chunked {
+        return Ok(Framing { length, coding: Coding::Chunked });
+    }
+    Ok(Framing { length, coding: Coding::Other })
+}
+
+/// 1*DIGIT, saturating: a saturated length never fits a buffer.
+fn decimal(s: &[u8]) -> Result<usize, Fail> {
+    if s.len() == 0 {
+        return Err(fail(crate::E_PROTO, "bad Content-Length"));
+    }
+    let mut n: usize = 0;
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] < b'0' || s[i] > b'9' {
+            return Err(fail(crate::E_PROTO, "bad Content-Length"));
+        }
+        n = n.saturating_mul(10).saturating_add((s[i] - b'0') as usize);
+        i += 1;
+    }
+    Ok(n)
+}
+
+/// Body of n bytes at `start`, and the index past it.
+fn sized(buf: &[u8], start: usize, n: usize, max: usize) -> Result<Option<(Vec<u8>, usize)>, Fail> {
+    if n > max {
+        return Err(fail(crate::E_LIMIT, "body too long"));
+    }
+    let end = match start.checked_add(n) {
+        Some(end) => end,
+        None => return Err(fail(crate::E_LIMIT, "body too long")),
+    };
+    if end > buf.len() {
+        return Ok(None);
+    }
+    Ok(Some((buf[start..end].to_vec(), end)))
+}
+
+fn chunked(buf: &[u8], start: usize, lim: HttpLimits) -> Result<Option<(Vec<u8>, usize)>, Fail> {
+    // Copy only once the whole body is there.
+    let mut body: Vec<u8> = Vec::new();
+    match walk_chunks(buf, start, lim, &mut body, false)? {
+        Some(_) => {}
+        None => return Ok(None),
+    }
+    match walk_chunks(buf, start, lim, &mut body, true)? {
+        Some(end) => Ok(Some((body, end))),
+        None => Ok(None),
+    }
+}
+
+/// Index past the chunked body at `start`; appends its data to `out` if `copy`.
+/// Extensions, trailers and leading zeros of sizes together may take lim.head bytes.
+fn walk_chunks(
+    buf: &[u8],
+    start: usize,
+    lim: HttpLimits,
+    out: &mut Vec<u8>,
+    copy: bool,
+) -> Result<Option<usize>, Fail> {
+    let line_max = lim.head.saturating_add(20);
+    let mut at = start;
+    let mut total: usize = 0;
+    let mut extra: usize = 0;
+    loop {
+        let end = match line_end(buf, at)? {
+            Some(end) => end,
+            None => return unfinished(buf.len() - at, line_max),
+        };
+        let (size, spare) = chunk_size(&buf[at..end])?;
+        extra = extra.saturating_add(spare);
+        if extra > lim.head {
+            return Err(fail(crate::E_LIMIT, "chunk extensions too long"));
+        }
+        at = end + 2;
+        if size == 0 {
+            break;
+        }
+        total = total.saturating_add(size);
+        if total > lim.body {
+            return Err(fail(crate::E_LIMIT, "body too long"));
+        }
+        let data_end = match at.checked_add(size) {
+            Some(data_end) => data_end,
+            None => return Err(fail(crate::E_LIMIT, "body too long")),
+        };
+        if data_end >= buf.len() {
+            return Ok(None);
+        }
+        if buf[data_end] != CR {
+            return Err(fail(crate::E_PROTO, "chunk data does not end in CR LF"));
+        }
+        if data_end + 1 >= buf.len() {
+            return Ok(None);
+        }
+        if buf[data_end + 1] != LF {
+            return Err(fail(crate::E_PROTO, "chunk data does not end in CR LF"));
+        }
+        if copy {
+            out.extend_from_slice(&buf[at..data_end]);
+        }
+        at = data_end + 2;
+    }
+    loop {
+        let end = match line_end(buf, at)? {
+            Some(end) => end,
+            None => return unfinished(buf.len() - at, line_max),
+        };
+        if end == at {
+            return Ok(Some(end + 2));
+        }
+        field(&buf[at..end])?;
+        extra = extra.saturating_add(end + 2 - at);
+        if extra > lim.head {
+            return Err(fail(crate::E_LIMIT, "trailers too long"));
+        }
+        at = end + 2;
+    }
+}
+
+fn unfinished(have: usize, max: usize) -> Result<Option<usize>, Fail> {
+    if have > max {
+        return Err(fail(crate::E_LIMIT, "chunk line too long"));
+    }
+    Ok(None)
+}
+
+/// 1*HEXDIG [ chunk-ext ]: the size (saturated), and the bytes spent on leading zeros and extensions.
+fn chunk_size(line: &[u8]) -> Result<(usize, usize), Fail> {
+    let mut size: usize = 0;
+    let mut zeros: usize = 0;
+    let mut i = 0;
+    while i < line.len() {
+        let b = line[i];
+        let digit = if b >= b'0' && b <= b'9' {
+            b - b'0'
+        } else if b >= b'a' && b <= b'f' {
+            b - b'a' + 10
+        } else if b >= b'A' && b <= b'F' {
+            b - b'A' + 10
+        } else {
+            break;
+        };
+        size = size.saturating_mul(16).saturating_add(digit as usize);
+        if size == 0 {
+            zeros += 1;
+        }
+        i += 1;
+    }
+    if i == 0 {
+        return Err(fail(crate::E_PROTO, "bad chunk size"));
+    }
+    if size == 0 {
+        zeros -= 1; // the last chunk's own digit
+    }
+    let mut j = i;
+    while j < line.len() && (line[j] == SP || line[j] == HT) {
+        j += 1;
+    }
+    if i < line.len() && (j == line.len() || line[j] != b';' || !is_text(&line[j..])) {
+        return Err(fail(crate::E_PROTO, "bad chunk extension"));
+    }
+    Ok((size, zeros + (line.len() - i)))
+}
+
+// ---- Writing
+
+fn write_fields(out: &mut Vec<u8>, headers: &[Header]) -> Result<(), Fail> {
+    let mut i = 0;
+    while i < headers.len() {
+        let name = headers[i].name.as_str();
+        if !is_token(name.as_bytes()) {
+            return Err(fail(crate::E_ARG, "field name is not a token"));
+        }
+        if name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(fail(crate::E_ARG, "the framing fields are computed"));
+        }
+        if !is_clean(headers[i].value.as_bytes()) {
+            return Err(fail(crate::E_ARG, "bad field value"));
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(headers[i].value.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        i += 1;
+    }
+    Ok(())
+}
+
+fn write_version(out: &mut Vec<u8>, minor: u8) -> Result<(), Fail> {
+    if minor > 1 {
+        return Err(fail(crate::E_ARG, "unsupported HTTP version"));
+    }
+    out.extend_from_slice(b"HTTP/1.");
+    out.push(b'0' + minor);
+    Ok(())
+}
+
+fn is_visible(s: &[u8]) -> bool {
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] < 0x21 || s[i] > 0x7e {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn write_length(out: &mut Vec<u8>, n: usize) {
+    out.extend_from_slice(b"Content-Length: ");
+    out.extend_from_slice(n.to_string().as_bytes());
+    out.extend_from_slice(b"\r\n");
+}

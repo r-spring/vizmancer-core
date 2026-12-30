@@ -25,6 +25,11 @@ audio|WAVE_FORMAT_EXTENSIBLE|Microsoft WAVEFORMATEXTENSIBLE|https://learn.micros
 audio|radix-2 decimation-in-time FFT|DFT definition; Cooley+Tukey 1965, Math. Comp. 19(90):297-301|whole paper
 audio|spectrum: periodic Hann, unscaled magnitudes|Hann window definition|0.5-0.5cos(2*pi*i/N)
 json|JSON value model, parse, write, key-order object|RFC 8259|https://www.rfc-editor.org/rfc/rfc8259 sections 2-8
+net|bounded byte/datagram queues, poll-driven sockets|rattle 3237c1496 std|library/std/src/net
+net|HTTP/1.1 message syntax, framing, chunked|RFC 9112, RFC 9110|9112 sec 2-7; 9110 sec 5-6
+net|WebSocket handshake, framing, close|RFC 6455|sec 4-5, 7
+net|SHA-1|RFC 3174|sec 3-6
+net|base64|RFC 4648|sec 4
 dsp|biquad coefficients|W3C Note Audio EQ Cookbook|https://www.w3.org/TR/audio-eq-cookbook/
 dsp|window functions (rect, Hann, Hamming, Blackman, 4-term Blackman-Harris)|F.J. Harris, "On the use of windows for harmonic analysis with the DFT", Proc. IEEE 66(1), 1978|DOI 10.1109/PROC.1978.10837
 dsp|resampler: band-limited reconstruction by Kaiser-windowed sinc|C.E. Shannon, "Communication in the presence of noise", Proc. IRE 37(1), 1949; J.F. Kaiser window as in Harris 1978|DOI 10.1109/JRPROC.1949.232969

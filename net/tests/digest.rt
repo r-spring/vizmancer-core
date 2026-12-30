@@ -1,0 +1,126 @@
+// Tests for net::sha1 (RFC 3174 section 7.3 vectors) and net::base64 (RFC 4648 section 10 vectors).
+// Padding-boundary digests (55, 56, 63, 64, 65 bytes) are not in the RFC; their expected values
+// come from coreutils sha1sum, not from this implementation.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use net::base64::encode;
+use net::sha1::sha1;
+
+/// Lowercase hex of `d`.
+fn hex(d: &[u8]) -> String {
+    let digits: &[u8] = b"0123456789abcdef";
+    let mut s: String = String::new();
+    let mut i: usize = 0;
+    while i < d.len() {
+        let hi: usize = (d[i] >> 4) as usize;
+        let lo: usize = (d[i] & 15) as usize;
+        s.push(digits[hi] as char);
+        s.push(digits[lo] as char);
+        i += 1;
+    }
+    s
+}
+
+/// `n` copies of `byte`.
+fn repeat(byte: u8, n: usize) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        v.push(byte);
+        i += 1;
+    }
+    v
+}
+
+fn sha1_rfc3174_test1() {
+    // RFC 3174 7.3 TEST1
+    assert!(hex(&sha1(b"abc")).as_str() == "a9993e364706816aba3e25717850c26c9cd0d89d");
+}
+
+fn sha1_rfc3174_test2() {
+    // RFC 3174 7.3 TEST2 (448-bit message)
+    let msg = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    assert!(hex(&sha1(msg)).as_str() == "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+}
+
+fn sha1_rfc3174_test3_million_a() {
+    // RFC 3174 7.3 TEST3: one million repetitions of "a"
+    let msg: Vec<u8> = repeat(b'a', 1000000);
+    assert!(hex(&sha1(&msg[..])).as_str() == "34aa973cd4c4daa4f61eeb2bdbad27316534016f");
+}
+
+fn sha1_rfc3174_test4_repeated_digits() {
+    // RFC 3174 7.3 TEST4: "01234567" repeated 80 times
+    let mut msg: Vec<u8> = Vec::new();
+    let unit = b"01234567";
+    let mut r: usize = 0;
+    while r < 80 {
+        let mut j: usize = 0;
+        while j < 8 {
+            msg.push(unit[j]);
+            j += 1;
+        }
+        r += 1;
+    }
+    assert!(hex(&sha1(&msg[..])).as_str() == "dea356a2cddd90c7a7ecedc5ebb563934f460452");
+}
+
+fn sha1_empty() {
+    // Not in RFC 3174; reference value from sha1sum.
+    let msg: Vec<u8> = Vec::new();
+    assert!(hex(&sha1(&msg[..])).as_str() == "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+}
+
+fn sha1_padding_boundaries() {
+    // Lengths around the 56-byte padding threshold and the 64-byte block size; reference: sha1sum.
+    let msg55: Vec<u8> = repeat(b'a', 55);
+    assert!(hex(&sha1(&msg55[..])).as_str() == "c1c8bbdc22796e28c0e15163d20899b65621d65a");
+    let msg56: Vec<u8> = repeat(b'a', 56);
+    assert!(hex(&sha1(&msg56[..])).as_str() == "c2db330f6083854c99d4b5bfb6e8f29f201be699");
+    let msg63: Vec<u8> = repeat(b'a', 63);
+    assert!(hex(&sha1(&msg63[..])).as_str() == "03f09f5b158a7a8cdad920bddc29b81c18a551f5");
+    let msg64: Vec<u8> = repeat(b'a', 64);
+    assert!(hex(&sha1(&msg64[..])).as_str() == "0098ba824b5c16427bd7a1122a5a442a25ec644d");
+    let msg65: Vec<u8> = repeat(b'a', 65);
+    assert!(hex(&sha1(&msg65[..])).as_str() == "11655326c708d70319be2610e8a57d9a5b959d3b");
+}
+
+fn base64_rfc4648_vectors() {
+    // RFC 4648 section 10
+    assert!(encode(b"").as_str() == "");
+    assert!(encode(b"f").as_str() == "Zg==");
+    assert!(encode(b"fo").as_str() == "Zm8=");
+    assert!(encode(b"foo").as_str() == "Zm9v");
+    assert!(encode(b"foob").as_str() == "Zm9vYg==");
+    assert!(encode(b"fooba").as_str() == "Zm9vYmE=");
+    assert!(encode(b"foobar").as_str() == "Zm9vYmFy");
+}
+
+fn base64_high_bits() {
+    // Bytes that map to '+' and '/' and to the high sextet range; reference: coreutils base64.
+    assert!(encode(&[0xfb, 0xff, 0xbf][..]).as_str() == "+/+/");
+    assert!(encode(&[0xfb, 0xff][..]).as_str() == "+/8=");
+    assert!(encode(&[0xff][..]).as_str() == "/w==");
+}
+
+#[unconfined]
+fn main() -> u8 {
+    println!("sha1_rfc3174_test1");
+    sha1_rfc3174_test1();
+    println!("sha1_rfc3174_test2");
+    sha1_rfc3174_test2();
+    println!("sha1_rfc3174_test3_million_a");
+    sha1_rfc3174_test3_million_a();
+    println!("sha1_rfc3174_test4_repeated_digits");
+    sha1_rfc3174_test4_repeated_digits();
+    println!("sha1_empty");
+    sha1_empty();
+    println!("sha1_padding_boundaries");
+    sha1_padding_boundaries();
+    println!("base64_rfc4648_vectors");
+    base64_rfc4648_vectors();
+    println!("base64_high_bits");
+    base64_high_bits();
+    0
+}
