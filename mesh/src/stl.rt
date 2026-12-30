@@ -1,0 +1,280 @@
+// STL (3D Systems StereoLithography) reader and writer, binary and ASCII.
+// v1 limitation: no welding. Each triangle gets 3 new vertices, so shared
+// vertices are not preserved by stl_read(stl_write(m)).
+#![dialect(Rust)]
+
+use std::str::from_utf8;
+
+use crate::all::{valid, Fail, Mesh};
+
+const HEADER: usize = 80;
+const RECORD: u64 = 50;
+
+fn fail(msg: &str) -> Fail {
+    Fail { code: 1, msg: String::from(msg) }
+}
+
+// Reader errors: "stl_read: <kind> <n>: <reason>". kind is "line" or "byte".
+fn fail_at(kind: &str, n: usize, reason: &str) -> Fail {
+    let mut digits = Vec::new();
+    let mut x = n;
+    loop {
+        digits.push((b'0' + (x % 10) as u8) as char);
+        x /= 10;
+        if x == 0 {
+            break;
+        }
+    }
+    let mut msg = String::from("stl_read: ");
+    msg.push_str(kind);
+    msg.push(' ');
+    while let Some(d) = digits.pop() {
+        msg.push(d);
+    }
+    msg.push_str(": ");
+    msg.push_str(reason);
+    Fail { code: 1, msg }
+}
+
+// 1-based number of the last line. A final newline does not start a new line.
+fn last_line(b: &[u8]) -> usize {
+    let n = b.split(|&c| c == b'\n').count();
+    if b.ends_with(b"\n") { n.saturating_sub(1) } else { n }
+}
+
+fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+    b.get(at..)?.first_chunk::<4>().map(|c| u32::from_le_bytes(*c))
+}
+
+// Exact length the binary triangle count asks for, if the file has a count.
+fn binary_len(b: &[u8]) -> Option<u64> {
+    u32_at(b, HEADER).map(|n| 84 + RECORD * n as u64)
+}
+
+pub fn stl_read(b: &[u8]) -> Result<Mesh, Fail> {
+    // Many binary headers start with "solid", so the length check wins.
+    let exact = binary_len(b) == Some(b.len() as u64);
+    let mut m = if !exact && b.starts_with(b"solid") {
+        read_ascii(b)?
+    } else if exact {
+        read_binary(b)?
+    } else {
+        // Short file: where the data runs out. Long file: the count field.
+        let short = match binary_len(b) {
+            Some(want) => (b.len() as u64) < want,
+            None => true,
+        };
+        let at = if short { b.len() } else { HEADER };
+        return Err(fail_at("byte", at, "size does not match triangle count"));
+    };
+    // All-zero normals mean "not given".
+    if m.nrm.iter().all(|&x| x == 0.0) {
+        m.nrm = Vec::new();
+    }
+    Ok(m)
+}
+
+// Appends one vertex and its copy of the facet normal. False if the index is full.
+fn push_vertex(m: &mut Mesh, p: [f32; 3], n: [f32; 3]) -> bool {
+    if m.idx.len() >= u32::MAX as usize {
+        return false;
+    }
+    m.idx.push(m.idx.len() as u32);
+    m.pos.extend_from_slice(&p);
+    m.nrm.extend_from_slice(&n);
+    true
+}
+
+fn empty() -> Mesh {
+    Mesh { pos: Vec::new(), nrm: Vec::new(), uv: Vec::new(), idx: Vec::new() }
+}
+
+fn vec3_at(b: &[u8], at: usize) -> Result<[f32; 3], Fail> {
+    let mut v = [0.0f32; 3];
+    for k in 0..3 {
+        let bits = u32_at(b, at + 4 * k).ok_or_else(|| fail_at("byte", b.len(), "truncated"))?;
+        v[k] = f32::from_bits(bits);
+    }
+    Ok(v)
+}
+
+// The caller has checked that b.len() matches the count.
+fn read_binary(b: &[u8]) -> Result<Mesh, Fail> {
+    let mut m = empty();
+    let mut at = HEADER + 4;
+    while at < b.len() {
+        let n = vec3_at(b, at)?;
+        for k in 1..4 {
+            if !push_vertex(&mut m, vec3_at(b, at + 12 * k)?, n) {
+                return Err(fail_at("byte", at + 12 * k, "too many vertices"));
+            }
+        }
+        at += RECORD as usize;
+    }
+    Ok(m)
+}
+
+// The next word, which must be on `line`, where its statement began.
+fn word<'a>(words: &[(&'a str, usize)], at: &mut usize, line: usize) -> Result<&'a str, Fail> {
+    match words.get(*at) {
+        Some(&(w, l)) if l == line => {
+            *at += 1;
+            Ok(w)
+        }
+        _ => Err(fail_at("line", line, "incomplete statement")),
+    }
+}
+
+// The first word of a statement and its line. `last` is where the data runs out.
+fn first<'a>(words: &[(&'a str, usize)], at: &mut usize, last: usize) -> Result<(&'a str, usize), Fail> {
+    match words.get(*at) {
+        Some(&(w, l)) => {
+            *at += 1;
+            Ok((w, l))
+        }
+        None => Err(fail_at("line", last, "truncated")),
+    }
+}
+
+fn expect(words: &[(&str, usize)], at: &mut usize, line: usize, want: &str) -> Result<(), Fail> {
+    if word(words, at, line)? == want {
+        Ok(())
+    } else {
+        Err(fail_at("line", line, "bad or truncated ASCII syntax"))
+    }
+}
+
+// Starts a statement with the keyword `want` and returns its line.
+fn keyword(words: &[(&str, usize)], at: &mut usize, last: usize, want: &str) -> Result<usize, Fail> {
+    let (w, line) = first(words, at, last)?;
+    if w == want {
+        Ok(line)
+    } else {
+        Err(fail_at("line", line, "bad or truncated ASCII syntax"))
+    }
+}
+
+// Numbers go through std's str::parse::<f32>, which is correctly rounded
+// (nearest f32, ties to even). It also accepts "inf" and "nan", as binary does.
+fn vec3(words: &[(&str, usize)], at: &mut usize, line: usize) -> Result<[f32; 3], Fail> {
+    let mut v = [0.0f32; 3];
+    for k in 0..3 {
+        let w = word(words, at, line)?;
+        v[k] = w.parse::<f32>().map_err(|_| fail_at("line", line, "bad number"))?;
+    }
+    Ok(v)
+}
+
+// One solid. The name lines are skipped; text after "endsolid" is ignored.
+// Each statement ("facet normal n n n", "outer loop", "vertex x y z") must be
+// on one line. Several statements may share a line.
+fn read_ascii(b: &[u8]) -> Result<Mesh, Fail> {
+    // The solid's name may be in any encoding, so drop its line before UTF-8.
+    let start = b.iter().position(|&c| c == b'\n').ok_or_else(|| fail_at("line", 1, "truncated"))?;
+    // Cut after the last "endsolid", so the closing name may be anything too.
+    let mut end = b.len();
+    while end > start && !b.get(..end).is_some_and(|s| s.ends_with(b"endsolid")) {
+        end -= 1;
+    }
+    if end <= start {
+        return Err(fail_at("line", last_line(b), "missing endsolid"));
+    }
+    let body = b.get(start..end).ok_or_else(|| fail_at("line", last_line(b), "missing endsolid"))?;
+    // body starts at the first newline, so its piece i is line i + 1 of the file.
+    let mut words: Vec<(&str, usize)> = Vec::new();
+    for (i, raw) in body.split(|&c| c == b'\n').enumerate() {
+        let text = from_utf8(raw).map_err(|_| fail_at("line", i + 1, "not text"))?;
+        for w in text.split_ascii_whitespace() {
+            words.push((w, i + 1));
+        }
+    }
+    let last = last_line(body);
+    let mut at = 0;
+    let mut m = empty();
+    loop {
+        let (w, line) = first(&words, &mut at, last)?;
+        match w {
+            "endsolid" => return Ok(m),
+            "facet" => {}
+            _ => return Err(fail_at("line", line, "expected facet or endsolid")),
+        }
+        expect(&words, &mut at, line, "normal")?;
+        let n = vec3(&words, &mut at, line)?;
+        let outer = keyword(&words, &mut at, last, "outer")?;
+        expect(&words, &mut at, outer, "loop")?;
+        for _ in 0..3 {
+            let vertex = keyword(&words, &mut at, last, "vertex")?;
+            let p = vec3(&words, &mut at, vertex)?;
+            if !push_vertex(&mut m, p, n) {
+                return Err(fail_at("line", vertex, "too many vertices"));
+            }
+        }
+        keyword(&words, &mut at, last, "endloop")?;
+        keyword(&words, &mut at, last, "endfacet")?;
+    }
+}
+
+fn get3(v: &[f32], i: u32) -> Result<[f32; 3], Fail> {
+    let at = 3 * i as usize;
+    match v.get(at..).and_then(|s| s.first_chunk::<3>()) {
+        Some(c) => Ok(*c),
+        None => Err(fail("stl: index out of range")),
+    }
+}
+
+// Unit normal of triangle abc, zero if degenerate. f64 avoids overflow.
+fn face_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
+    let mut u = [0.0f64; 3];
+    let mut v = [0.0f64; 3];
+    for k in 0..3 {
+        u[k] = b[k] as f64 - a[k] as f64;
+        v[k] = c[k] as f64 - a[k] as f64;
+    }
+    let n = [
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    ];
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    if len > 0.0 && len.is_finite() {
+        [(n[0] / len) as f32, (n[1] / len) as f32, (n[2] / len) as f32]
+    } else {
+        [0.0; 3]
+    }
+}
+
+fn put3(out: &mut Vec<u8>, v: [f32; 3]) {
+    for x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+}
+
+// Always binary. Shared vertices are written once per triangle that uses them.
+pub fn stl_write(m: &Mesh) -> Result<Vec<u8>, Fail> {
+    if !valid(m) {
+        return Err(fail("stl: invalid mesh"));
+    }
+    let count = m.idx.len() / 3;
+    if count > u32::MAX as usize {
+        return Err(fail("stl: too many triangles"));
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(b"vizmancer mesh");
+    while out.len() < HEADER {
+        out.push(0);
+    }
+    out.extend_from_slice(&(count as u32).to_le_bytes());
+    for t in 0..count {
+        let Some(&[i, j, k]) = m.idx.get(3 * t..).and_then(|s| s.first_chunk::<3>()) else {
+            return Err(fail("stl: invalid mesh"));
+        };
+        let (a, b, c) = (get3(&m.pos, i)?, get3(&m.pos, j)?, get3(&m.pos, k)?);
+        let n = if m.nrm.is_empty() { face_normal(a, b, c) } else { get3(&m.nrm, i)? };
+        put3(&mut out, n);
+        put3(&mut out, a);
+        put3(&mut out, b);
+        put3(&mut out, c);
+        out.extend_from_slice(&[0, 0]);
+    }
+    Ok(out)
+}

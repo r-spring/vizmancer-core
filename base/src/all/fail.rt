@@ -1,0 +1,29 @@
+// Shared error. Tests compare `code`, never `msg`.
+pub const ARG: i32 = 1;
+pub const IO: i32 = 2;
+pub const FULL: i32 = 3;
+pub const CLOSED: i32 = 4;
+pub const TIMEOUT: i32 = 5;
+pub const PROTO: i32 = 6;
+pub const LIMIT: i32 = 7;
+pub const SHAPE: i32 = 8;
+pub const MISSING: i32 = 9;
+pub const UNSUPPORTED: i32 = 10;
+pub const STALE: i32 = 11;
+
+#[derive(Drop)]
+pub struct Fail {
+    pub code: i32,
+    pub msg: String,
+}
+
+impl Fail {
+    // Error from an import-free crate. Its numbers mean something else, so the caller picks `code`.
+    // msg = "<krate>: <msg>".
+    pub fn from_leaf(krate: &str, msg: &str, code: i32) -> Fail {
+        let mut s = String::from(krate);
+        s.push_str(": ");
+        s.push_str(msg);
+        Fail { code: code, msg: s }
+    }
+}

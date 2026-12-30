@@ -1,0 +1,159 @@
+// STL reader and writer tests. Headless. Status: UNCHECKED (never compiled).
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use mesh::{stl_read, stl_write, valid, Mesh};
+
+fn quad() -> Mesh {
+    Mesh {
+        pos: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+        nrm: Vec::new(),
+        uv: Vec::new(),
+        idx: vec![0, 1, 2, 0, 2, 3],
+    }
+}
+
+fn check_binary_roundtrip_keeps_triangles() -> bool {
+    let m = quad();
+    let b = match stl_write(&m) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if b.len() != 184 {
+        return false;
+    }
+    let r = match stl_read(&b) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if !valid(&r) {
+        return false;
+    }
+    if r.idx.len() != 6 {
+        return false;
+    }
+    for c in 0..6 {
+        let i = m.idx[c] as usize;
+        for k in 0..3 {
+            if r.pos[3 * c + k] != m.pos[3 * i + k] {
+                return false;
+            }
+        }
+        if r.nrm[3 * c + 2] != 1.0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_ascii_one_facet() -> bool {
+    let s = b"solid t\n facet normal 0 0 1\n  outer loop\n   vertex 0 0 0\n   vertex 1.5e0 0 0\n   vertex 0 -2.25 0\n  endloop\n endfacet\nendsolid t\n";
+    let r = match stl_read(s) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if !valid(&r) {
+        return false;
+    }
+    if r.idx.len() != 3 {
+        return false;
+    }
+    if r.pos[3] != 1.5 {
+        return false;
+    }
+    if r.pos[7] != -2.25 {
+        return false;
+    }
+    if r.nrm.len() != 9 {
+        return false;
+    }
+    true
+}
+
+fn check_ascii_truncated_is_err() -> bool {
+    if !stl_read(b"solid t\n facet normal 0 0 1\n outer loop\n").is_err() {
+        return false;
+    }
+    true
+}
+
+fn check_ascii_error_has_line() -> bool {
+    let s = b"solid t\n facet normal 0 0 1\n  outer loop\n   vertex 0 zero 0\n   vertex 1 0 0\n   vertex 0 1 0\n  endloop\n endfacet\nendsolid t\n";
+    let e = match stl_read(s) {
+        Ok(_) => return false,
+        Err(e) => e,
+    };
+    e.msg == String::from("stl_read: line 4: bad number")
+}
+
+fn check_count_mismatch_is_err() -> bool {
+    let mut b = match stl_write(&quad()) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    b[80] = 3;
+    if !stl_read(&b).is_err() {
+        return false;
+    }
+    true
+}
+
+fn check_garbage_is_err() -> bool {
+    if !stl_read(&[]).is_err() {
+        return false;
+    }
+    if !stl_read(&[1, 2, 3]).is_err() {
+        return false;
+    }
+    if !stl_read(&[255; 200]).is_err() {
+        return false;
+    }
+    true
+}
+
+fn check_zero_triangles_roundtrip() -> bool {
+    let m = Mesh { pos: Vec::new(), nrm: Vec::new(), uv: Vec::new(), idx: Vec::new() };
+    let b = match stl_write(&m) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if b.len() != 84 {
+        return false;
+    }
+    let r = match stl_read(&b) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if !r.idx.is_empty() {
+        return false;
+    }
+    if !r.pos.is_empty() {
+        return false;
+    }
+    true
+}
+
+fn main() -> u8 {
+    if !check_binary_roundtrip_keeps_triangles() {
+        return 1;
+    }
+    if !check_ascii_one_facet() {
+        return 2;
+    }
+    if !check_ascii_truncated_is_err() {
+        return 3;
+    }
+    if !check_count_mismatch_is_err() {
+        return 4;
+    }
+    if !check_garbage_is_err() {
+        return 5;
+    }
+    if !check_zero_triangles_roundtrip() {
+        return 6;
+    }
+    if !check_ascii_error_has_line() {
+        return 7;
+    }
+    0
+}

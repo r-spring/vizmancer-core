@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! RIFF/WAVE decode (PCM 8/16/24/32, float32, extensible) and float32 encode.
+
+use crate::fail::{fail, Fail};
+
+/// Decoded audio: `pcm` is interleaved, nominal range [-1, 1].
+pub struct Wav {
+    pub rate: u32,
+    pub ch: u32,
+    pub pcm: Vec<f32>,
+}
+
+const TAG_PCM: u16 = 1;
+const TAG_FLOAT: u16 = 3;
+const TAG_EXTENSIBLE: u16 = 0xFFFE;
+/// Bytes 2..16 of the sub-format GUID XXXXXXXX-0000-0010-8000-00AA00389B71.
+const GUID_TAIL: [u8; 14] = [0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71];
+/// Most channels whose float32 block_align fits in 16 bits.
+const MAX_CH_OUT: u32 = 16383;
+/// RIFF size of a written file, not counting the sample bytes.
+const RIFF_OVERHEAD: usize = 50;
+
+struct Fmt {
+    float: bool,
+    ch: u16,
+    rate: u32,
+    width: usize,
+}
+
+fn le16(b: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([b[at], b[at + 1]])
+}
+
+fn le32(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+fn parse_fmt(b: &[u8]) -> Result<Fmt, Fail> {
+    if b.len() < 16 {
+        return Err(fail(22, "wav: short fmt chunk"));
+    }
+    let mut tag = le16(b, 0);
+    let ch = le16(b, 2);
+    let rate = le32(b, 4);
+    let align = le16(b, 12);
+    let bits = le16(b, 14);
+    if tag == TAG_EXTENSIBLE {
+        if b.len() < 40 || le16(b, 16) < 22 {
+            return Err(fail(22, "wav: short extensible fmt chunk"));
+        }
+        let mut i = 0;
+        while i < 14 {
+            if b[26 + i] != GUID_TAIL[i] {
+                return Err(fail(95, "wav: unknown sub-format"));
+            }
+            i += 1;
+        }
+        tag = le16(b, 24);
+    }
+    let float = tag == TAG_FLOAT;
+    let known = if float {
+        bits == 32
+    } else {
+        tag == TAG_PCM && (bits == 8 || bits == 16 || bits == 24 || bits == 32)
+    };
+    if !known {
+        return Err(fail(95, "wav: unsupported sample format"));
+    }
+    if ch == 0 || rate == 0 {
+        return Err(fail(22, "wav: zero channels or rate"));
+    }
+    let width = (bits / 8) as usize;
+    if align as usize != ch as usize * width {
+        return Err(fail(22, "wav: inconsistent block_align"));
+    }
+    Ok(Fmt { float, ch, rate, width })
+}
+
+/// Sample starting at `at`; the caller keeps `at + width <= d.len()`.
+/// Integers are placed in the top bits of an i32, so all scale by 2^-31.
+fn sample(d: &[u8], at: usize, width: usize, float: bool) -> f32 {
+    if float {
+        return f32::from_bits(le32(d, at));
+    }
+    if width == 1 {
+        return (d[at] as f32 - 128.0) / 128.0;
+    }
+    let word = if width == 2 {
+        i32::from_le_bytes([0, 0, d[at], d[at + 1]])
+    } else if width == 3 {
+        i32::from_le_bytes([0, d[at], d[at + 1], d[at + 2]])
+    } else {
+        i32::from_le_bytes([d[at], d[at + 1], d[at + 2], d[at + 3]])
+    };
+    word as f32 / 2147483648.0
+}
+
+/// Decodes a WAVE file. Chunks may come in any order; the first `fmt ` and
+/// `data` win. A chunk that runs past the end is cut there, and a trailing
+/// partial frame is dropped. The RIFF size field is ignored.
+/// Errors: 22 malformed, 95 unsupported format.
+pub fn wav_read(b: &[u8]) -> Result<Wav, Fail> {
+    if b.len() < 12 || le32(b, 0) != u32::from_le_bytes(*b"RIFF") || le32(b, 8) != u32::from_le_bytes(*b"WAVE") {
+        return Err(fail(22, "wav: not a RIFF/WAVE file"));
+    }
+    let mut fmt: Option<&[u8]> = None;
+    let mut data: Option<&[u8]> = None;
+    let mut pos: usize = 12;
+    while b.len() - pos >= 8 {
+        let id = le32(b, pos);
+        let size = le32(b, pos + 4) as usize;
+        let start = pos + 8;
+        let avail = b.len() - start;
+        let take = if size < avail { size } else { avail };
+        if id == u32::from_le_bytes(*b"fmt ") && fmt.is_none() {
+            fmt = b.get(start..start + take);
+        } else if id == u32::from_le_bytes(*b"data") && data.is_none() {
+            data = b.get(start..start + take);
+        }
+        if size >= avail || (fmt.is_some() && data.is_some()) {
+            break;
+        }
+        // size < avail, so this stays within b.len()
+        pos = start + size + size % 2;
+    }
+    let f = match fmt {
+        Some(body) => parse_fmt(body)?,
+        None => return Err(fail(22, "wav: no fmt chunk")),
+    };
+    let d = match data {
+        Some(body) => body,
+        None => return Err(fail(22, "wav: no data chunk")),
+    };
+    let ch = f.ch as usize;
+    let frames = d.len() / (ch * f.width);
+    let n = frames * ch;
+    let mut pcm: Vec<f32> = Vec::with_capacity(n);
+    let mut i: usize = 0;
+    while i < n {
+        pcm.push(sample(d, i * f.width, f.width, f.float));
+        i += 1;
+    }
+    Ok(Wav { rate: f.rate, ch: f.ch as u32, pcm })
+}
+
+fn put(out: &mut Vec<u8>, b: &[u8]) {
+    let mut i: usize = 0;
+    while i < b.len() {
+        out.push(b[i]);
+        i += 1;
+    }
+}
+
+/// Encodes as IEEE float32 (tag 3, 18-byte fmt, fact, data). Never panics:
+/// - `ch == 0` or `ch > 16383` (block_align overflows): returns an empty Vec,
+///   which `wav_read` rejects;
+/// - a trailing partial frame in `pcm` is dropped;
+/// - samples past the 4 GiB RIFF limit are dropped, in whole frames;
+/// - `rate` is written as is (0 gives a file that `wav_read` rejects), and the
+///   byte rate saturates.
+pub fn wav_write(w: &Wav) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if w.ch == 0 || w.ch > MAX_CH_OUT {
+        return out;
+    }
+    let ch = w.ch as usize;
+    let align = ch * 4;
+    let limit = (u32::MAX as usize - RIFF_OVERHEAD) / align;
+    let have = w.pcm.len() / ch;
+    let frames = if have < limit { have } else { limit };
+    let size = frames * align;
+    put(&mut out, b"RIFF");
+    put(&mut out, &((RIFF_OVERHEAD + size) as u32).to_le_bytes());
+    put(&mut out, b"WAVEfmt ");
+    put(&mut out, &18u32.to_le_bytes());
+    put(&mut out, &TAG_FLOAT.to_le_bytes());
+    put(&mut out, &(w.ch as u16).to_le_bytes());
+    put(&mut out, &w.rate.to_le_bytes());
+    put(&mut out, &w.rate.saturating_mul(align as u32).to_le_bytes());
+    put(&mut out, &(align as u16).to_le_bytes());
+    put(&mut out, &32u16.to_le_bytes());
+    put(&mut out, &0u16.to_le_bytes());
+    put(&mut out, b"fact");
+    put(&mut out, &4u32.to_le_bytes());
+    put(&mut out, &(frames as u32).to_le_bytes());
+    put(&mut out, b"data");
+    put(&mut out, &(size as u32).to_le_bytes());
+    let n = frames * ch;
+    let mut i: usize = 0;
+    while i < n {
+        put(&mut out, &w.pcm[i].to_bits().to_le_bytes());
+        i += 1;
+    }
+    out
+}

@@ -1,0 +1,19 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.compare.crate.given use all-img8-given, all-img8_diff-given, all-pcm-given, all-pcm_diff-given
+from RattleGenerated.Prelude use length, ◌*◌, ◌/◌, ◌≡◌, ◌≤◌
+
+-- At most one bad sample for each index passed.
+abbrev pub all-img8 {𝓁} : all-img8-given {𝓁, _}
+all-img8 = record { loop-i = λ now. now.bad ≤ now.i; }
+
+-- Four bytes are pushed at the last byte of each pixel.
+abbrev pub all-img8_diff {𝓁} : all-img8_diff-given {𝓁, _}
+all-img8_diff = record { loop-i = λ now. length now.out ≡ now.i / 4 * 4; }
+
+abbrev pub all-pcm {𝓁} : all-pcm-given {𝓁, _}
+all-pcm = record { loop-i = λ now. now.bad ≤ now.i; }
+
+abbrev pub all-pcm_diff {𝓁} : all-pcm_diff-given {𝓁, _}
+all-pcm_diff = record { loop-i = λ now. length now.out ≡ now.i; }

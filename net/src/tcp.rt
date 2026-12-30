@@ -1,0 +1,253 @@
+// Source: own design over rattle std::net.
+// Non-blocking TCP with a bounded queue each way.
+// Contract: a full receive queue stops socket reads (TCP flow control applies; nothing is lost);
+// `send` is all-or-nothing; queued bytes are written in order.
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::time::Duration;
+
+use crate::queue::ByteQueue;
+use crate::{fail, Fail, SocketAddr};
+
+const CHUNK: usize = 4096; // bytes per socket read
+
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub recv: usize, // receive queue cap, bytes, > 0
+    pub send: usize, // send queue cap, bytes, > 0
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Open,
+    PeerClosed, // peer's EOF seen; received() may still hold data; send still allowed
+    Closed, // both directions done, or failed; received() may still hold data
+}
+
+fn check(lim: Limits) -> Result<(), Fail> {
+    if lim.recv == 0 || lim.send == 0 {
+        return Err(fail(crate::E_ARG, "zero limit"));
+    }
+    Ok(())
+}
+
+pub struct Listener {
+    sock: TcpListener,
+}
+
+impl Listener {
+    /// Bound, listening, non-blocking. Port 0 = OS picks.
+    #[unconfined]
+    pub fn bind(addr: SocketAddr) -> Result<Listener, Fail> {
+        let sock = match TcpListener::bind(addr) {
+            Ok(sock) => sock,
+            Err(_) => return Err(fail(crate::E_IO, "bind failed")),
+        };
+        match sock.set_nonblocking(true) {
+            Ok(()) => Ok(Listener { sock }),
+            Err(_) => Err(fail(crate::E_IO, "set nonblocking failed")),
+        }
+    }
+
+    #[unconfined]
+    pub fn local_addr(&self) -> Result<SocketAddr, Fail> {
+        match self.sock.local_addr() {
+            Ok(addr) => Ok(addr),
+            Err(_) => Err(fail(crate::E_IO, "local address failed")),
+        }
+    }
+
+    /// Ok(None) if no connection waits. E_ARG if a limit is 0.
+    #[unconfined]
+    pub fn accept(&self, lim: Limits) -> Result<Option<Conn>, Fail> {
+        check(lim)?;
+        let sock = match self.sock.accept() {
+            Ok((sock, _)) => sock,
+            Err(e) => match e.kind() {
+                // A connection reset while queued is not the listener's failure.
+                ErrorKind::WouldBlock | ErrorKind::ConnectionAborted => return Ok(None),
+                _ => return Err(fail(crate::E_IO, "accept failed")),
+            },
+        };
+        Ok(Some(Conn::wrap(sock, lim)?))
+    }
+}
+
+pub struct Conn {
+    sock: TcpStream,
+    rx: ByteQueue,
+    tx: ByteQueue,
+    state: State,
+    closing: bool, // close() called
+    shut: bool, // write side shut down
+    failed: bool, // socket error seen; send queue dropped
+}
+
+impl Conn {
+    /// BLOCKS up to timeout_ms (> 0, else E_ARG); E_TIMEOUT / E_IO.
+    #[unconfined]
+    pub fn connect(addr: SocketAddr, timeout_ms: u64, lim: Limits) -> Result<Conn, Fail> {
+        check(lim)?;
+        if timeout_ms == 0 {
+            return Err(fail(crate::E_ARG, "zero timeout"));
+        }
+        let timeout = Duration::from_millis(timeout_ms);
+        let sock = match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(sock) => sock,
+            Err(e) => match e.kind() {
+                ErrorKind::TimedOut => return Err(fail(crate::E_TIMEOUT, "connect timed out")),
+                _ => return Err(fail(crate::E_IO, "connect failed")),
+            },
+        };
+        Conn::wrap(sock, lim)
+    }
+
+    /// Pump: writes queued bytes and reads into free receive space until the socket would block.
+    /// Work is bounded by the caps. Peer EOF -> PeerClosed. E_IO on socket error: failed() turns true and the send
+    /// queue is dropped. A read error -> Closed. After a write error later polls still read, and Closed follows EOF.
+    #[unconfined]
+    pub fn poll(&mut self) -> Result<(), Fail> {
+        if self.state == State::Closed {
+            return Ok(());
+        }
+        // Read before write, so data that arrived ahead of a reset is kept.
+        self.fill()?;
+        if self.failed {
+            if self.state == State::PeerClosed {
+                self.state = State::Closed;
+            }
+            return Ok(());
+        }
+        self.flush()?;
+        if self.closing && !self.shut && self.tx.is_empty() {
+            match self.sock.shutdown(Shutdown::Write) {
+                Ok(()) => self.shut = true,
+                Err(_) => return Err(self.broken("shutdown failed")),
+            }
+        }
+        if self.shut && self.state == State::PeerClosed {
+            self.state = State::Closed;
+        }
+        Ok(())
+    }
+
+    /// Queues all of `data` or nothing. E_FULL if data.len() > space(); E_CLOSED after close(), failure or Closed.
+    pub fn send(&mut self, data: &[u8]) -> Result<(), Fail> {
+        if self.closing || self.failed || self.state == State::Closed {
+            return Err(fail(crate::E_CLOSED, "connection closed"));
+        }
+        if data.len() > self.tx.space() {
+            return Err(fail(crate::E_FULL, "send queue full"));
+        }
+        self.tx.push(data);
+        Ok(())
+    }
+
+    /// Free bytes in the send queue.
+    pub fn space(&self) -> usize {
+        self.tx.space()
+    }
+
+    /// Bytes queued and not yet handed to the OS.
+    pub fn pending(&self) -> usize {
+        self.tx.len()
+    }
+
+    /// Received, unconsumed bytes, oldest first.
+    pub fn received(&self) -> &[u8] {
+        self.rx.peek()
+    }
+
+    /// True if the receive queue is at its cap.
+    pub fn recv_full(&self) -> bool {
+        self.rx.space() == 0
+    }
+
+    pub fn consume(&mut self, n: usize) {
+        self.rx.consume(n)
+    }
+
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    /// A socket error was seen: received data may be truncated.
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
+    /// No further send. Later polls flush the queue, then shut the write side.
+    /// Closed once shut and the peer's EOF is seen. Idempotent.
+    pub fn close(&mut self) {
+        self.closing = true;
+    }
+
+    #[unconfined]
+    fn wrap(sock: TcpStream, lim: Limits) -> Result<Conn, Fail> {
+        match sock.set_nonblocking(true) {
+            Ok(()) => Ok(Conn {
+                sock,
+                rx: ByteQueue::new(lim.recv),
+                tx: ByteQueue::new(lim.send),
+                state: State::Open,
+                closing: false,
+                shut: false,
+                failed: false,
+            }),
+            Err(_) => Err(fail(crate::E_IO, "set nonblocking failed")),
+        }
+    }
+
+    // Marks the connection failed and drops the send queue.
+    fn broken(&mut self, msg: &str) -> Fail {
+        self.failed = true;
+        let unsent = self.tx.len();
+        self.tx.consume(unsent);
+        fail(crate::E_IO, msg)
+    }
+
+    // Reads until EOF, would-block or a full receive queue.
+    #[unconfined]
+    fn fill(&mut self) -> Result<(), Fail> {
+        let mut chunk = [0u8; CHUNK];
+        while self.state == State::Open && self.rx.space() > 0 {
+            let mut want = self.rx.space();
+            if want > CHUNK {
+                want = CHUNK;
+            }
+            match self.sock.read(&mut chunk[..want]) {
+                Ok(0) => self.state = State::PeerClosed,
+                Ok(n) => {
+                    self.rx.push(&chunk[..n]);
+                }
+                Err(e) => match e.kind() {
+                    ErrorKind::WouldBlock => break,
+                    ErrorKind::Interrupted => {}
+                    _ => {
+                        self.state = State::Closed;
+                        return Err(self.broken("read failed"));
+                    }
+                },
+            }
+        }
+        Ok(())
+    }
+
+    // Writes until would-block or an empty send queue.
+    #[unconfined]
+    fn flush(&mut self) -> Result<(), Fail> {
+        while !self.tx.is_empty() {
+            match self.sock.write(self.tx.peek()) {
+                Ok(0) => break,
+                Ok(n) => self.tx.consume(n),
+                Err(e) => match e.kind() {
+                    ErrorKind::WouldBlock => break,
+                    ErrorKind::Interrupted => {}
+                    _ => return Err(self.broken("write failed")),
+                },
+            }
+        }
+        Ok(())
+    }
+}

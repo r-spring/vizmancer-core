@@ -1,0 +1,49 @@
+//! The $DISPLAY string. Source: X11 protocol, connection setup; only the local unix socket forms are accepted.
+
+#![dialect(Rust)]
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Display {
+    pub(crate) number: u32,
+    pub(crate) screen: u32,
+}
+
+/// Plain digits only: no sign, no spaces, no overflow.
+fn decimal(text: &[u8]) -> Option<u32> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut value: u32 = 0;
+    for &byte in text {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(u32::from(byte.wrapping_sub(b'0')))?;
+    }
+    Some(value)
+}
+
+fn position(text: &[u8], wanted: u8) -> Option<usize> {
+    for at in 0..text.len() {
+        if text.get(at) == Some(&wanted) {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// `[host]:number[.screen]`. A remote host gives `None`, since there is no TCP transport.
+pub(crate) fn parse_display(text: &str) -> Option<Display> {
+    let bytes = text.as_bytes();
+    let colon = position(bytes, b':')?;
+    let host = bytes.get(..colon)?;
+    if !host.is_empty() && host != b"unix".as_slice() {
+        return None;
+    }
+    let rest = bytes.get(colon.saturating_add(1)..)?;
+    let (number, screen) = match position(rest, b'.') {
+        Some(dot) => (decimal(rest.get(..dot)?)?, decimal(rest.get(dot.saturating_add(1)..)?)?),
+        None => (decimal(rest)?, 0),
+    };
+    Some(Display { number, screen })
+}

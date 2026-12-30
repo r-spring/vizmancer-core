@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+
+// skin/animation/morph/sparse asset loads; every truncation and single-byte damage returns (no abort). Exit 0 = pass.
+fn add(out: &mut Vec<u8>, s: &[u8]) {
+    for &x in s { out.push(x); }
+}
+
+fn le32(out: &mut Vec<u8>, x: usize) {
+    out.push((x % 256) as u8);
+    out.push((x / 256 % 256) as u8);
+    out.push((x / 65536 % 256) as u8);
+    out.push((x / 16777216 % 256) as u8);
+}
+
+// f32 0.0 / 1.0 little-endian
+fn f(out: &mut Vec<u8>, one: bool) {
+    if one { add(out, &[0, 0, 128, 63]); } else { add(out, &[0, 0, 0, 0]); }
+}
+
+fn bin() -> Vec<u8> {
+    let mut o: Vec<u8> = Vec::new();
+    for k in 0..9 { f(&mut o, k == 3 || k == 7); }                 // 0: positions
+    add(&mut o, &[0, 0, 1, 0, 2, 0, 0, 0]);                        // 36: indices + pad
+    for _k in 0..12 { o.push(0); }                                 // 44: joints
+    for k in 0..12 { f(&mut o, k % 4 == 0); }                      // 56: weights
+    f(&mut o, false); f(&mut o, true);                             // 104: times
+    for k in 0..6 { f(&mut o, k == 3); }                           // 112: translations
+    o
+}
+
+const JSON: &[u8] = br#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":136}],
+"bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":6},{"buffer":0,"byteOffset":44,"byteLength":12},
+{"buffer":0,"byteOffset":56,"byteLength":48},{"buffer":0,"byteOffset":104,"byteLength":8},{"buffer":0,"byteOffset":112,"byteLength":24}],
+"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"},
+{"bufferView":2,"componentType":5121,"count":3,"type":"VEC4"},
+{"bufferView":3,"componentType":5126,"count":3,"type":"VEC4"},
+{"bufferView":4,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},
+{"bufferView":5,"componentType":5126,"count":2,"type":"VEC3"},
+{"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,0,0],"sparse":{"count":1,"indices":{"bufferView":1,"byteOffset":2,"componentType":5123},"values":{"bufferView":5,"byteOffset":12}}},
+{"bufferView":4,"componentType":5126,"count":2,"type":"SCALAR"}],
+"meshes":[{"primitives":[{"attributes":{"POSITION":0,"JOINTS_0":2,"WEIGHTS_0":3},"indices":1,"targets":[{"POSITION":6}]}]}],
+"nodes":[{"mesh":0,"skin":0},{"name":"joint"}],"skins":[{"joints":[1]}],"scenes":[{"nodes":[0,1]}],
+"animations":[{"samplers":[{"input":4,"output":5},{"input":4,"output":7}],
+"channels":[{"sampler":0,"target":{"node":1,"path":"translation"}},{"sampler":1,"target":{"node":0,"path":"weights"}}]}]}"#;
+
+fn glb(json: &[u8], bin: &[u8]) -> Vec<u8> {
+    let mut js: Vec<u8> = Vec::new();
+    add(&mut js, json);
+    while js.len() % 4 != 0 { js.push(b' '); }
+    let mut bn: Vec<u8> = Vec::new();
+    add(&mut bn, bin);
+    while bn.len() % 4 != 0 { bn.push(0); }
+    let mut out: Vec<u8> = Vec::new();
+    add(&mut out, b"glTF");
+    le32(&mut out, 2);
+    le32(&mut out, 28 + js.len() + bn.len());
+    le32(&mut out, js.len());
+    add(&mut out, b"JSON");
+    add(&mut out, &js);
+    le32(&mut out, bn.len());
+    add(&mut out, b"BIN\0");
+    add(&mut out, &bn);
+    out
+}
+
+fn feed(b: &[u8]) {
+    let none: Vec<Vec<u8>> = Vec::new();
+    let _u = gltf::uris(b);
+    let _g = gltf::load(b, &none);
+}
+
+fn main() -> u8 {
+    let none: Vec<Vec<u8>> = Vec::new();
+    let b = glb(JSON, &bin());
+    match gltf::load(&b, &none) {
+        Ok(g) => {
+            if g.meshes.len() != 1 || g.skins.len() != 1 || g.animations.len() != 1 { return 1; }
+            let p = &g.meshes[0].prims[0];
+            if p.joints.len() != 12 || p.weights.len() != 12 || p.targets.len() != 1 { return 2; }
+            if p.targets[0].pos.len() != 9 || p.targets[0].pos[3] != 1.0 || p.targets[0].pos[0] != 0.0 { return 3; }
+            if g.skins[0].inverse_bind.len() != 16 { return 4; }
+            let a = &g.animations[0];
+            if a.channels.len() != 2 || a.channels[0].values.len() != 6 || a.channels[1].values.len() != 2 { return 5; }
+        }
+        Err(f) => return 100 + f.code as u8,
+    }
+    let mut work: Vec<u8> = Vec::new();
+    for &x in &b { work.push(x); }
+    let subs: [u8; 6] = [0, 255, b'9', b'-', b'[', b'"'];
+    for i in 0..b.len() {
+        let old = work[i];
+        for k in 0..6 {
+            work[i] = subs[k];
+            feed(&work);
+        }
+        work[i] = old;
+    }
+    while !work.is_empty() {
+        work.pop();
+        feed(&work);
+    }
+    let mut j: Vec<u8> = Vec::new();
+    add(&mut j, JSON);
+    while !j.is_empty() {
+        feed(&j);
+        j.pop();
+    }
+    0
+}

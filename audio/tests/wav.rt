@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+//! wav_read / wav_write checks.
+
+use audio::{wav_read, wav_write, Wav};
+
+/// Bit-for-bit equality of samples.
+fn same(a: &[f32], b: &[f32]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i].to_bits() != b[i].to_bits() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn put(out: &mut Vec<u8>, b: &[u8]) {
+    let mut i = 0;
+    while i < b.len() {
+        out.push(b[i]);
+        i += 1;
+    }
+}
+
+/// Appends a chunk, with its pad byte if the size is odd.
+fn chunk(out: &mut Vec<u8>, id: &[u8], body: &[u8]) {
+    put(out, id);
+    put(out, &(body.len() as u32).to_le_bytes());
+    put(out, body);
+    if body.len() % 2 == 1 {
+        out.push(0);
+    }
+}
+
+fn riff() -> Vec<u8> {
+    let mut out = Vec::new();
+    put(&mut out, b"RIFF\0\0\0\0WAVE");
+    out
+}
+
+fn fmt_body(tag: u16, ch: u16, rate: u32, align: u16, bits: u16) -> Vec<u8> {
+    let mut f = Vec::new();
+    put(&mut f, &tag.to_le_bytes());
+    put(&mut f, &ch.to_le_bytes());
+    put(&mut f, &rate.to_le_bytes());
+    put(&mut f, &rate.wrapping_mul(align as u32).to_le_bytes());
+    put(&mut f, &align.to_le_bytes());
+    put(&mut f, &bits.to_le_bytes());
+    f
+}
+
+fn ext_body(sub: u16, ch: u16, bits: u16) -> Vec<u8> {
+    let mut f = fmt_body(0xFFFE, ch, 48000, ch * (bits / 8), bits);
+    put(&mut f, &22u16.to_le_bytes());
+    put(&mut f, &bits.to_le_bytes());
+    put(&mut f, &0u32.to_le_bytes());
+    put(&mut f, &sub.to_le_bytes());
+    put(&mut f, &[0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71]);
+    f
+}
+
+fn file(fmt: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = riff();
+    chunk(&mut out, b"fmt ", fmt);
+    chunk(&mut out, b"data", data);
+    out
+}
+
+fn decodes(b: &[u8], ch: u32, rate: u32, pcm: &[f32]) -> bool {
+    match wav_read(b) {
+        Ok(w) => w.ch == ch && w.rate == rate && same(&w.pcm, pcm),
+        Err(_) => false,
+    }
+}
+
+fn fails(b: &[u8], code: i32) -> bool {
+    match wav_read(b) {
+        Ok(_) => false,
+        Err(e) => e.code == code,
+    }
+}
+
+fn round_trip() -> bool {
+    let bits: [u32; 10] = [
+        0, 0x80000000, 0x3f800000, 0xbf800000, 0x7f800000, 0xff800000, 0x7fc00000, 1, 0x7f7fffff, 0x3eaaaaab,
+    ];
+    let mut pcm = Vec::new();
+    let mut i = 0;
+    while i < 10 {
+        pcm.push(f32::from_bits(bits[i]));
+        i += 1;
+    }
+    let w = Wav { rate: 44100, ch: 2, pcm };
+    decodes(&wav_write(&w), 2, 44100, &w.pcm)
+}
+
+fn round_trip_empty() -> bool {
+    let w = Wav { rate: 8000, ch: 1, pcm: Vec::new() };
+    let b = wav_write(&w);
+    b.len() == 58 && decodes(&b, 1, 8000, &[])
+}
+
+fn written_bytes() -> bool {
+    let w = Wav { rate: 2, ch: 1, pcm: vec![1.0] };
+    let got = wav_write(&w);
+    let want: &[u8] = b"RIFF\x36\0\0\0WAVEfmt \x12\0\0\0\x03\0\x01\0\x02\0\0\0\x08\0\0\0\x04\0\x20\0\0\0fact\x04\0\0\0\x01\0\0\0data\x04\0\0\0\0\0\x80\x3f";
+    if got.len() != want.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < want.len() {
+        if got[i] != want[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn write_bad_input() -> bool {
+    let zero = Wav { rate: 8000, ch: 0, pcm: vec![0.5] };
+    let wide = Wav { rate: 8000, ch: 16384, pcm: Vec::new() };
+    let odd = Wav { rate: 8000, ch: 2, pcm: vec![0.5, -0.5, 0.25] };
+    let fast = Wav { rate: 4294967295, ch: 2, pcm: Vec::new() };
+    wav_write(&zero).len() == 0
+        && wav_write(&wide).len() == 0
+        && decodes(&wav_write(&odd), 2, 8000, &[0.5, -0.5])
+        && decodes(&wav_write(&fast), 2, 4294967295, &[])
+}
+
+fn pcm8() -> bool {
+    let b = file(&fmt_body(1, 1, 8000, 1, 8), &[0, 128, 255, 192]);
+    decodes(&b, 1, 8000, &[-1.0, 0.0, 0.9921875, 0.5])
+}
+
+fn pcm16() -> bool {
+    let b = file(&fmt_body(1, 2, 8000, 4, 16), &[0, 0x80, 0xff, 0x7f, 0, 0x40, 0xff, 0xff]);
+    decodes(&b, 2, 8000, &[-1.0, 32767.0 / 32768.0, 0.5, -1.0 / 32768.0])
+}
+
+fn pcm24() -> bool {
+    let d: &[u8] = &[0, 0, 0x80, 0xff, 0xff, 0x7f, 0, 0, 0x40, 0xff, 0xff, 0xff];
+    let b = file(&fmt_body(1, 1, 8000, 3, 24), d);
+    decodes(&b, 1, 8000, &[-1.0, 8388607.0 / 8388608.0, 0.5, -1.0 / 8388608.0])
+}
+
+fn pcm32() -> bool {
+    let d: &[u8] = &[0, 0, 0, 0x80, 0, 0, 0, 0x40, 0, 0, 0, 0xc0, 0xff, 0xff, 0xff, 0x7f, 0, 0, 0, 0];
+    let b = file(&fmt_body(1, 1, 8000, 4, 32), d);
+    decodes(&b, 1, 8000, &[-1.0, 0.5, -0.5, 1.0, 0.0])
+}
+
+fn float32() -> bool {
+    let b = file(&fmt_body(3, 1, 8000, 4, 32), &[0, 0, 0xc0, 0x3f, 0, 0, 0, 0xc0]);
+    decodes(&b, 1, 8000, &[1.5, -2.0])
+}
+
+fn extensible() -> bool {
+    let a = file(&ext_body(1, 2, 24), &[0, 0, 0x40, 0, 0, 0xc0]);
+    let f = file(&ext_body(3, 1, 32), &[0, 0, 0xc0, 0x3f]);
+    let mut bad = ext_body(1, 1, 16);
+    bad[39] = 0;
+    let other = ext_body(2, 1, 16);
+    let mut short = ext_body(1, 1, 16);
+    short[16] = 0;
+    decodes(&a, 2, 48000, &[0.5, -0.5])
+        && decodes(&f, 1, 48000, &[1.5])
+        && fails(&file(&bad, &[0, 0]), 95)
+        && fails(&file(&other, &[0, 0]), 95)
+        && fails(&file(&short, &[0, 0]), 22)
+        && fails(&file(&fmt_body(0xFFFE, 1, 8000, 2, 16), &[0, 0]), 22)
+}
+
+fn odd_chunks_and_order() -> bool {
+    let mut a = riff();
+    chunk(&mut a, b"JUNK", &[1, 2, 3]);
+    chunk(&mut a, b"fmt ", &fmt_body(1, 1, 8000, 1, 8));
+    chunk(&mut a, b"odd ", &[9]);
+    chunk(&mut a, b"data", &[192, 64, 128]);
+    let mut r = riff();
+    chunk(&mut r, b"data", &[192, 64, 128]);
+    chunk(&mut r, b"LIST", &[7; 5]);
+    chunk(&mut r, b"fmt ", &fmt_body(1, 1, 8000, 1, 8));
+    decodes(&a, 1, 8000, &[0.5, -0.5, 0.0]) && decodes(&r, 1, 8000, &[0.5, -0.5, 0.0])
+}
+
+fn oversize_data() -> bool {
+    let mut a = file(&fmt_body(1, 1, 8000, 2, 16), &[0, 0x40, 0, 0xc0, 0x11, 0]);
+    // data size field at 40; make it claim 4 GiB - 1, then drop 1 byte
+    a[40] = 0xff;
+    a[41] = 0xff;
+    a[42] = 0xff;
+    a[43] = 0xff;
+    a.pop();
+    decodes(&a, 1, 8000, &[0.5, -0.5])
+}
+
+fn every_prefix() -> bool {
+    let mut a = riff();
+    chunk(&mut a, b"fmt ", &ext_body(1, 2, 16));
+    chunk(&mut a, b"JUNK", &[1, 2, 3]);
+    chunk(&mut a, b"data", &[0, 0x40, 0, 0xc0, 0, 0x20, 0, 0xe0]);
+    let all: [f32; 4] = [0.5, -0.5, 0.25, -0.25];
+    let mut n = 0;
+    while n <= a.len() {
+        match wav_read(&a[0..n]) {
+            Ok(w) => {
+                if w.pcm.len() % 2 != 0 || w.pcm.len() > 4 || !same(&w.pcm, &all[0..w.pcm.len()]) {
+                    return false;
+                }
+            }
+            Err(e) => {
+                if e.code != 22 || n == a.len() {
+                    return false;
+                }
+            }
+        }
+        n += 1;
+    }
+    true
+}
+
+/// Any one byte changed must give Ok or Err, never an abort.
+fn every_mutation() -> bool {
+    let mut a = riff();
+    chunk(&mut a, b"fmt ", &ext_body(1, 2, 24));
+    chunk(&mut a, b"JUNK", &[1, 2, 3]);
+    chunk(&mut a, b"data", &[0; 12]);
+    let values: [u8; 6] = [0, 1, 2, 0x7f, 0x80, 0xff];
+    let mut i = 0;
+    while i < a.len() {
+        let keep = a[i];
+        let mut k = 0;
+        while k < 6 {
+            a[i] = values[k];
+            match wav_read(&a) {
+                Ok(w) => {
+                    if w.pcm.len() > a.len() {
+                        return false;
+                    }
+                }
+                Err(e) => {
+                    if e.code != 22 && e.code != 95 {
+                        return false;
+                    }
+                }
+            }
+            k += 1;
+        }
+        a[i] = keep;
+        i += 1;
+    }
+    true
+}
+
+fn malformed() -> bool {
+    let good = fmt_body(1, 1, 8000, 2, 16);
+    let mut no_data = riff();
+    chunk(&mut no_data, b"fmt ", &good);
+    let mut no_fmt = riff();
+    chunk(&mut no_fmt, b"data", &[0, 0]);
+    let mut rifx = file(&good, &[0, 0]);
+    rifx[3] = b'X';
+    let mut avi = file(&good, &[0, 0]);
+    avi[8] = b'X';
+    fails(&[], 22)
+        && fails(b"RIFF", 22)
+        && fails(&rifx, 22)
+        && fails(&avi, 22)
+        && fails(&riff(), 22)
+        && fails(&no_data, 22)
+        && fails(&no_fmt, 22)
+        && fails(&file(&[1, 0, 1, 0], &[0, 0]), 22)
+        && fails(&file(&fmt_body(1, 0, 8000, 0, 16), &[0, 0]), 22)
+        && fails(&file(&fmt_body(1, 1, 0, 2, 16), &[0, 0]), 22)
+        && fails(&file(&fmt_body(1, 1, 8000, 4, 16), &[0, 0]), 22)
+        && fails(&file(&fmt_body(1, 1, 8000, 2, 12), &[0, 0]), 95)
+        && fails(&file(&fmt_body(3, 1, 8000, 8, 64), &[0; 8]), 95)
+        && fails(&file(&fmt_body(2, 1, 8000, 256, 4), &[0; 8]), 95)
+}
+
+fn check(name: &str, ok: bool) -> u8 {
+    if ok {
+        0
+    } else {
+        println!("FAIL {}", name);
+        1
+    }
+}
+
+fn main() -> u8 {
+    let mut bad = 0;
+    bad |= check("round_trip", round_trip());
+    bad |= check("round_trip_empty", round_trip_empty());
+    bad |= check("written_bytes", written_bytes());
+    bad |= check("write_bad_input", write_bad_input());
+    bad |= check("pcm8", pcm8());
+    bad |= check("pcm16", pcm16());
+    bad |= check("pcm24", pcm24());
+    bad |= check("pcm32", pcm32());
+    bad |= check("float32", float32());
+    bad |= check("extensible", extensible());
+    bad |= check("odd_chunks_and_order", odd_chunks_and_order());
+    bad |= check("oversize_data", oversize_data());
+    bad |= check("every_prefix", every_prefix());
+    bad |= check("every_mutation", every_mutation());
+    bad |= check("malformed", malformed());
+    bad
+}

@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![targets("x86_64-linux")]
+// glTF 2.0 reader; no IO: caller supplies external resource bytes. Spec: glTF 2.0.
+// Plain root on purpose: a dialect(Rust) root makes a crate unconfined.
+pub mod err;
+pub mod model;
+pub mod b64;
+pub mod uri;
+pub mod glb;
+pub mod acc;
+pub mod mat;
+mod j;
+mod field;
+mod material;
+mod geom;
+mod load;
+
+pub use err::Fail;
+pub use model::*;
+
+/// External URIs (percent-decoded), buffers in order then images; data: URIs excluded.
+pub fn uris(b: &[u8]) -> Result<Vec<String>, Fail> { load::uris(b) }
+
+/// b = .gltf JSON or .glb; ext[i] = bytes of uris(b)[i]. All indices in the result are in range; node graph is a forest.
+pub fn load(b: &[u8], ext: &[Vec<u8>]) -> Result<Gltf, Fail> { load::load(b, ext) }
+
+/// Column-major local transform: matrix if present, else T*R*S.
+#[never_panics]
+pub fn local_matrix(n: &Node) -> [f32; 16] { mat::local_matrix(n) }

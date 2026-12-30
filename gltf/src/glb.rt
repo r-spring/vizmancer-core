@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+
+use crate::err::{fail, Fail, CONTAINER};
+
+/// (json, bin). Input without "glTF" magic => (b, None). GLB v2: header len <= b.len, JSON chunk first,
+/// optional BIN second, unknown chunks skipped.
+#[never_panics]
+pub fn split<'a>(b: &'a [u8]) -> Result<(&'a [u8], Option<&'a [u8]>), Fail> {
+    let len = b.len();
+    if len < 4 || !(b[0] == b'g' && b[1] == b'l' && b[2] == b'T' && b[3] == b'F') {
+        return Ok((b, None));
+    }
+    if len < 12 {
+        return Err(fail(CONTAINER, "glb: short header"));
+    }
+    if le32(b, 4) != Some(2) {
+        return Err(fail(CONTAINER, "glb: version"));
+    }
+    let total = match le32(b, 8) {
+        Some(t) => t as usize,
+        None => return Err(fail(CONTAINER, "glb: short header")),
+    };
+    if total < 12 || total > len {
+        return Err(fail(CONTAINER, "glb: length"));
+    }
+    let mut json: Option<&'a [u8]> = None;
+    let mut bin: Option<&'a [u8]> = None;
+    let mut off = 12;
+    let mut nth = 0u8; // chunk number, saturates at 2
+    while off < total {
+        if total - off < 8 {
+            return Err(fail(CONTAINER, "glb: short chunk"));
+        }
+        let (clen, kind) = match (le32(b, off), le32(b, off + 4)) {
+            (Some(n), Some(k)) => (n as usize, k),
+            _ => return Err(fail(CONTAINER, "glb: short chunk")),
+        };
+        let start = off + 8;
+        if clen > total - start {
+            return Err(fail(CONTAINER, "glb: chunk length"));
+        }
+        let end = start + clen;
+        if nth == 0 {
+            if kind != 0x4E4F_534A {
+                return Err(fail(CONTAINER, "glb: JSON chunk not first"));
+            }
+            json = Some(&b[start..end]);
+        } else if nth == 1 && kind == 0x004E_4942 {
+            bin = Some(&b[start..end]);
+        }
+        if nth < 2 {
+            nth += 1;
+        }
+        off = end;
+    }
+    match json {
+        Some(j) => Ok((j, bin)),
+        None => Err(fail(CONTAINER, "glb: no JSON chunk")),
+    }
+}
+
+#[never_panics]
+fn le32(b: &[u8], off: usize) -> Option<u32> {
+    if b.len() < 4 || off > b.len() - 4 {
+        return None;
+    }
+    Some(u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]))
+}

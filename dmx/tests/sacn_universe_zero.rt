@@ -1,0 +1,23 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+// sACN: universe 0 is rejected.
+// exit 0 = pass; any other code = the check that failed.
+
+use dmx::*;
+
+fn main() -> u8 {
+    let d = Sacn {
+        cid: [0; 16],
+        name: String::from(""),
+        priority: 100,
+        sequence: 3,
+        options: 0,
+        universe: 0,
+        data: vec![0; 1],
+    };
+    match sacn_encode(&d) {
+        Ok(_) => 1,
+        Err(e) => if e.code == 9 { 0 } else { 2 },
+    }
+}

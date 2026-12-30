@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+
+/// RFC 4648 §4 base64; padding optional at end; any other byte => None.
+#[never_panics]
+pub fn decode(s: &[u8]) -> Option<Vec<u8>>
+    ensures shorter { (v : List ℕ) → result ≡ Some v → length v ≤ length s.now }
+{
+    let mut n = s.len();
+    let mut pad = 0u8;
+    if n > 0 && s[n - 1] == b'=' {
+        n -= 1;
+        pad = 1;
+        if n > 0 && s[n - 1] == b'=' {
+            n -= 1;
+            pad = 2;
+        }
+    }
+    if n % 4 == 1 || (pad != 0 && s.len() % 4 != 0) {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut acc = 0u32; // low bits hold the pending ones
+    let mut bits = 0u8;
+    let mut i = 0;
+    while i < n {
+        let v = match sextet(s[i]) {
+            Some(v) => v,
+            None => return None,
+        };
+        acc = (acc % 64) * 64 + v as u32;
+        if bits == 0 {
+            bits = 6;
+        } else if bits == 6 {
+            out.push((acc / 16) as u8);
+            bits = 4;
+        } else if bits == 4 {
+            out.push((acc / 4) as u8);
+            bits = 2;
+        } else {
+            out.push(acc as u8);
+            bits = 0;
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+#[never_panics]
+fn sextet(c: u8) -> Option<u8> {
+    if c >= b'A' && c <= b'Z' {
+        Some(c - b'A')
+    } else if c >= b'a' && c <= b'z' {
+        Some(c - b'a' + 26)
+    } else if c >= b'0' && c <= b'9' {
+        Some(c - b'0' + 52)
+    } else if c == b'+' {
+        Some(62)
+    } else if c == b'/' {
+        Some(63)
+    } else {
+        None
+    }
+}

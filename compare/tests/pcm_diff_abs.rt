@@ -1,0 +1,19 @@
+#![dialect(Rust)]
+// compare test: pcm_diff_abs. exit 0 = pass, else number of the failed check (100 = unexpected Err).
+
+use compare::{pcm_diff};
+
+fn main() -> u8 {
+    let a = [0.5f32, -0.5, f32::INFINITY];
+    let b = [0.25f32, 0.25, f32::INFINITY];
+    match pcm_diff(&a, &b, 1) {
+        Ok(out) => {
+            if out.len() != 3 { return 1; }
+            if out[0] != 0.25 { return 2; }
+            if out[1] != 0.75 { return 3; }
+            if out[2] != f32::INFINITY { return 4; }
+            0
+        }
+        Err(_) => 100,
+    }
+}

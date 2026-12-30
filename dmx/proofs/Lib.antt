@@ -1,0 +1,157 @@
+-- dmx proofs: rule sets, and the four goals that the tactic leaves.
+-- STATUS: proofs pass (check.sh real steps, rattle 3237c1496).
+
+from RattleGenerated.Prelude use Err, Ok, ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Filling
+pub mod Frames
+pub mod Words
+
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same, take_next, written_next
+from Rattle.dmx.crate.needs use
+    sacn_decode-returns-goal, sacn_encode-prove-6-goal, sacn_encode-prove-7-goal, sacn_round_trip-returns-goal
+from Rattle.dmx.crate.proofs.Filling use fill_full, fill_next, fill_none, fill_length, fill_pad, fill_run
+from Rattle.dmx.crate.proofs.Frames use art_comes_back, framed_length, name_read, name_too_long, named_length, sacn_comes_back
+from Rattle.dmx.crate.proofs.Words use
+    at_shift, high_nibble, join_four, join_high, join_low, low_byte, low_seven, low_twelve, read_at,
+    same_prefix_at, with_nibble
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌*◌, ◌^◌
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.dmx.specs use fill, flen, put16, sacn_framed, sacn_name, sacn_named, sacn_packet, sacn_pid, SacnDecodes, SacnEncodes, SacnValid
+from native.List use drop, length, length-drop, length-take, set, take, elements, length-set, take_of_length-le
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub ruleset words = (join_high, join_low, join_four, low_byte, low_seven, low_twelve, high_nibble, with_nibble)
+pub ruleset lists = (elements, append-nil, append_assoc, at_shift, read_at, same_prefix_at, take_next)
+
+-- By function: the longest prefix wins.
+pub ruleset default_tactic = (with_elements, words, lists, take_of_length-le)
+pub ruleset sacn_encode-default_tactic = (with_elements, words, append-nil, append_assoc, read_at, take_next,
+    take_of_length-le, length-set, fill_none, fill_next, fill_pad, fill_full)
+pub ruleset sacn_decode-default_tactic = (with_elements, lists, take_of_length-le, at_set_same, at_set_other,
+    written_next, name_read, name_too_long)
+pub ruleset artnet_round_trip-default_tactic = (with_elements, art_comes_back)
+pub ruleset sacn_round_trip-default_tactic = (with_elements, sacn_comes_back)
+
+-- ---- sacn_encode: bytes 108..115 and 115..126
+
+pub sacn_encode-prove-6 {𝓁} : sacn_encode-prove-6-goal {𝓁}
+sacn_encode-prove-6 known =
+    let d = known.args.d.now in
+    let short : length d.name ≤ 63 =
+      grind only (known.as_bytes-nb.ensures.same, known.len.ensures.value, known.if-len-gt63.is) in
+    let named : length (sacn_named d) ≡ 108 = named_length d known.ranges.d-cid-length short in
+    let run =
+      fill_run known.total.result (sacn_named d) 108
+        [ d.priority, 0, 0, d.sequence, d.options, d.universe / 256, d.universe % 256 ] (sym named)
+        (omega only known.total.is) in
+    grind_qf only (run, known.prove-5, known.deref_mut-4.ensures.before, known.deref_mut-4.ensures.after,
+      known.end-value, known.put16-3.ensures.value, known.deref_mut-5.ensures.before,
+      known.deref_mut-5.ensures.after, known.end-value-2, known.deref_mut-6.ensures.before,
+      known.deref_mut-6.ensures.after, known.end-value-3, known.put16-4.ensures.value)
+
+pub sacn_encode-prove-7 {𝓁} : sacn_encode-prove-7-goal {𝓁}
+sacn_encode-prove-7 known =
+    let d = known.args.d.now in
+    let short : length d.name ≤ 63 =
+      grind only (known.as_bytes-nb.ensures.same, known.len.ensures.value, known.if-len-gt63.is) in
+    let framed : length (sacn_framed d) ≡ 115 =
+      framed_length d (named_length d known.ranges.d-cid-length short) in
+    let count : known.len-n.result ≡ length d.«data» = known.len-n.ensures.value in
+    let size : length known.borrow-put16-4.new ≡ known.total.result =
+      ap length known.prove-6
+      ∙ fill_length known.total.result (sacn_framed d) (omega only (framed, known.total.is)) in
+    let word : flen (length known.borrow-put16-4.new - 115) ≡ flen (length d.«data» + 11) =
+      omega only (size, known.total.is, count) in
+    let values : (known.len-n.result + 1) % (2 ^ 16) ≡ length d.«data» + 1 =
+      omega only (count, known.if-n-gt512.is) in
+    let n = length d.«data» in
+    let run =
+      fill_run known.total.result (sacn_framed d) 115
+        [
+          flen (n + 11) / 256, flen (n + 11) % 256, 2, 161, 0, 0, 0, 1, (n + 1) / 256, (n + 1) % 256, 0
+        ] (sym framed) (omega only known.total.is) in
+    let one : known.borrow-put_flen-3.new ≡ put16 (fill known.total.result (sacn_framed d)) 115 (flen (n + 11)) =
+      known.put_flen-3.ensures.value ∙ ap₂ (λ v x. put16 v 115 x) known.prove-6 word in
+    let two : known.borrow-deref_mut-7.new ≡ set known.borrow-put_flen-3.new 117 2 =
+      cc only (known.deref_mut-7.ensures.before, known.deref_mut-7.ensures.after, known.end-value-4) in
+    let three : known.borrow-deref_mut-8.new ≡ set known.borrow-deref_mut-7.new 118 161 =
+      cc only (known.deref_mut-8.ensures.before, known.deref_mut-8.ensures.after, known.end-value-5) in
+    let four : known.borrow-put16-7.new ≡ put16 known.borrow-put16-6.new 123 (n + 1) =
+      known.put16-7.ensures.value ∙ ap (put16 known.borrow-put16-6.new 123) values in
+    let five : known.borrow-deref_mut-9.new ≡ set known.borrow-put16-7.new 125 0 =
+      cc only (known.deref_mut-9.ensures.before, known.deref_mut-9.ensures.after, known.end-value-6) in
+    five
+    ∙ ap (λ v. set v 125 0) four
+    ∙ ap (λ v. set (put16 v 123 (n + 1)) 125 0)
+        (known.put16-6.ensures.value
+        ∙ ap (λ v. put16 v 121 1) (known.put16-5.ensures.value
+          ∙ ap (λ v. put16 v 119 0) (three ∙ ap (λ v. set v 118 161) (two ∙ ap (λ v. set v 117 2) one))))
+    ∙ run
+    ∙ ap (fill known.total.result) (sym (append_assoc (sacn_framed d) [ flen (n + 11) / 256, flen (n + 11) % 256 ]
+        [ 2, 161, 0, 0, 0, 1, (n + 1) / 256, (n + 1) % 256, 0 ]))
+
+-- ---- sacn_decode
+
+pub sacn_decode-returns {𝓁} : sacn_decode-returns-goal {𝓁}
+sacn_decode-returns known =
+    let b = known.args.b.now in
+    let size : known.len-total.result ≡ length b = known.len-total.ensures.value in
+    let long : 127 ≤ length b = omega only (size, known.if-total-add.is) in
+    let n_is : known.n.result ≡ length b - 126 = omega only (size, known.n.is) in
+    let pid : take 12 (drop 4 b) ≡ sacn_pid =
+      grind only (known.loop-i.invariant, known.loop-i-test.is) in
+    let copied : known.to_vec.result ≡ drop 44 (take (44 + known.loop-end.end) b) =
+      grind only (with_elements, known.to_vec.ensures.value, known.checked_subslice.ensures.picks) in
+    let name : drop 44 (take (44 + known.loop-end.end) b) ≡ sacn_name b = known.prove-2 in
+    let text : IsUtf8 known.to_vec.result × (known.in-Ok.field-0 ≡ known.to_vec.result) =
+      subst
+        (λ r. elim r [
+          Ok t ↦ IsUtf8 known.to_vec.result × (t ≡ known.to_vec.result)
+          | Err _ ↦ ¬ (IsUtf8 known.to_vec.result)
+        ]) known.in-Ok.is known.from_utf8.ensures.value in
+    let short : length (sacn_name b) ≤ 63 =
+      omega only (ap length name, length-drop 44 (take (44 + known.loop-end.end) b),
+        length-take (44 + known.loop-end.end) b, known.loop-end.invariant.0, known.if-end-eq64.is) in
+    let rest : known.to_vec-2.result ≡ drop 126 b =
+      grind only (with_elements, known.to_vec-2.ensures.value, known.checked_subslice-2.ensures.picks) in
+    ((long, omega only (n_is, known.if-n-gt512.is, long), sym known.be16.ensures.value ∙ known.if-be16-ne16.is,
+        sym known.be16-else-be16-ne16.ensures.value ∙ known.if-be16-ne0.is, pid,
+        (known.flen_ok.ensures.value.0 known.if-not-flen_ok.is).1,
+        sym known.be32.ensures.value ∙ known.if-be32-ne4.is,
+        (known.flen_ok-2.ensures.value.0 known.if-not-flen_ok-2.is).1,
+        sym known.be32-else-not-flen_ok.ensures.value ∙ known.if-be32-ne2.is,
+        (known.flen_ok-3.ensures.value.0 known.if-not-flen_ok-3.is).1,
+        read_at b 117 known.element-b.is ∙ known.if-b-ne2.is,
+        read_at b 118 known.element-b-2.is ∙ known.if-b-ne161.is,
+        sym known.be16-2.ensures.value ∙ known.if-be16-ne0-2.is,
+        sym known.be16-else-be16-ne0.ensures.value ∙ known.if-be16-ne1.is,
+        omega only (known.be16-3.ensures.value, known.if-truncating_cast-add.is, n_is, long),
+        read_at b 125 known.element-b-3.is ∙ known.if-b-ne0.is,
+        (omega only (known.be16-universe.ensures.value, known.if-universe-lt1.is),
+          omega only (known.be16-universe.ensures.value, known.if-universe-gt63999.is)), short,
+        subst IsUtf8 (copied ∙ name) text.0),
+      cc only (known.prove, text.1, copied, name, rest, known.be16-universe.ensures.value,
+        read_at b 108 known.element-b-4.is, read_at b 111 known.element-b-5.is,
+        read_at b 112 known.element-b-6.is))
+
+pub sacn_round_trip-returns {𝓁} : sacn_round_trip-returns-goal {𝓁}
+sacn_round_trip-returns known =
+    let d = known.args.d.now in
+    elim known.match-sacn_encode.branch [
+      inl way ↦
+        let made : SacnValid d × (way.in-Ok.field-0 ≡ sacn_packet d) =
+          subst (SacnEncodes d) way.in-Ok.is known.sacn_encode.ensures.value in
+        let read : SacnDecodes (sacn_packet d) way.sacn_decode.result =
+          subst (λ b. SacnDecodes b way.sacn_decode.result) (way.deref.ensures.value ∙ made.1)
+            way.sacn_decode.ensures.value in
+        way.value-is
+        ∙ sacn_comes_back d way.sacn_decode.result known.requires known.ranges.d-cid-length 
+            known.as_bytes.ensures.is_utf8 read
+      | inr way ↦
+        absurd (subst (SacnEncodes d) way.in-Err.is known.sacn_encode.ensures.value known.requires)
+    ]

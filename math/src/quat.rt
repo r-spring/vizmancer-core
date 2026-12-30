@@ -1,0 +1,198 @@
+//
+// Quaternions, w = scalar part. Textbook Hamilton algebra.
+// Dialect(Rust): f32 may be NaN (INTERFACES.md ##global).
+#![dialect(Rust)]
+
+use crate::mat::M4;
+use crate::vec::V3;
+use crate::Fail;
+
+#[derive(Clone, Copy)]
+pub struct Quat {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub w: f32,
+}
+
+// Above this cosine, slerp uses normalized lerp (sin(theta) too small to divide by).
+const NEARLY_PARALLEL: f32 = 0.9995;
+
+#[total]
+fn zero_axis() -> Fail
+    ensures { result.code ≡ pos 5 }
+{
+    Fail { code: 5, msg: String::from("quat: zero or non-finite axis") }
+}
+
+#[total]
+fn zero_quat() -> Fail
+    ensures { result.code ≡ pos 6 }
+{
+    Fail { code: 6, msg: String::from("quat: zero or non-finite quaternion") }
+}
+
+// Largest magnitude of four numbers; used to scale before squaring (no overflow or underflow).
+#[total]
+fn largest(a: f32, b: f32, c: f32, d: f32) -> f32 {
+    a.abs().max(b.abs()).max(c.abs().max(d.abs()))
+}
+
+#[total]
+fn all_finite(a: f32, b: f32, c: f32, d: f32) -> bool {
+    a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite()
+}
+
+#[total]
+pub fn identity() -> Quat {
+    Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+}
+
+/// Rotation of `rad` radians about `axis` (right-handed). `axis` need not be unit length.
+#[total]
+pub fn from_axis_angle(axis: V3, rad: f32) -> Result<Quat, Fail>
+    ensures code { (e : _) → result ≡ Err e → e.code ≡ pos 5 }
+{
+    let (x, y, z) = (axis.x, axis.y, axis.z);
+    let m = largest(x, y, z, 0.0);
+    if !all_finite(x, y, z, rad) || !(m > 0.0) {
+        return Err(zero_axis());
+    }
+    let (x, y, z) = (x / m, y / m, z / m);
+    let n = (x * x + y * y + z * z).sqrt();
+    let half = rad * 0.5;
+    let s = half.sin() / n;
+    Ok(Quat { x: x * s, y: y * s, z: z * s, w: half.cos() })
+}
+
+impl Quat {
+    /// Hamilton product `self * o`: as rotations, `o` acts first, then `self`.
+    #[total]
+    pub fn mul(self, o: Quat) -> Quat {
+        Quat {
+            x: self.w * o.x + self.x * o.w + self.y * o.z - self.z * o.y,
+            y: self.w * o.y - self.x * o.z + self.y * o.w + self.z * o.x,
+            z: self.w * o.z + self.x * o.y - self.y * o.x + self.z * o.w,
+            w: self.w * o.w - self.x * o.x - self.y * o.y - self.z * o.z,
+        }
+    }
+
+    #[total]
+    pub fn conjugate(self) -> Quat
+        ensures scalar { result.w ≡ self.w }
+    {
+        Quat { x: -self.x, y: -self.y, z: -self.z, w: self.w }
+    }
+
+    #[total]
+    pub fn dot(self, o: Quat) -> f32 {
+        self.x * o.x + self.y * o.y + self.z * o.z + self.w * o.w
+    }
+
+    #[total]
+    pub fn length(self) -> f32 {
+        let m = largest(self.x, self.y, self.z, self.w);
+        if !(m > 0.0) || !m.is_finite() {
+            // zero, infinite, or all NaN; a plain sum keeps NaN and infinity visible
+            return self.dot(self).sqrt();
+        }
+        let q = Quat { x: self.x / m, y: self.y / m, z: self.z / m, w: self.w / m };
+        q.dot(q).sqrt() * m
+    }
+
+    /// Err 6 if zero or non-finite.
+    #[total]
+    pub fn normalize(self) -> Result<Quat, Fail>
+        ensures code { (e : _) → result ≡ Err e → e.code ≡ pos 6 }
+    {
+        let m = largest(self.x, self.y, self.z, self.w);
+        if !all_finite(self.x, self.y, self.z, self.w) || !(m > 0.0) {
+            return Err(zero_quat());
+        }
+        let q = Quat { x: self.x / m, y: self.y / m, z: self.z / m, w: self.w / m };
+        let n = q.dot(q).sqrt();
+        Ok(Quat { x: q.x / n, y: q.y / n, z: q.z / n, w: q.w / n })
+    }
+
+    /// Conjugate over norm squared. Err 6 if zero or non-finite.
+    #[total]
+    pub fn inverse(self) -> Result<Quat, Fail>
+        ensures code { (e : _) → result ≡ Err e → e.code ≡ pos 6 }
+    {
+        let m = largest(self.x, self.y, self.z, self.w);
+        if !all_finite(self.x, self.y, self.z, self.w) || !(m > 0.0) {
+            return Err(zero_quat());
+        }
+        let q = Quat { x: self.x / m, y: self.y / m, z: self.z / m, w: self.w / m };
+        let n2 = q.dot(q);
+        let c = q.conjugate();
+        Ok(Quat { x: c.x / n2 / m, y: c.y / n2 / m, z: c.z / n2 / m, w: c.w / n2 / m })
+    }
+
+    /// `q v q*` for unit `q`, expanded: t = 2 (u x v), v' = v + w t + u x t.
+    #[total]
+    pub fn rotate(self, v: V3) -> V3 {
+        let tx = 2.0 * (self.y * v.z - self.z * v.y);
+        let ty = 2.0 * (self.z * v.x - self.x * v.z);
+        let tz = 2.0 * (self.x * v.y - self.y * v.x);
+        V3 {
+            x: v.x + self.w * tx + (self.y * tz - self.z * ty),
+            y: v.y + self.w * ty + (self.z * tx - self.x * tz),
+            z: v.z + self.w * tz + (self.x * ty - self.y * tx),
+        }
+    }
+
+    /// Short-arc spherical interpolation of unit quaternions. `t` is clamped to [0,1]; NaN counts as 0.
+    /// If `dot < 0` the far end is `-o`, the same rotation as `o`.
+    #[total]
+    pub fn slerp(self, o: Quat, t: f32) -> Quat {
+        let t = if t > 0.0 { if t < 1.0 { t } else { 1.0 } } else { 0.0 };
+        let mut d = self.dot(o);
+        let mut e = o;
+        if d < 0.0 {
+            d = -d;
+            e = Quat { x: -o.x, y: -o.y, z: -o.z, w: -o.w };
+        }
+        if d > NEARLY_PARALLEL {
+            let u = 1.0 - t;
+            let l = Quat {
+                x: u * self.x + t * e.x,
+                y: u * self.y + t * e.y,
+                z: u * self.z + t * e.z,
+                w: u * self.w + t * e.w,
+            };
+            return match l.normalize() {
+                Ok(q) => q,
+                Err(_) => self,
+            };
+        }
+        let theta = d.acos();
+        let s = theta.sin();
+        let a = ((1.0 - t) * theta).sin() / s;
+        let b = (t * theta).sin() / s;
+        Quat {
+            x: a * self.x + b * e.x,
+            y: a * self.y + b * e.y,
+            z: a * self.z + b * e.z,
+            w: a * self.w + b * e.w,
+        }
+    }
+
+    /// Rotation matrix of a unit quaternion, column-major: m[col * 4 + row].
+    #[total]
+    pub fn to_mat4(self) -> M4 {
+        let (x, y, z, w) = (self.x, self.y, self.z, self.w);
+        let (xx, yy, zz) = (2.0 * x * x, 2.0 * y * y, 2.0 * z * z);
+        let (xy, xz, yz) = (2.0 * x * y, 2.0 * x * z, 2.0 * y * z);
+        let (wx, wy, wz) = (2.0 * w * x, 2.0 * w * y, 2.0 * w * z);
+        M4 {
+            m: [
+                1.0 - (yy + zz), xy + wz, xz - wy, 0.0,
+                xy - wz, 1.0 - (xx + zz), yz + wx, 0.0,
+                xz + wy, yz - wx, 1.0 - (xx + yy), 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            ],
+        }
+    }
+}
+

@@ -1,0 +1,44 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use base::{Id, Ids};
+
+fn main() -> u8 {
+    if !Id::NONE.is_none() || Id::NONE.raw() != 0 {
+        return 1;
+    }
+    // Strictly rising from 1, so all 100000 differ.
+    let mut ids = Ids::new();
+    let mut want: u64 = 1;
+    while want <= 100000 {
+        match ids.next() {
+            Some(id) => {
+                if id.is_none() || id.raw() != want {
+                    return 2;
+                }
+            }
+            None => return 3,
+        }
+        want += 1;
+    }
+    let mut end = Ids::starting_at(u64::MAX);
+    match end.next() {
+        Some(id) => {
+            if id.raw() != u64::MAX {
+                return 4;
+            }
+        }
+        None => return 5,
+    }
+    if end.next().is_some() || end.next().is_some() {
+        return 6;
+    }
+    match Ids::starting_at(0).next() {
+        Some(id) => {
+            if id.raw() != 1 {
+                return 7;
+            }
+        }
+        None => return 8,
+    }
+    0
+}

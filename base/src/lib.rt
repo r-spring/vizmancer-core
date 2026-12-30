@@ -1,0 +1,4 @@
+#![targets("x86_64-linux")]
+// base: the one crate other new crates may import; deps none. Owner: base. After first PR: add, don't change.
+mod all;
+pub use all::*;

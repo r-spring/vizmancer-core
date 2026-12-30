@@ -1,0 +1,40 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+// sACN: a 512-slot frame is 638 bytes and comes back.
+// exit 0 = pass; any other code = the check that failed.
+
+use dmx::*;
+
+fn main() -> u8 {
+    let d = Sacn {
+        cid: [9; 16],
+        name: String::from("dmx test"),
+        priority: 100,
+        sequence: 3,
+        options: 0,
+        universe: 1,
+        data: vec![255; 512],
+    };
+    let b = match sacn_encode(&d) {
+        Ok(b) => b,
+        Err(_) => return 1,
+    };
+    if b.len() != 638 {
+        return 2;
+    }
+    let e = match sacn_decode(&b) {
+        Ok(e) => e,
+        Err(_) => return 3,
+    };
+    if e.cid != d.cid || e.name != d.name {
+        return 4;
+    }
+    if e.priority != 100 || e.sequence != 3 || e.options != 0 || e.universe != 1 {
+        return 5;
+    }
+    if e.data != d.data {
+        return 6;
+    }
+    0
+}

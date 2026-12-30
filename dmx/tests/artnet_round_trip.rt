@@ -1,0 +1,37 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+// Art-Net: encode then decode gives the fields back.
+// exit 0 = pass; any other code = the check that failed.
+
+use dmx::*;
+
+fn main() -> u8 {
+    let d = ArtDmx { sequence: 7, physical: 1, universe: 300, data: vec![1, 2, 3, 4] };
+    let b = match artnet_dmx_encode(&d) {
+        Ok(b) => b,
+        Err(_) => return 1,
+    };
+    if b.len() != 22 {
+        return 2;
+    }
+    match artnet_opcode(&b) {
+        Ok(op) => {
+            if op != ARTNET_OP_DMX {
+                return 3;
+            }
+        }
+        Err(_) => return 4,
+    }
+    let e = match artnet_dmx_decode(&b) {
+        Ok(e) => e,
+        Err(_) => return 5,
+    };
+    if e.sequence != 7 || e.physical != 1 || e.universe != 300 {
+        return 6;
+    }
+    if e.data != d.data {
+        return 7;
+    }
+    0
+}

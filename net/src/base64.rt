@@ -1,0 +1,42 @@
+// Base64, standard alphabet with '=' padding, RFC 4648 section 4.
+
+const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Appends the alphabet character for a 6-bit value.
+fn push_sextet(out: &mut String, v: u32) {
+    let idx: usize = (v & 63) as usize;
+    match ALPHABET.get(idx) {
+        Some(c) => out.push(*c as char),
+        None => out.push('='),
+    }
+}
+
+/// Result length is 4 * ceil(data.len() / 3).
+pub fn encode(data: &[u8]) -> String {
+    let mut out: String = String::new();
+    let mut i: usize = 0;
+    while i + 3 <= data.len() {
+        let n: u32 = ((data[i] as u32) << 16) | ((data[i + 1] as u32) << 8) | (data[i + 2] as u32);
+        push_sextet(&mut out, n >> 18);
+        push_sextet(&mut out, n >> 12);
+        push_sextet(&mut out, n >> 6);
+        push_sextet(&mut out, n);
+        i += 3;
+    }
+    // Tail: 1 or 2 bytes left (i < data.len() is guaranteed by the loop bound).
+    let rem: usize = data.len() - i;
+    if rem == 1 {
+        let n: u32 = (data[i] as u32) << 16;
+        push_sextet(&mut out, n >> 18);
+        push_sextet(&mut out, n >> 12);
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let n: u32 = ((data[i] as u32) << 16) | ((data[i + 1] as u32) << 8);
+        push_sextet(&mut out, n >> 18);
+        push_sextet(&mut out, n >> 12);
+        push_sextet(&mut out, n >> 6);
+        out.push('=');
+    }
+    out
+}

@@ -1,0 +1,44 @@
+// Run-time object ids. Ids are not saved.
+
+// 0 = none.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Id(u64);
+
+impl Id {
+    pub const NONE: Id = Id(0);
+
+    pub fn is_none(&self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn raw(&self) -> u64 {
+        self.0
+    }
+}
+
+pub struct Ids {
+    // Next id to give; 0 once the range is used up.
+    free: u64,
+}
+
+impl Ids {
+    // Gives 1, 2, 3, ...
+    pub fn new() -> Ids {
+        Ids { free: 1 }
+    }
+
+    // Gives start, start + 1, ...; 0 is taken as 1. For tests of the end of the range.
+    pub fn starting_at(start: u64) -> Ids {
+        Ids { free: if start == 0 { 1 } else { start } }
+    }
+
+    // Never Id::NONE and never the same id twice from one `Ids`; None after u64::MAX.
+    pub fn next(&mut self) -> Option<Id> {
+        if self.free == 0 {
+            return None;
+        }
+        let id = Id(self.free);
+        self.free = self.free.wrapping_add(1);
+        Some(id)
+    }
+}

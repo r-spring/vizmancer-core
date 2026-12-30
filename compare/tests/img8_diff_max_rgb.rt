@@ -1,0 +1,20 @@
+#![dialect(Rust)]
+// compare test: img8_diff_max_rgb. exit 0 = pass, else number of the failed check (100 = unexpected Err).
+
+use compare::{img8_diff};
+
+fn main() -> u8 {
+    let a = [10u8, 20, 30, 40];
+    let b = [15u8, 11, 30, 0];
+    match img8_diff(&a, &b, 1, 1) {
+        Ok(out) => {
+            if out.len() != 4 { return 1; }
+            if out[0] != 9 { return 2; }
+            if out[1] != 9 { return 3; }
+            if out[2] != 9 { return 4; }
+            if out[3] != 255 { return 5; }
+            0
+        }
+        Err(_) => 100,
+    }
+}

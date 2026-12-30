@@ -1,0 +1,151 @@
+#![dialect(Rust)]
+
+use crate::keys::{char_of, Keys};
+use crate::legacy;
+
+const MIN: u8 = 8;
+const PER: usize = 8;
+const SHIFT: u16 = 0x1;
+const LOCK: u16 = 0x2;
+const NUM: u16 = 0x10;
+const ALTGR: u16 = 0x80;
+const GROUP2: u16 = 0x2000;
+
+const LETTER: u8 = 8;
+const DIGIT: u8 = 9;
+const CYRILLIC: u8 = 10;
+const KEYPAD: u8 = 11;
+const NUM_KEY: u8 = 12;
+const CAPS_KEY: u8 = 13;
+const ALTGR_KEY: u8 = 14;
+const SHIFT_LOCK_KEY: u8 = 15;
+
+fn reply(data: u8, words: &[u32]) -> Vec<u8> {
+    let mut out = vec![1, data, 0, 0];
+    out.extend_from_slice(&(words.len() as u32).to_le_bytes());
+    out.resize(32, 0);
+    for word in words {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+fn mapping() -> Vec<u8> {
+    let rows: [[u32; PER]; 8] = [
+        [0x61, 0x41, 0x71, 0x51, 0xe6, 0xc6, 0, 0],
+        [0x32, 0x40, 0, 0, 0xb2, 0, 0, 0],
+        [0x6c1, 0, 0, 0, 0, 0, 0, 0],
+        [0xff9c, 0xffb1, 0, 0, 0, 0, 0, 0],
+        [0xff7f, 0, 0, 0, 0, 0, 0, 0],
+        [0xffe5, 0, 0, 0, 0, 0, 0, 0],
+        [0xfe03, 0, 0, 0, 0, 0, 0, 0],
+        [0xffe6, 0, 0, 0, 0, 0, 0, 0],
+    ];
+    let mut words = Vec::new();
+    for row in &rows {
+        words.extend_from_slice(row);
+    }
+    reply(PER as u8, &words)
+}
+
+/// Two keycodes per modifier; `lock` is the Lock modifier's key.
+fn modifiers(lock: u8) -> Vec<u8> {
+    let codes: [u8; 16] = [0, 0, lock, 0, 0, 0, 0, 0, 0, NUM_KEY, 0, 0, 0, 0, ALTGR_KEY, 0];
+    let mut words = Vec::new();
+    for four in codes.chunks(4) {
+        words.push(u32::from_le_bytes([four[0], four[1], four[2], four[3]]));
+    }
+    reply(2, &words)
+}
+
+fn keys() -> Keys {
+    Keys::new(MIN, &mapping(), &modifiers(CAPS_KEY)).unwrap()
+}
+
+#[test]
+fn shift_and_caps_lock_cancel_on_letters_but_not_on_digits() {
+    let k = keys();
+    assert_eq!(k.sym(LETTER, 0), 0x61);
+    assert_eq!(k.sym(LETTER, SHIFT), 0x41);
+    assert_eq!(k.sym(LETTER, LOCK), 0x41);
+    assert_eq!(k.sym(LETTER, SHIFT | LOCK), 0x61);
+    assert_eq!(k.sym(DIGIT, 0), 0x32);
+    assert_eq!(k.sym(DIGIT, LOCK), 0x32);
+    assert_eq!(k.sym(DIGIT, SHIFT | LOCK), 0x40);
+}
+
+#[test]
+fn shift_lock_shifts_digits_too() {
+    let k = Keys::new(MIN, &mapping(), &modifiers(SHIFT_LOCK_KEY)).unwrap();
+    assert_eq!(k.sym(DIGIT, LOCK), 0x40);
+    assert_eq!(k.sym(LETTER, LOCK), 0x41);
+}
+
+#[test]
+fn level_three_and_the_second_group_pick_other_keysyms() {
+    let k = keys();
+    assert_eq!(k.sym(LETTER, ALTGR), 0xe6);
+    assert_eq!(k.sym(LETTER, ALTGR | SHIFT), 0xc6);
+    assert_eq!(k.sym(DIGIT, ALTGR), 0xb2);
+    assert_eq!(k.sym(LETTER, GROUP2), 0x71);
+    assert_eq!(k.sym(LETTER, GROUP2 | SHIFT), 0x51);
+    // A key with one group, and no level 3 in group 2, stays where it is.
+    assert_eq!(k.sym(DIGIT, GROUP2), 0x32);
+    assert_eq!(k.sym(LETTER, GROUP2 | ALTGR), 0x71);
+}
+
+#[test]
+fn num_lock_turns_the_keypad_to_digits_until_shift() {
+    let k = keys();
+    assert_eq!(k.sym(KEYPAD, 0), 0xff9c);
+    assert_eq!(k.sym(KEYPAD, NUM), 0xffb1);
+    assert_eq!(k.sym(KEYPAD, NUM | SHIFT), 0xff9c);
+    assert_eq!(char_of(k.sym(KEYPAD, NUM)), Some('1'));
+}
+
+#[test]
+fn a_lone_cyrillic_letter_gets_its_capital() {
+    let k = keys();
+    assert_eq!(k.sym(CYRILLIC, 0), 0x6c1);
+    assert_eq!(k.sym(CYRILLIC, SHIFT), 0x6e1);
+    assert_eq!(k.sym(CYRILLIC, LOCK), 0x6e1);
+    assert_eq!(char_of(0x6c1), Some('\u{430}'));
+    assert_eq!(char_of(0x6e1), Some('\u{410}'));
+}
+
+#[test]
+fn modifiers_fall_back_to_the_usual_bits() {
+    let k = keys();
+    assert_eq!(k.mods(0x1 | 0x4 | 0x8 | 0x40), 15);
+    assert_eq!(k.mods(NUM | LOCK | ALTGR), 0);
+    assert_eq!(Keys::none().sym(LETTER, 0), 0);
+}
+
+#[test]
+fn keysyms_type_characters_but_never_controls() {
+    assert_eq!(char_of(0xe9), Some('é'));
+    assert_eq!(char_of(0x0100_20ac), Some('€'));
+    assert_eq!(char_of(0x20ac), Some('€'));
+    assert_eq!(char_of(0xffbd), Some('='));
+    assert_eq!(char_of(0xff80), Some(' '));
+    for sym in [0, 0x1f, 0x7f, 0x9f, 0xff0d, 0xff1b, 0x0100_000a, 0x0100_d800, u32::MAX] {
+        assert_eq!(char_of(sym), None);
+    }
+    for &entry in legacy::TABLE.iter() {
+        assert!(!char_of(entry >> 16).unwrap().is_control());
+    }
+}
+
+#[test]
+fn unknown_keycodes_and_cut_replies_give_nothing() {
+    let k = keys();
+    assert_eq!(k.sym(0, 0), 0);
+    assert_eq!(k.sym(255, SHIFT), 0);
+    let (map, mods) = (mapping(), modifiers(CAPS_KEY));
+    for n in 0..map.len() {
+        assert_eq!(Keys::new(MIN, &map[..n], &mods), None);
+    }
+    for n in 0..mods.len() {
+        assert_eq!(Keys::new(MIN, &map, &mods[..n]), None);
+    }
+}

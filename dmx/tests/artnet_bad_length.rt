@@ -1,0 +1,37 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+// Art-Net: odd, empty and over-long data are rejected, and so is a cut packet.
+// exit 0 = pass; any other code = the check that failed.
+
+use dmx::*;
+
+fn rejected(n: usize) -> bool {
+    let d = ArtDmx { sequence: 0, physical: 0, universe: 0, data: vec![0; n] };
+    match artnet_dmx_encode(&d) {
+        Ok(_) => false,
+        Err(e) => e.code == 4,
+    }
+}
+
+fn main() -> u8 {
+    if !rejected(0) {
+        return 1;
+    }
+    if !rejected(3) {
+        return 2;
+    }
+    if !rejected(514) {
+        return 3;
+    }
+    let d = ArtDmx { sequence: 0, physical: 0, universe: 0, data: vec![0; 4] };
+    let mut b = match artnet_dmx_encode(&d) {
+        Ok(b) => b,
+        Err(_) => return 4,
+    };
+    b.pop();
+    match artnet_dmx_decode(&b) {
+        Ok(_) => 5,
+        Err(e) => if e.code == 8 { 0 } else { 6 },
+    }
+}

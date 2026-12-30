@@ -1,0 +1,90 @@
+#![dialect(Rust)]
+//! whole path: Scene calls -> encode -> soft; with an argument, writes the picture as PPM there
+
+use draw2d::*;
+
+fn draw() -> Result<(Scene, soft::Img), Fail> {
+    let id = Affine::identity();
+    let mut s = Scene::new(320, 200)?;
+    s.clear = [0.02, 0.02, 0.03, 1.0];
+    let sweep = [(0.0f32, [1.0f32, 0.2, 0.1, 1.0]), (0.5, [0.1, 0.8, 0.3, 1.0]), (1.0, [0.1, 0.2, 1.0, 1.0])];
+    s.fill(&Path::round_rect(10.0, 10.0, 90.0, 60.0, 14.0), &id, Rule::NonZero, &Paint::linear([10.0, 0.0], [100.0, 0.0], &sweep))?;
+    s.fill(&Path::ellipse(150.0, 40.0, 30.0, 30.0), &id, Rule::NonZero, &Paint::radial([150.0, 40.0], 30.0, &sweep))?;
+    let mut ring = Path::ellipse(230.0, 40.0, 30.0, 30.0);
+    ring.append(&Path::ellipse(230.0, 40.0, 15.0, 15.0), &id);
+    s.fill(&ring, &id, Rule::EvenOdd, &Paint::solid([1.0, 0.8, 0.1, 1.0]))?;
+
+    let mut wave = Path::new();
+    wave.move_to(20.0, 120.0);
+    wave.cubic_to(60.0, 60.0, 80.0, 180.0, 120.0, 120.0);
+    wave.line_to(125.0, 90.0);
+    wave.line_to(130.0, 150.0);
+    let mut st = Stroke::new(8.0);
+    st.cap = Cap::Round;
+    st.join = Join::Round;
+    s.stroke(&wave, &id, &st, &Paint::solid([0.3, 0.7, 1.0, 0.6]))?;
+
+    let mut dashed = Stroke::new(3.0);
+    dashed.dash = vec![8.0, 5.0];
+    s.stroke(&Path::rect(150.0, 90.0, 60.0, 50.0), &id, &dashed, &Paint::solid([1.0, 1.0, 1.0, 1.0]))?;
+
+    s.push_clip(&Path::star(270.0, 130.0, 45.0, 20.0, 5), &id, Rule::NonZero)?;
+    s.push_clip(&Path::rect(225.0, 80.0, 90.0, 60.0), &id, Rule::NonZero)?;
+    s.fill(&Path::rect(0.0, 0.0, 320.0, 200.0), &id, Rule::NonZero, &Paint::solid([0.9, 0.2, 0.7, 1.0]))?;
+    s.pop_clip()?;
+    s.pop_clip()?;
+
+    let turn = Affine::rotate(0.3).then(&Affine::translate(60.0, 170.0));
+    let mut add = Paint::solid([0.4, 0.4, 0.0, 1.0]);
+    add.blend = Blend::Add;
+    s.fill(&Path::rect(-30.0, -10.0, 60.0, 20.0), &turn, Rule::NonZero, &add)?;
+    let e = encode(&s)?;
+    let img = soft::render(&e, None, &[])?;
+    Ok((s, img))
+}
+
+fn near(p: [f32; 4], q: [f32; 4], name: &str) -> bool {
+    for c in 0..4 {
+        if !((p[c] - q[c]).abs() < 2.0e-3) {
+            println!("{}: {} {} {} {}", name, p[0], p[1], p[2], p[3]);
+            return false;
+        }
+    }
+    true
+}
+
+fn main() -> u8 {
+    let (mut s, img) = match draw() {
+        Ok(v) => v,
+        Err(f) => {
+            println!("scene: {}", f.msg);
+            return 1;
+        }
+    };
+    if let Some(name) = std::env::args().nth(1) {
+        let px = to_img8(&img, true);
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(format!("P6 {} {} 255\n", img.w, img.h).as_bytes());
+        for i in 0..px.len() / 4 {
+            out.push(px[4 * i]);
+            out.push(px[4 * i + 1]);
+            out.push(px[4 * i + 2]);
+        }
+        if std::fs::write(&name, &out).is_err() {
+            return 1;
+        }
+    }
+    let clear = [0.02, 0.02, 0.03, 1.0];
+    let at = |x: usize, y: usize| img.px[y * 320 + x];
+    let mut ok = near(at(5, 5), clear, "outside");
+    ok = near(at(230, 40), clear, "ring hole") && ok;
+    ok = near(at(208, 40), [1.0, 0.8, 0.1, 1.0], "ring") && ok;
+    ok = near(at(270, 130), [0.9, 0.2, 0.7, 1.0], "clip inside") && ok;
+    ok = near(at(270, 143), clear, "inner clip bottom") && ok;
+    ok = near(at(228, 82), clear, "star clip corner") && ok;
+    ok = near(at(60, 170), [0.42, 0.42, 0.03, 1.0], "add") && ok;
+    ok = near(at(180, 115), clear, "inside dashed box") && ok;
+    // clips are balanced now, one more pop must fail and leave the scene usable
+    ok = matches!(s.pop_clip(), Err(Fail { code: 3, .. })) && ok;
+    if ok { 0 } else { 1 }
+}

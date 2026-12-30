@@ -1,0 +1,473 @@
+// PLY reader and writer (Greg Turk, PLY format description, 1994).
+// Reads ascii 1.0 and binary_little_endian 1.0. Writes binary_little_endian 1.0.
+// Error codes: 2 malformed input, 3 unsupported format, 4 invalid mesh.
+// Read errors say "ply_read: line N: ..." (1-based) or, for binary files,
+// "ply_read: byte N: ..." (0-based).
+//
+// Ascii numbers are parsed by std `str::parse`: f32 properties go straight from
+// decimal text to f32 (correctly rounded, no double rounding).
+#![dialect(Rust)]
+
+use crate::all::{valid, Fail, Mesh};
+
+#[derive(Clone, Copy)]
+enum Ty {
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    F32,
+    F64,
+}
+
+struct Prop<'a> {
+    name: &'a str,
+    // Count type if the property is a list.
+    count: Option<Ty>,
+    ty: Ty,
+    // Header line (1-based) and its byte offset.
+    line: usize,
+    off: usize,
+}
+
+struct Elem<'a> {
+    name: &'a str,
+    n: usize,
+    props: Vec<Prop<'a>>,
+    line: usize,
+    off: usize,
+}
+
+struct Body<'a> {
+    b: &'a [u8],
+    pos: usize,
+    ascii: bool,
+    // Current line (ascii only).
+    line: usize,
+    // Offset of the last value read.
+    at: usize,
+}
+
+fn fail(code: i32, msg: &str) -> Fail {
+    Fail { code, msg: String::from(msg) }
+}
+
+// "ply_read: <kind> <n>: <reason>".
+fn fail_at(code: i32, kind: &str, n: usize, reason: &str) -> Fail {
+    let mut digits = [0u8; 20];
+    let mut k = 20;
+    let mut rest = n;
+    while k > 0 {
+        k -= 1;
+        digits[k] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    let mut msg = String::from("ply_read: ");
+    msg.push_str(kind);
+    msg.push(' ');
+    for i in k..20 {
+        msg.push(digits[i] as char);
+    }
+    msg.push_str(": ");
+    msg.push_str(reason);
+    Fail { code, msg }
+}
+
+// Binary files report the byte offset, everything else the line.
+fn fail_loc(code: i32, binary: bool, line: usize, off: usize, reason: &str) -> Fail {
+    if binary {
+        fail_at(code, "byte", off, reason)
+    } else {
+        fail_at(code, "line", line, reason)
+    }
+}
+
+fn ty(s: &str) -> Result<Ty, &'static str> {
+    match s {
+        "char" | "int8" => Ok(Ty::I8),
+        "uchar" | "uint8" => Ok(Ty::U8),
+        "short" | "int16" => Ok(Ty::I16),
+        "ushort" | "uint16" => Ok(Ty::U16),
+        "int" | "int32" => Ok(Ty::I32),
+        "uint" | "uint32" => Ok(Ty::U32),
+        "float" | "float32" => Ok(Ty::F32),
+        "double" | "float64" => Ok(Ty::F64),
+        _ => Err("unknown property type"),
+    }
+}
+
+fn int_ty(s: &str) -> Result<Ty, &'static str> {
+    match ty(s)? {
+        Ty::F32 | Ty::F64 => Err("list count type must be an integer"),
+        t => Ok(t),
+    }
+}
+
+// Returns the elements, the ascii flag, the offset of the body and the
+// line number of end_header.
+fn header(b: &[u8]) -> Result<(Vec<Elem<'_>>, bool, usize, usize), Fail> {
+    let mut elems: Vec<Elem<'_>> = Vec::new();
+    let mut ascii: Option<bool> = None;
+    let mut pos = 0;
+    let mut first = true;
+    let mut num = 0;
+    loop {
+        num += 1;
+        let start = pos;
+        // Known once the format line has been read.
+        let bin = ascii == Some(false);
+        let mut end = pos;
+        while end < b.len() && b[end] != b'\n' {
+            end += 1;
+        }
+        if end == b.len() {
+            return Err(fail_loc(2, bin, num, b.len(), "unterminated header"));
+        }
+        let mut line = &b[pos..end];
+        pos = end + 1;
+        if line.len() > 0 && line[line.len() - 1] == b'\r' {
+            line = &line[..line.len() - 1];
+        }
+        if first {
+            if line != &b"ply"[..] {
+                return Err(fail_loc(2, bin, num, start, "missing magic"));
+            }
+            first = false;
+            continue;
+        }
+        // Comments need not be UTF-8.
+        if line.starts_with(b"comment") || line.starts_with(b"obj_info") {
+            continue;
+        }
+        let text = match std::str::from_utf8(line) {
+            Ok(t) => t,
+            Err(_) => return Err(fail_loc(2, bin, num, start, "header is not text")),
+        };
+        let words: Vec<&str> = text.split_ascii_whitespace().collect();
+        match words.as_slice() {
+            [] => {}
+            ["end_header"] => break,
+            ["format", kind, "1.0"] => match *kind {
+                "ascii" => ascii = Some(true),
+                "binary_little_endian" => ascii = Some(false),
+                "binary_big_endian" => return Err(fail_loc(3, bin, num, start, "big endian unsupported")),
+                _ => return Err(fail_loc(3, bin, num, start, "unknown format")),
+            },
+            ["element", name, n] => {
+                let n = match n.parse::<usize>() {
+                    Ok(n) => n,
+                    Err(_) => return Err(fail_loc(2, bin, num, start, "bad element count")),
+                };
+                elems.push(Elem { name: *name, n, props: Vec::new(), line: num, off: start });
+            }
+            ["property", rest @ ..] => {
+                let (name, count, t) = match rest {
+                    ["list", c, t, name] => match int_ty(c) {
+                        Ok(c) => (*name, Some(c), ty(t)),
+                        Err(why) => return Err(fail_loc(2, bin, num, start, why)),
+                    },
+                    [t, name] => (*name, None, ty(t)),
+                    _ => return Err(fail_loc(2, bin, num, start, "bad property")),
+                };
+                let p = match t {
+                    Ok(t) => Prop { name, count, ty: t, line: num, off: start },
+                    Err(why) => return Err(fail_loc(2, bin, num, start, why)),
+                };
+                match elems.last_mut() {
+                    Some(e) => e.props.push(p),
+                    None => return Err(fail_loc(2, bin, num, start, "property before element")),
+                }
+            }
+            _ => return Err(fail_loc(2, bin, num, start, "unknown header line")),
+        }
+    }
+    match ascii {
+        Some(a) => Ok((elems, a, pos, num)),
+        None => Err(fail_at(2, "line", num, "missing format")),
+    }
+}
+
+impl<'a> Body<'a> {
+    // Error at the last value read.
+    fn err(&self, reason: &str) -> Fail {
+        fail_loc(2, !self.ascii, self.line, self.at, reason)
+    }
+
+    // One value. f64 holds every PLY type exactly.
+    fn num(&mut self, t: Ty) -> Result<f64, Fail> {
+        if self.ascii {
+            self.text(t)
+        } else {
+            self.binary(t)
+        }
+    }
+
+    fn text(&mut self, t: Ty) -> Result<f64, Fail> {
+        while self.pos < self.b.len() && self.b[self.pos].is_ascii_whitespace() {
+            if self.b[self.pos] == b'\n' {
+                self.line += 1;
+            }
+            self.pos += 1;
+        }
+        // At end of input, name the last line, not the one after its newline.
+        if self.pos == self.b.len() && self.b.ends_with(b"\n") && self.line > 1 {
+            self.line -= 1;
+        }
+        let start = self.pos;
+        while self.pos < self.b.len() && !self.b[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+        let s = match std::str::from_utf8(&self.b[start..self.pos]) {
+            Ok(s) => s,
+            Err(_) => return Err(self.err("bad number")),
+        };
+        let v = match t {
+            Ty::F32 => s.parse::<f32>().ok().map(|x| x as f64),
+            Ty::F64 => s.parse::<f64>().ok(),
+            _ => s.parse::<i64>().ok().map(|x| x as f64),
+        };
+        match v {
+            Some(v) => Ok(v),
+            None => Err(self.err("bad or missing number")),
+        }
+    }
+
+    fn binary(&mut self, t: Ty) -> Result<f64, Fail> {
+        let size = match t {
+            Ty::I8 | Ty::U8 => 1,
+            Ty::I16 | Ty::U16 => 2,
+            Ty::I32 | Ty::U32 | Ty::F32 => 4,
+            Ty::F64 => 8,
+        };
+        if self.b.len() - self.pos < size {
+            return Err(fail_at(2, "byte", self.b.len(), "truncated body"));
+        }
+        self.at = self.pos;
+        let mut a = [0u8; 8];
+        for i in 0..size {
+            a[i] = self.b[self.pos + i];
+        }
+        self.pos += size;
+        let w = u64::from_le_bytes(a);
+        Ok(match t {
+            Ty::I8 => (w as u8 as i8) as f64,
+            Ty::U8 => (w as u8) as f64,
+            Ty::I16 => (w as u16 as i16) as f64,
+            Ty::U16 => (w as u16) as f64,
+            Ty::I32 => (w as u32 as i32) as f64,
+            Ty::U32 => (w as u32) as f64,
+            Ty::F32 => f32::from_bits(w as u32) as f64,
+            Ty::F64 => f64::from_bits(w),
+        })
+    }
+
+    fn count(&mut self, t: Ty) -> Result<u64, Fail> {
+        let v = self.num(t)?;
+        if v < 0.0 {
+            return Err(self.err("negative list count"));
+        }
+        Ok(v as u64)
+    }
+
+    // A vertex index below nv.
+    fn index(&mut self, t: Ty, nv: usize) -> Result<u32, Fail> {
+        let v = self.num(t)?;
+        if !(v >= 0.0 && v <= u32::MAX as f64) {
+            return Err(self.err("index out of range"));
+        }
+        if (v as usize) >= nv {
+            return Err(self.err("index out of range"));
+        }
+        Ok(v as u32)
+    }
+}
+
+// Slot of a vertex property in [x y z nx ny nz u v].
+fn slot(name: &str) -> Option<usize> {
+    match name {
+        "x" => Some(0),
+        "y" => Some(1),
+        "z" => Some(2),
+        "nx" => Some(3),
+        "ny" => Some(4),
+        "nz" => Some(5),
+        "s" | "u" | "texture_u" => Some(6),
+        "t" | "v" | "texture_v" => Some(7),
+        _ => None,
+    }
+}
+
+fn is_indices(p: &Prop<'_>) -> bool {
+    p.count.is_some() && (p.name == "vertex_indices" || p.name == "vertex_index")
+}
+
+// Which slots the vertex element supplies.
+fn slots(e: &Elem<'_>) -> [bool; 8] {
+    let mut has = [false; 8];
+    for p in &e.props {
+        if p.count.is_none() {
+            if let Some(s) = slot(p.name) {
+                has[s] = true;
+            }
+        }
+    }
+    has
+}
+
+pub fn ply_read(b: &[u8]) -> Result<Mesh, Fail> {
+    let (elems, ascii, pos, end_line) = header(b)?;
+    let bin = !ascii;
+    let mut body = Body { b, pos, ascii, line: end_line + 1, at: pos };
+    // Declared vertex count; faces may precede the vertex element.
+    let mut nv = 0;
+    for e in &elems {
+        if e.name == "vertex" {
+            nv = e.n;
+        }
+    }
+    let mut m = Mesh { pos: Vec::new(), nrm: Vec::new(), uv: Vec::new(), idx: Vec::new() };
+    let mut seen_vertex = false;
+    for e in &elems {
+        let is_vertex = e.name == "vertex";
+        let is_face = e.name == "face";
+        let has = slots(e);
+        if is_vertex {
+            if seen_vertex {
+                return Err(fail_loc(2, bin, e.line, e.off, "two vertex elements"));
+            }
+            seen_vertex = true;
+            if e.n > 0 && !(has[0] && has[1] && has[2]) {
+                return Err(fail_loc(2, bin, e.line, e.off, "vertex needs x y z"));
+            }
+        }
+        if is_face && e.n > 0 {
+            let mut found = false;
+            for p in &e.props {
+                if is_indices(p) {
+                    match p.ty {
+                        Ty::F32 | Ty::F64 => {
+                            return Err(fail_loc(2, bin, p.line, p.off, "indices must be integers"))
+                        }
+                        _ => found = true,
+                    }
+                }
+            }
+            if !found {
+                return Err(fail_loc(2, bin, e.line, e.off, "face needs vertex_indices"));
+            }
+        }
+        // No properties means no bytes: do not loop over an untrusted count.
+        if e.props.len() == 0 {
+            continue;
+        }
+        // Each record consumes input, so a huge count ends in "truncated".
+        for _ in 0..e.n {
+            let mut v = [0f32; 8];
+            for p in &e.props {
+                match p.count {
+                    None => {
+                        let x = body.num(p.ty)?;
+                        if is_vertex {
+                            if let Some(s) = slot(p.name) {
+                                v[s] = x as f32;
+                            }
+                        }
+                    }
+                    Some(ct) => {
+                        let n = body.count(ct)?;
+                        if is_face && is_indices(p) {
+                            if n < 3 {
+                                return Err(body.err("face with fewer than 3 vertices"));
+                            }
+                            // Fan triangulation around the first vertex.
+                            let a = body.index(p.ty, nv)?;
+                            let mut prev = body.index(p.ty, nv)?;
+                            for _ in 2..n {
+                                let c = body.index(p.ty, nv)?;
+                                m.idx.push(a);
+                                m.idx.push(prev);
+                                m.idx.push(c);
+                                prev = c;
+                            }
+                        } else {
+                            for _ in 0..n {
+                                body.num(p.ty)?;
+                            }
+                        }
+                    }
+                }
+            }
+            if is_vertex {
+                m.pos.push(v[0]);
+                m.pos.push(v[1]);
+                m.pos.push(v[2]);
+                if has[3] && has[4] && has[5] {
+                    m.nrm.push(v[3]);
+                    m.nrm.push(v[4]);
+                    m.nrm.push(v[5]);
+                }
+                if has[6] && has[7] {
+                    m.uv.push(v[6]);
+                    m.uv.push(v[7]);
+                }
+            }
+        }
+    }
+    // Final invariant check; index range is already checked per value.
+    if !valid(&m) {
+        return Err(fail(2, "ply: invalid mesh"));
+    }
+    Ok(m)
+}
+
+fn put(out: &mut Vec<u8>, s: &[u8]) {
+    out.extend_from_slice(s);
+}
+
+pub fn ply_write(m: &Mesh) -> Result<Vec<u8>, Fail> {
+    if !valid(m) {
+        return Err(fail(4, "ply_write: invalid mesh"));
+    }
+    let n = m.pos.len() / 3;
+    let nrm = m.nrm.len() > 0;
+    let uv = m.uv.len() > 0;
+    let mut out = Vec::new();
+    put(&mut out, b"ply\nformat binary_little_endian 1.0\n");
+    put(&mut out, format!("element vertex {}\n", n).as_bytes());
+    put(&mut out, b"property float x\nproperty float y\nproperty float z\n");
+    if nrm {
+        put(&mut out, b"property float nx\nproperty float ny\nproperty float nz\n");
+    }
+    if uv {
+        put(&mut out, b"property float u\nproperty float v\n");
+    }
+    put(&mut out, format!("element face {}\n", m.idx.len() / 3).as_bytes());
+    put(&mut out, b"property list uchar uint vertex_indices\nend_header\n");
+    for i in 0..n {
+        for k in 0..3 {
+            put(&mut out, &m.pos[3 * i + k].to_le_bytes());
+        }
+        if nrm {
+            for k in 0..3 {
+                put(&mut out, &m.nrm[3 * i + k].to_le_bytes());
+            }
+        }
+        if uv {
+            for k in 0..2 {
+                put(&mut out, &m.uv[2 * i + k].to_le_bytes());
+            }
+        }
+    }
+    for f in 0..m.idx.len() / 3 {
+        out.push(3);
+        for k in 0..3 {
+            put(&mut out, &m.idx[3 * f + k].to_le_bytes());
+        }
+    }
+    Ok(out)
+}

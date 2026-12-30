@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+
+use crate::b64;
+use crate::err::{fail, Fail, CONTAINER};
+
+pub enum Uri { Data { mime: String, data: Vec<u8> }, External(String) }
+
+/// RFC 3986 %XX; malformed escape => None.
+#[never_panics]
+pub fn percent_decode(s: &[u8]) -> Option<Vec<u8>>
+    ensures shorter { (v : List ℕ) → result ≡ Some v → length v ≤ length s.now }
+{
+    let n = s.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if s[i] == b'%' {
+            if n - i < 3 {
+                return None;
+            }
+            let h = match hex(s[i + 1]) {
+                Some(h) => h,
+                None => return None,
+            };
+            let l = match hex(s[i + 2]) {
+                Some(l) => l,
+                None => return None,
+            };
+            out.push((h as u32 * 16 + l as u32) as u8);
+            i += 3;
+        } else {
+            out.push(s[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+#[never_panics]
+fn hex(c: u8) -> Option<u8> {
+    if c >= b'0' && c <= b'9' {
+        Some(c - b'0')
+    } else if c >= b'A' && c <= b'F' {
+        Some(c - b'A' + 10)
+    } else if c >= b'a' && c <= b'f' {
+        Some(c - b'a' + 10)
+    } else {
+        None
+    }
+}
+
+/// RFC 3986 §3.1: starts with `scheme ":"`.
+#[never_panics]
+fn has_scheme(b: &[u8]) -> bool {
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        let alpha = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z');
+        if i > 0 && c == b':' {
+            return true;
+        }
+        let tail = (c >= b'0' && c <= b'9') || c == b'+' || c == b'-' || c == b'.';
+        if !(alpha || (i > 0 && tail)) {
+            return false;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// b starts with "data:" (scheme is case-insensitive).
+#[never_panics]
+fn is_data(b: &[u8]) -> bool {
+    b.len() >= 5 && (b[0] | 32) == b'd' && (b[1] | 32) == b'a' && (b[2] | 32) == b't'
+        && (b[3] | 32) == b'a' && b[4] == b':'
+}
+
+#[never_panics]
+fn utf8(v: Vec<u8>) -> Result<String, Fail> {
+    match String::from_utf8(v) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(fail(CONTAINER, "uri: not UTF-8")),
+    }
+}
+
+#[never_panics]
+fn data_uri(b: &[u8]) -> Result<Uri, Fail> {
+    let n = b.len();
+    let mut k = 5;
+    while k < n && b[k] != b',' {
+        k += 1;
+    }
+    if k >= n || k < 12 {
+        return Err(fail(CONTAINER, "data uri: not base64"));
+    }
+    if !(b[k - 7] == b';' && b[k - 6] == b'b' && b[k - 5] == b'a' && b[k - 4] == b's'
+        && b[k - 3] == b'e' && b[k - 2] == b'6' && b[k - 1] == b'4') {
+        return Err(fail(CONTAINER, "data uri: not base64"));
+    }
+    let mut mime = Vec::new();
+    let mut i = 5;
+    while i < k - 7 {
+        mime.push(b[i]);
+        i += 1;
+    }
+    let mime = utf8(mime)?;
+    match b64::decode(&b[k + 1..n]) {
+        Some(data) => Ok(Uri::Data { mime: mime, data: data }),
+        None => Err(fail(CONTAINER, "data uri: bad base64")),
+    }
+}
+
+/// "data:<mime>;base64,<b64>" => Data; other scheme => Err; relative ref => External(percent-decoded UTF-8).
+#[never_panics]
+pub fn classify(s: &str) -> Result<Uri, Fail> {
+    let b = s.as_bytes();
+    if is_data(b) {
+        return data_uri(b);
+    }
+    if has_scheme(b) {
+        return Err(fail(CONTAINER, "uri: unsupported scheme"));
+    }
+    match percent_decode(b) {
+        Some(v) => Ok(Uri::External(utf8(v)?)),
+        None => Err(fail(CONTAINER, "uri: bad escape")),
+    }
+}
