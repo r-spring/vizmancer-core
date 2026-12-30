@@ -9,3 +9,6 @@ math/vec|f32 V2/V3/V4 ops, cross, normalize, lerp|textbook linear algebra|standa
 math/noise|hash lattice, 8 (2D) / 12 (3D) direction gradients, quintic fade, clamped output|textbook gradient and value noise (Perlin fade curve, lattice hashing)|K. Perlin, "Improving Noise", SIGGRAPH 2002
 math/easing|easing curves (quad, cubic, sine, expo, circ, back, elastic, bounce)|textbook easing curve formulas (polynomial, trigonometric, exponential, back, elastic, bounce)|https://dlmf.nist.gov/4 (elementary functions); constant-restitution bouncing ball kinematics
 math/mat|column-major 4x4 f32, Laplace-expansion inverse, GL clip depth [-1,1]|textbook linear algebra|Laplace expansion by 2x2 minors; OpenGL right-handed view/projection convention (from general knowledge, no code copied)
+build|proving steps, std options|rattle 3237c1496|rattle/bazel/{rules,proofs,logic}.bzl, library/*/BUILD.bazel
+build|call table, logic hashes|rattle 3237c1496|rattle/bootstrap/steps.sh, bazel/hash_library.sh
+build|cache deletion|rattle 3237c1496|rattle/docs/THREAT_MODEL.md "Stale AnTT caches"
