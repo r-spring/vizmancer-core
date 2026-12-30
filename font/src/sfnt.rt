@@ -1,0 +1,178 @@
+//! table directory + head, maxp, hhea
+#![dialect(Rust)]
+
+use crate::{fail, read, Fail, Metrics, ERR_FORMAT, ERR_UNSUPPORTED};
+
+/// byte range in file; start==end==0 => absent. else start<=end<=len
+#[derive(Clone, Copy)]
+pub struct Range {
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct Dir {
+    pub metrics: Metrics,
+    pub num_glyphs: u16,   // >=1
+    pub num_hmetrics: u16, // 1..=num_glyphs
+    pub long_loca: bool,   // head.indexToLocFormat==1
+    pub cmap: Range,
+    pub glyf: Range,
+    pub loca: Range,
+    pub hmtx: Range,
+    pub kern: Range, // optional
+    pub gpos: Range, // optional
+}
+
+#[never_panics]
+fn bad(msg: &str) -> Fail {
+    fail(ERR_FORMAT, msg)
+}
+
+#[never_panics]
+fn be16(b: &[u8], at: usize) -> Result<u16, Fail> {
+    match read::u16at(b, at) {
+        Some(v) => Ok(v),
+        None => Err(bad("truncated")),
+    }
+}
+
+#[never_panics]
+fn be32(b: &[u8], at: usize) -> Result<u32, Fail> {
+    match read::u32at(b, at) {
+        Some(v) => Ok(v),
+        None => Err(bad("truncated")),
+    }
+}
+
+#[never_panics]
+fn need(r: Option<Range>) -> Result<Range, Fail> {
+    match r {
+        Some(v) => Ok(v),
+        None => Err(bad("missing table")),
+    }
+}
+
+/// bytes of a required table, at least `min` long
+#[never_panics]
+fn body(b: &[u8], r: Option<Range>, min: usize) -> Result<&[u8], Fail> {
+    let r = need(r)?;
+    match b.get(r.start..r.end) {
+        Some(s) => {
+            if s.len() < min {
+                return Err(bad("short table"));
+            }
+            Ok(s)
+        }
+        None => Err(bad("bad table range")),
+    }
+}
+
+/// required: head maxp hhea hmtx cmap loca glyf
+#[never_panics]
+pub fn parse(b: &[u8]) -> Result<Dir, Fail> {
+    let version = be32(b, 0)?;
+    // 'OTTO', 'ttcf'
+    if version == 0x4F54_544F || version == 0x7474_6366 {
+        return Err(fail(ERR_UNSUPPORTED, "CFF or collection"));
+    }
+    // 1.0, 'true'
+    if version != 0x0001_0000 && version != 0x7472_7565 {
+        return Err(bad("not an sfnt"));
+    }
+    let count = be16(b, 4)? as usize;
+
+    let mut head: Option<Range> = None;
+    let mut maxp: Option<Range> = None;
+    let mut hhea: Option<Range> = None;
+    let mut hmtx: Option<Range> = None;
+    let mut cmap: Option<Range> = None;
+    let mut loca: Option<Range> = None;
+    let mut glyf: Option<Range> = None;
+    let mut kern = Range { start: 0, end: 0 };
+    let mut gpos = Range { start: 0, end: 0 };
+
+    for i in 0..count {
+        let rec = i.wrapping_mul(16).wrapping_add(12);
+        let tag = be32(b, rec)?;
+        let start = be32(b, rec.wrapping_add(8))? as usize;
+        let len = be32(b, rec.wrapping_add(12))? as usize;
+        let known = tag == 0x6865_6164
+            || tag == 0x6D61_7870
+            || tag == 0x6868_6561
+            || tag == 0x686D_7478
+            || tag == 0x636D_6170
+            || tag == 0x6C6F_6361
+            || tag == 0x676C_7966
+            || tag == 0x6B65_726E
+            || tag == 0x4750_4F53;
+        if !known {
+            continue;
+        }
+        let end = match start.checked_add(len) {
+            Some(v) => v,
+            None => return Err(bad("bad table range")),
+        };
+        if end > b.len() {
+            return Err(bad("table past end"));
+        }
+        let r = Range { start, end };
+        if tag == 0x6865_6164 {
+            head = Some(r);
+        } else if tag == 0x6D61_7870 {
+            maxp = Some(r);
+        } else if tag == 0x6868_6561 {
+            hhea = Some(r);
+        } else if tag == 0x686D_7478 {
+            hmtx = Some(r);
+        } else if tag == 0x636D_6170 {
+            cmap = Some(r);
+        } else if tag == 0x6C6F_6361 {
+            loca = Some(r);
+        } else if tag == 0x676C_7966 {
+            glyf = Some(r);
+        } else if tag == 0x6B65_726E {
+            kern = r;
+        } else {
+            gpos = r;
+        }
+    }
+
+    let h = body(b, head, 54)?;
+    let units_per_em = be16(h, 18)?;
+    if units_per_em < 16 || units_per_em > 16384 {
+        return Err(bad("unitsPerEm"));
+    }
+    let loc_format = be16(h, 50)?;
+    if loc_format > 1 {
+        return Err(bad("indexToLocFormat"));
+    }
+
+    let m = body(b, maxp, 6)?;
+    let num_glyphs = be16(m, 4)?;
+    if num_glyphs == 0 {
+        return Err(bad("numGlyphs"));
+    }
+
+    let hh = body(b, hhea, 36)?;
+    let ascent = be16(hh, 4)? as i16;
+    let descent = be16(hh, 6)? as i16;
+    let line_gap = be16(hh, 8)? as i16;
+    let num_hmetrics = be16(hh, 34)?;
+    if num_hmetrics == 0 || num_hmetrics > num_glyphs {
+        return Err(bad("numberOfHMetrics"));
+    }
+
+    Ok(Dir {
+        metrics: Metrics { units_per_em, ascent, descent, line_gap },
+        num_glyphs,
+        num_hmetrics,
+        long_loca: loc_format == 1,
+        cmap: need(cmap)?,
+        glyf: need(glyf)?,
+        loca: need(loca)?,
+        hmtx: need(hmtx)?,
+        kern,
+        gpos,
+    })
+}

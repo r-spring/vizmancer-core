@@ -1,0 +1,26 @@
+//! big-endian reads; None past end
+#![dialect(Rust)]
+
+#[never_panics]
+pub fn u8at(b: &[u8], at: usize) -> Option<u8> {
+    b.get(at).copied()
+}
+
+#[never_panics]
+pub fn u16at(b: &[u8], at: usize) -> Option<u16> {
+    let hi = u8at(b, at)?;
+    let lo = u8at(b, at.checked_add(1)?)?;
+    Some(u16::from_be_bytes([hi, lo]))
+}
+
+#[never_panics]
+pub fn i16at(b: &[u8], at: usize) -> Option<i16> {
+    Some(u16at(b, at)? as i16)
+}
+
+#[never_panics]
+pub fn u32at(b: &[u8], at: usize) -> Option<u32> {
+    let hi = u16at(b, at)?;
+    let lo = u16at(b, at.checked_add(2)?)?;
+    Some((hi as u32) << 16 | lo as u32)
+}
