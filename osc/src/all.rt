@@ -1,0 +1,64 @@
+// osc: OSC 1.0 codec, bytes <-> messages/bundles. No sockets.
+// Source: OSC 1.0 spec, http://opensoundcontrol.org/spec-1_0 (see SOURCES.md).
+// STATUS: bodies in enc/dec/pat. Proofs UNCHECKED (no compiler yet). Dialect Rust per INTERFACES v3.
+// Contract names prefixed `specs.` are defined in osc/specs/Osc.antt (next PR).
+
+mod enc;
+mod dec;
+mod pat;
+pub use enc::{encode_msg, encode_packet};
+pub use dec::{decode_msg, decode_packet, is_bundle};
+pub use pat::addr_match;
+
+// Error. Codes:
+// 1 E_TRUNC  input ends before a field is complete
+// 2 E_ADDR   address not '/'-led or has byte outside 0x21..0x7E
+// 3 E_TAG    unknown type tag
+// 4 E_FMT    bad padding, bad string (not NUL-terminated/UTF-8), bad bundle header
+// 5 E_LIMIT  size field exceeds input or i32 max
+#[derive(Debug)]
+pub struct Fail {
+    pub code: i32,
+    pub msg: String,
+}
+
+pub const E_TRUNC: i32 = 1;
+pub const E_ADDR: i32 = 2;
+pub const E_TAG: i32 = 3;
+pub const E_FMT: i32 = 4;
+pub const E_LIMIT: i32 = 5;
+
+// NTP timetag value meaning "immediately" (OSC 1.0).
+pub const TIME_NOW: u64 = 1;
+
+// Argument. Tags: i f s b T F N I.
+// Tag T->True, F->False, N->Nil, I->Impulse (no data bytes).
+// F(f32): NaN payloads are not rejected by the codec. OPEN: rattle may
+// require MaybeNan<f32> here; see INTERFACES note in PR body.
+pub enum Arg {
+    I(i32),
+    F(f32),
+    S(String),
+    B(Vec<u8>),
+    True,
+    False,
+    Nil,
+    Impulse,
+}
+
+pub struct Msg {
+    pub addr: String,
+    pub args: Vec<Arg>,
+}
+
+pub enum Packet {
+    Msg(Msg),
+    Bundle(Bundle),
+}
+
+// Bundle elements are Msg or nested Bundle. time: NTP 64-bit, TIME_NOW = now.
+pub struct Bundle {
+    pub time: u64,
+    pub items: Vec<Packet>,
+}
+

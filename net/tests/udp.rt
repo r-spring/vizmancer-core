@@ -1,0 +1,223 @@
+// Udp over loopback: the documented contract, and the RFC 768 payload maximum.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::thread;
+use std::time::Duration;
+
+use net::udp::{Datagram, Udp, UdpLimits, MAX_DATAGRAM};
+use net::{SocketAddr, E_ARG, E_FULL, E_IO, E_LIMIT};
+
+fn wide() -> UdpLimits {
+    UdpLimits { recv_msgs: 16, recv_bytes: 131072, send_msgs: 16, send_bytes: 131072 }
+}
+
+#[unconfined]
+fn open(lim: UdpLimits) -> Udp {
+    match Udp::bind(SocketAddr::from(([127, 0, 0, 1], 0)), lim) {
+        Ok(udp) => udp,
+        Err(_) => panic!("bind"),
+    }
+}
+
+#[unconfined]
+fn addr_of(udp: &Udp) -> SocketAddr {
+    match udp.local_addr() {
+        Ok(addr) => addr,
+        Err(_) => panic!("local_addr"),
+    }
+}
+
+#[unconfined]
+fn pump(udp: &mut Udp) {
+    assert!(udp.poll().is_ok());
+}
+
+fn queue(udp: &mut Udp, to: SocketAddr, data: &[u8]) {
+    assert!(udp.send_to(to, data).is_ok());
+}
+
+fn code_of(result: Result<(), net::Fail>) -> i32 {
+    match result {
+        Ok(()) => 0,
+        Err(e) => e.code,
+    }
+}
+
+// Polls until one datagram is available.
+#[unconfined]
+fn wait_one(udp: &mut Udp) -> Datagram {
+    let mut tries = 0;
+    while tries < 2000 {
+        pump(udp);
+        if let Some(d) = udp.recv() {
+            return d;
+        }
+        thread::sleep(Duration::from_millis(1));
+        tries += 1;
+    }
+    panic!("no datagram")
+}
+
+// Polls until `count` datagrams have been discarded.
+#[unconfined]
+fn wait_dropped(udp: &mut Udp, count: u64) {
+    let mut tries = 0;
+    while tries < 2000 && udp.dropped() < count {
+        pump(udp);
+        thread::sleep(Duration::from_millis(1));
+        tries += 1;
+    }
+    assert!(udp.dropped() == count);
+}
+
+#[unconfined]
+fn zero_limits_are_refused() {
+    let mut i = 0;
+    while i < 4 {
+        let mut lim = wide();
+        if i == 0 {
+            lim.recv_msgs = 0;
+        } else if i == 1 {
+            lim.recv_bytes = 0;
+        } else if i == 2 {
+            lim.send_msgs = 0;
+        } else {
+            lim.send_bytes = 0;
+        }
+        match Udp::bind(SocketAddr::from(([127, 0, 0, 1], 0)), lim) {
+            Ok(_) => panic!("accepted a zero limit"),
+            Err(e) => assert!(e.code == E_ARG),
+        }
+        i += 1;
+    }
+}
+
+#[unconfined]
+fn boundaries_order_and_peer_are_kept() {
+    let mut a = open(wide());
+    let mut b = open(wide());
+    let from = addr_of(&a);
+    let to = addr_of(&b);
+    assert!(from.port() != 0);
+    queue(&mut a, to, b"one");
+    queue(&mut a, to, b"");
+    queue(&mut a, to, b"three");
+    assert!(a.pending() == 3);
+    pump(&mut a);
+    assert!(a.pending() == 0);
+    let first = wait_one(&mut b);
+    assert!(first.peer == from);
+    assert!(first.data.len() == 3 && first.data[0] == b'o' && first.data[2] == b'e');
+    let second = wait_one(&mut b);
+    assert!(second.data.len() == 0);
+    let third = wait_one(&mut b);
+    assert!(third.data.len() == 5 && third.data[0] == b't');
+    assert!(b.recv().is_none());
+    assert!(b.dropped() == 0);
+}
+
+#[unconfined]
+fn largest_datagram_passes_and_one_more_is_refused() {
+    let mut a = open(wide());
+    let mut b = open(wide());
+    let to = addr_of(&b);
+    let big = vec![7u8; MAX_DATAGRAM + 1];
+    assert!(MAX_DATAGRAM == 65507);
+    assert!(code_of(a.send_to(to, &big)) == E_LIMIT);
+    assert!(a.pending() == 0);
+    queue(&mut a, to, &big[..MAX_DATAGRAM]);
+    pump(&mut a);
+    let got = wait_one(&mut b);
+    assert!(got.data.len() == 65507);
+    assert!(got.data[65506] == 7);
+}
+
+#[unconfined]
+fn send_caps_give_full() {
+    let mut a = open(UdpLimits { recv_msgs: 4, recv_bytes: 64, send_msgs: 2, send_bytes: 8 });
+    let to = addr_of(&a);
+    assert!(code_of(a.send_to(to, b"123456789")) == E_LIMIT);
+    queue(&mut a, to, b"12345");
+    assert!(code_of(a.send_to(to, b"6789")) == E_FULL);
+    queue(&mut a, to, b"678");
+    assert!(code_of(a.send_to(to, b"")) == E_FULL);
+    assert!(a.pending() == 2);
+    pump(&mut a);
+    assert!(a.pending() == 0);
+    queue(&mut a, to, b"12345678");
+}
+
+#[unconfined]
+fn receive_byte_cap_drops_and_counts() {
+    let mut a = open(wide());
+    let mut b = open(UdpLimits { recv_msgs: 8, recv_bytes: 4, send_msgs: 1, send_bytes: 1 });
+    let to = addr_of(&b);
+    queue(&mut a, to, b"12345");
+    pump(&mut a);
+    wait_dropped(&mut b, 1);
+    assert!(b.recv().is_none());
+    queue(&mut a, to, b"1234");
+    pump(&mut a);
+    let got = wait_one(&mut b);
+    assert!(got.data.len() == 4);
+}
+
+#[unconfined]
+fn receive_count_cap_drops_and_counts() {
+    let mut a = open(wide());
+    let mut b = open(UdpLimits { recv_msgs: 1, recv_bytes: 64, send_msgs: 1, send_bytes: 1 });
+    let to = addr_of(&b);
+    queue(&mut a, to, b"x");
+    queue(&mut a, to, b"y");
+    pump(&mut a);
+    // the first stays queued, so the second has no room
+    wait_dropped(&mut b, 1);
+    match b.recv() {
+        Some(d) => assert!(d.data.len() == 1 && d.data[0] == b'x'),
+        None => panic!("lost the queued datagram"),
+    }
+    assert!(b.recv().is_none());
+}
+
+#[unconfined]
+fn refused_datagram_leaves_the_queue() {
+    let mut a = open(wide());
+    let mut b = open(wide());
+    let to = addr_of(&b);
+    // port 0 is not a destination
+    queue(&mut a, SocketAddr::from(([127, 0, 0, 1], 0)), b"bad");
+    queue(&mut a, to, b"good");
+    assert!(code_of(a.poll()) == E_IO);
+    assert!(a.pending() == 0);
+    let got = wait_one(&mut b);
+    assert!(got.data.len() == 4);
+}
+
+#[unconfined]
+fn broadcast_can_be_switched() {
+    let a = open(wide());
+    assert!(a.set_broadcast(true).is_ok());
+    assert!(a.set_broadcast(false).is_ok());
+}
+
+#[unconfined]
+fn main() -> u8 {
+    println!("zero_limits_are_refused");
+    zero_limits_are_refused();
+    println!("boundaries_order_and_peer_are_kept");
+    boundaries_order_and_peer_are_kept();
+    println!("largest_datagram_passes_and_one_more_is_refused");
+    largest_datagram_passes_and_one_more_is_refused();
+    println!("send_caps_give_full");
+    send_caps_give_full();
+    println!("receive_byte_cap_drops_and_counts");
+    receive_byte_cap_drops_and_counts();
+    println!("receive_count_cap_drops_and_counts");
+    receive_count_cap_drops_and_counts();
+    println!("refused_datagram_leaves_the_queue");
+    refused_datagram_leaves_the_queue();
+    println!("broadcast_can_be_switched");
+    broadcast_can_be_switched();
+    0
+}

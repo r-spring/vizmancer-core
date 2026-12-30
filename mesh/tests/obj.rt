@@ -1,0 +1,156 @@
+// OBJ tests. Headless. Status: UNCHECKED.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use mesh::{obj_read, obj_write, valid, Mesh};
+
+fn check_obj_triangle_roundtrip_exact() -> bool {
+    let m = Mesh {
+        pos: vec![0.1, -0.0, 1.0e-20, 1.0e20, 0.0, 0.0, 0.0, 1.0, 0.0],
+        nrm: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+        uv: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+        idx: vec![0, 1, 2],
+    };
+    let b = match obj_write(&m) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let r = match obj_read(&b) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if r.pos != m.pos {
+        return false;
+    }
+    if r.nrm != m.nrm {
+        return false;
+    }
+    if r.uv != m.uv {
+        return false;
+    }
+    if r.idx != m.idx {
+        return false;
+    }
+    true
+}
+
+fn check_obj_quad_is_fanned() -> bool {
+    let r = match obj_read(b"# quad\r\no q\r\nv 0 0 0\r\nv 1 0 0\r\nv 1 1 0\r\nv 0 1 0\r\nf 1 2 3 4\r\n") {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if r.idx != vec![0, 1, 2, 0, 2, 3] {
+        return false;
+    }
+    true
+}
+
+fn check_obj_negative_index() -> bool {
+    let r = match obj_read(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 1\nf -3//-1 -2//-1 -1//-1\n") {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if r.idx != vec![0, 1, 2] {
+        return false;
+    }
+    if r.nrm.len() != 9 {
+        return false;
+    }
+    true
+}
+
+fn check_obj_bad_index_is_err() -> bool {
+    if !obj_read(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 4\n").is_err() {
+        return false;
+    }
+    if !obj_read(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n").is_err() {
+        return false;
+    }
+    if !obj_read(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf -4 1 2\n").is_err() {
+        return false;
+    }
+    true
+}
+
+fn check_obj_conflicting_normals_are_unsupported() -> bool {
+    let text = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 1\nvn 0 1 0\nf 1//1 2//1 3//1\nf 1//2 2//1 3//1\n";
+    match obj_read(text) {
+        Ok(_) => return false,
+        Err(e) => {
+            if e.code != 2 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn check_obj_garbage_is_err() -> bool {
+    if !obj_read(&[255, 0, 7]).is_err() {
+        return false;
+    }
+    if !obj_read(b"v a b c\n").is_err() {
+        return false;
+    }
+    if !obj_read(b"v 0 0\n").is_err() {
+        return false;
+    }
+    true
+}
+
+fn check_obj_cut_face_is_err() -> bool {
+    obj_read(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2\n").is_err()
+}
+
+fn check_obj_cut_index_is_err() -> bool {
+    obj_read(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 x\n").is_err()
+}
+
+fn check_obj_complete_file_without_final_newline_is_ok() -> bool {
+    match obj_read(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3") {
+        Ok(m) => valid(&m) && m.idx.len() == 3,
+        Err(_) => false,
+    }
+}
+
+fn check_obj_error_names_the_line() -> bool {
+    // The comment counts as line 1, so the bad face is on line 4.
+    match obj_read(b"# tri\nv 0 0 0\nv 1 0 0\nf 1 2 x\n") {
+        Ok(_) => false,
+        Err(e) => e.code == 1 && e.msg == String::from("obj_read: line 4: bad face index"),
+    }
+}
+
+fn main() -> u8 {
+    if !check_obj_triangle_roundtrip_exact() {
+        return 1;
+    }
+    if !check_obj_quad_is_fanned() {
+        return 2;
+    }
+    if !check_obj_negative_index() {
+        return 3;
+    }
+    if !check_obj_bad_index_is_err() {
+        return 4;
+    }
+    if !check_obj_conflicting_normals_are_unsupported() {
+        return 5;
+    }
+    if !check_obj_garbage_is_err() {
+        return 6;
+    }
+    if !check_obj_cut_face_is_err() {
+        return 7;
+    }
+    if !check_obj_cut_index_is_err() {
+        return 8;
+    }
+    if !check_obj_complete_file_without_final_newline_is_ok() {
+        return 9;
+    }
+    if !check_obj_error_names_the_line() {
+        return 10;
+    }
+    0
+}

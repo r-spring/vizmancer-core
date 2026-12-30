@@ -1,0 +1,206 @@
+// Gradient (Perlin-style) and value noise.
+// Dialect: integer ops are explicit wrapping ops; floats may be NaN.
+//
+// Range arguments (mathematical; final clamps absorb rounding and NaN):
+//   2D gradients have components in {-1,0,1}, so the blend is at most 1.
+//   3D edge gradients can blend to about 1.04, hence SCALE3.
+// Non-finite coordinates give 0.
+//
+#![dialect(Rust)]
+
+use crate::Fail;
+
+const MAX_OCTAVES: u32 = 16;
+const SCALE3: f32 = 0.964;
+const MAX_24_BITS: f32 = 16777215.0;
+
+// One hashing round. For fixed `v`, a bijection of `h`.
+#[total]
+fn mix(h: u32, v: u32) -> u32 {
+    let a = (h ^ v).wrapping_mul(0xBB67_AE85);
+    let b = (a ^ (a >> 15)).wrapping_mul(0x3C6E_F373);
+    b ^ (b >> 13)
+}
+
+#[total]
+pub fn hash2(ix: i32, iy: i32, seed: u32) -> u32 {
+    let h = mix(seed ^ 0x6A09_E667, ix as u32);
+    let h = mix(h, iy as u32);
+    let h = h.wrapping_mul(0x9E37_79B9);
+    h ^ (h >> 16)
+}
+
+#[total]
+fn hash3(ix: i32, iy: i32, iz: i32, seed: u32) -> u32 {
+    hash2(ix, iy, hash2(iz, 0x5BD1, seed))
+}
+
+#[total]
+pub fn fade(t: f32) -> f32 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+#[total]
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + t * (b - a)
+}
+
+// Lattice cell of a finite `x` and the offset in [0, 1] within it.
+// The cell saturates at the i32 limits; such floats are integers, so the offset is 0.
+#[total]
+fn split(x: f32) -> (i32, f32) {
+    let base = x.floor();
+    (base as i32, x - base)
+}
+
+// NaN maps to 0.
+#[total]
+fn clamp_signed(v: f32) -> f32 {
+    if v >= -1.0 && v <= 1.0 {
+        v
+    } else if v > 1.0 {
+        1.0
+    } else if v < -1.0 {
+        -1.0
+    } else {
+        0.0
+    }
+}
+
+// NaN maps to 0.
+#[total]
+fn clamp_unit(v: f32) -> f32 {
+    if v >= 0.0 && v <= 1.0 {
+        v
+    } else if v > 1.0 {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+// Dot product of (x, y) with one of the 8 neighbor directions.
+#[total]
+fn grad2(h: u32, x: f32, y: f32) -> f32 {
+    match h >> 29 {
+        0 => x + y,
+        1 => y - x,
+        2 => x - y,
+        3 => 0.0 - x - y,
+        4 => x,
+        5 => 0.0 - x,
+        6 => y,
+        _ => 0.0 - y,
+    }
+}
+
+// Dot product of (x, y, z) with one of the 12 cube edge directions.
+#[total]
+fn grad3(h: u32, x: f32, y: f32, z: f32) -> f32 {
+    let k = (h >> 8) % 12;
+    let (a, b) = if k < 4 {
+        (x, y)
+    } else if k < 8 {
+        (x, z)
+    } else {
+        (y, z)
+    };
+    let sa = if k & 1 == 0 { a } else { 0.0 - a };
+    let sb = if k & 2 == 0 { b } else { 0.0 - b };
+    sa + sb
+}
+
+#[total]
+pub fn perlin2(x: f32, y: f32, seed: u32) -> f32 {
+    if !x.is_finite() || !y.is_finite() {
+        return 0.0;
+    }
+    let (ix, tx) = split(x);
+    let (iy, ty) = split(y);
+    let jx = ix.wrapping_add(1);
+    let jy = iy.wrapping_add(1);
+    let n00 = grad2(hash2(ix, iy, seed), tx, ty);
+    let n10 = grad2(hash2(jx, iy, seed), tx - 1.0, ty);
+    let n01 = grad2(hash2(ix, jy, seed), tx, ty - 1.0);
+    let n11 = grad2(hash2(jx, jy, seed), tx - 1.0, ty - 1.0);
+    let u = fade(tx);
+    let v = fade(ty);
+    clamp_signed(lerp(lerp(n00, n10, u), lerp(n01, n11, u), v))
+}
+
+#[total]
+pub fn perlin3(x: f32, y: f32, z: f32, seed: u32) -> f32 {
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        return 0.0;
+    }
+    let (ix, tx) = split(x);
+    let (iy, ty) = split(y);
+    let (iz, tz) = split(z);
+    let jx = ix.wrapping_add(1);
+    let jy = iy.wrapping_add(1);
+    let jz = iz.wrapping_add(1);
+    let n000 = grad3(hash3(ix, iy, iz, seed), tx, ty, tz);
+    let n100 = grad3(hash3(jx, iy, iz, seed), tx - 1.0, ty, tz);
+    let n010 = grad3(hash3(ix, jy, iz, seed), tx, ty - 1.0, tz);
+    let n110 = grad3(hash3(jx, jy, iz, seed), tx - 1.0, ty - 1.0, tz);
+    let n001 = grad3(hash3(ix, iy, jz, seed), tx, ty, tz - 1.0);
+    let n101 = grad3(hash3(jx, iy, jz, seed), tx - 1.0, ty, tz - 1.0);
+    let n011 = grad3(hash3(ix, jy, jz, seed), tx, ty - 1.0, tz - 1.0);
+    let n111 = grad3(hash3(jx, jy, jz, seed), tx - 1.0, ty - 1.0, tz - 1.0);
+    let u = fade(tx);
+    let v = fade(ty);
+    let w = fade(tz);
+    let near = lerp(lerp(n000, n100, u), lerp(n010, n110, u), v);
+    let far = lerp(lerp(n001, n101, u), lerp(n011, n111, u), v);
+    clamp_signed(SCALE3 * lerp(near, far, w))
+}
+
+// Value at a lattice point, from the top 24 bits of the hash.
+#[total]
+fn corner(ix: i32, iy: i32, seed: u32) -> f32 {
+    (hash2(ix, iy, seed) >> 8) as f32 / MAX_24_BITS
+}
+
+#[total]
+pub fn value2(x: f32, y: f32, seed: u32) -> f32 {
+    if !x.is_finite() || !y.is_finite() {
+        return 0.0;
+    }
+    let (ix, tx) = split(x);
+    let (iy, ty) = split(y);
+    let jx = ix.wrapping_add(1);
+    let jy = iy.wrapping_add(1);
+    let u = fade(tx);
+    let v = fade(ty);
+    let low = lerp(corner(ix, iy, seed), corner(jx, iy, seed), u);
+    let high = lerp(corner(ix, jy, seed), corner(jx, jy, seed), u);
+    clamp_unit(lerp(low, high, v))
+}
+
+// Raw sum of octaves, not normalized. `lacunarity` and `gain` are not validated:
+// an octave with non-finite coordinates adds 0, and the sum may be infinite or NaN.
+#[total]
+pub fn fbm2(
+    x: f32,
+    y: f32,
+    seed: u32,
+    octaves: u32,
+    lacunarity: f32,
+    gain: f32,
+) -> Result<f32, Fail>
+    ensures rejects { (octaves ≡ 0 ⊎ 16 < octaves) → (v : _) → result ≢ Ok v }
+    ensures code7 { (e : _) → result ≡ Err e → e.code ≡ pos 7 }
+{
+    if octaves == 0 || octaves > MAX_OCTAVES {
+        return Err(Fail { code: 7, msg: String::from("noise: octaves must be 1..=16") });
+    }
+    let mut sum = 0.0;
+    let mut amplitude = 1.0;
+    let mut frequency = 1.0;
+    for _ in 0..octaves {
+        sum += amplitude * perlin2(x * frequency, y * frequency, seed);
+        amplitude *= gain;
+        frequency *= lacunarity;
+    }
+    Ok(sum)
+}

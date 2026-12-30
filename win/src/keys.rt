@@ -1,0 +1,285 @@
+//! Keycodes to keysyms and characters, from the server's keyboard and modifier maps.
+//! Source: X11 protocol, section 5 (Keyboards), Appendix A (KEYSYM Encoding), GetKeyboardMapping and
+//! GetModifierMapping; XKB protocol (group in core state bits 13-14).
+
+#![dialect(Rust)]
+
+use crate::legacy;
+use crate::wire::{u32_at, u8_at};
+
+const SHIFT: u16 = 0x1;
+const LOCK: u16 = 0x2;
+const CONTROL: u16 = 0x4;
+const MOD1: u16 = 0x8;
+const MOD4: u16 = 0x40;
+const XKB_GROUP: u16 = 0x6000;
+
+const NUM_LOCK: u32 = 0xff7f;
+const MODE_SWITCH: u32 = 0xff7e;
+const LEVEL3_SHIFT: u32 = 0xfe03;
+const ALT_L: u32 = 0xffe9;
+const ALT_R: u32 = 0xffea;
+const SUPER_L: u32 = 0xffeb;
+const SUPER_R: u32 = 0xffec;
+const CAPS_LOCK: u32 = 0xffe5;
+const SHIFT_LOCK: u32 = 0xffe6;
+
+const UNICODE: u32 = 0x0100_0000;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Keys {
+    min_key: u8,
+    per: usize,
+    syms: Vec<u32>,
+    num_lock: u16,
+    mode_switch: u16,
+    level3: u16,
+    alt: u16,
+    logo: u16,
+    caps_lock: bool,
+    shift_lock: bool,
+}
+
+impl Keys {
+    /// No map yet: every key is NoSymbol, Alt and Super sit where they usually do.
+    pub(crate) fn none() -> Keys {
+        Keys {
+            min_key: 0,
+            per: 0,
+            syms: Vec::new(),
+            num_lock: 0,
+            mode_switch: 0,
+            level3: 0,
+            alt: MOD1,
+            logo: MOD4,
+            caps_lock: false,
+            shift_lock: false,
+        }
+    }
+
+    /// Both arguments are whole replies. `None` if either is shorter than it says.
+    pub(crate) fn new(min_key: u8, mapping_reply: &[u8], modifier_reply: &[u8]) -> Option<Keys> {
+        let mut keys = Keys::none();
+        keys.min_key = min_key;
+        keys.per = u8_at(mapping_reply, 1)? as usize;
+        let words = u32_at(mapping_reply, 4)? as usize;
+        if keys.per == 0 || mapping_reply.len() < words.checked_mul(4)?.checked_add(32)? {
+            return None;
+        }
+        for k in 0..words {
+            keys.syms.push(u32_at(mapping_reply, k.saturating_mul(4).saturating_add(32))?);
+        }
+
+        let width = u8_at(modifier_reply, 1)? as usize;
+        let codes = modifier_reply.get(32..width.saturating_mul(8).saturating_add(32))?;
+        keys.lock_meaning(codes, width);
+        keys.num_lock = keys.holders(codes, width, NUM_LOCK);
+        keys.mode_switch = keys.holders(codes, width, MODE_SWITCH);
+        keys.level3 = keys.holders(codes, width, LEVEL3_SHIFT);
+        let alt = keys.holders(codes, width, ALT_L) | keys.holders(codes, width, ALT_R);
+        if alt != 0 {
+            keys.alt = alt;
+        }
+        let logo = keys.holders(codes, width, SUPER_L) | keys.holders(codes, width, SUPER_R);
+        if logo != 0 {
+            keys.logo = logo;
+        }
+        Some(keys)
+    }
+
+    /// Lock means CapsLock if it holds Caps_Lock, else ShiftLock if it holds Shift_Lock, else nothing.
+    fn lock_meaning(&mut self, codes: &[u8], width: usize) {
+        self.caps_lock = self.modifier_holds(codes, width, 1, CAPS_LOCK);
+        self.shift_lock = !self.caps_lock && self.modifier_holds(codes, width, 1, SHIFT_LOCK);
+    }
+
+    /// The state bits of Mod1..Mod5 that have a key with this keysym.
+    fn holders(&self, codes: &[u8], width: usize, wanted: u32) -> u16 {
+        let mut mask = 0;
+        let mut bit = MOD1;
+        for modifier in 3..8 {
+            if self.modifier_holds(codes, width, modifier, wanted) {
+                mask |= bit;
+            }
+            bit = bit.wrapping_mul(2);
+        }
+        mask
+    }
+
+    fn modifier_holds(&self, codes: &[u8], width: usize, modifier: usize, wanted: u32) -> bool {
+        let first = modifier.saturating_mul(width);
+        for k in 0..width {
+            let code = match codes.get(first.saturating_add(k)) {
+                Some(&code) => code,
+                None => return false,
+            };
+            // Keycode 0 marks an unused slot.
+            if code != 0 {
+                for i in 0..self.per {
+                    if self.listed(code, i) == wanted {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// The `i`th keysym of a key as the server lists it, 0 (NoSymbol) if there is none.
+    fn listed(&self, code: u8, i: usize) -> u32 {
+        if code < self.min_key || i >= self.per {
+            return 0;
+        }
+        let key = code.saturating_sub(self.min_key) as usize;
+        let at = key.saturating_mul(self.per).saturating_add(i);
+        match self.syms.get(at) {
+            Some(&sym) => sym,
+            None => 0,
+        }
+    }
+
+    /// The effective keysym of a key under `state`, 0 if it has none.
+    pub(crate) fn sym(&self, code: u8, state: u16) -> u32 {
+        let second = state & (self.mode_switch | XKB_GROUP) != 0;
+        let mut base = 0;
+        let mut a = self.listed(code, 0);
+        let mut b = self.listed(code, 1);
+        if second {
+            let c = self.listed(code, 2);
+            let d = self.listed(code, 3);
+            if c != 0 || d != 0 {
+                base = 2;
+                a = c;
+                b = d;
+            }
+        }
+        if state & self.level3 != 0 {
+            let c = self.listed(code, base + 4);
+            let d = self.listed(code, base + 5);
+            if c != 0 || d != 0 {
+                a = c;
+                b = d;
+            }
+        }
+        if b == 0 {
+            b = uppercase_sym(a);
+        }
+
+        let locked = state & LOCK != 0;
+        let shift = state & SHIFT != 0 || (locked && self.shift_lock);
+        if state & self.num_lock != 0 && is_keypad(b) {
+            if shift { a } else { b }
+        } else if is_case_pair(a, b) {
+            if shift != (locked && self.caps_lock) { b } else { a }
+        } else if shift {
+            b
+        } else {
+            a
+        }
+    }
+
+    /// Bit 0 Shift, 1 Control, 2 Alt, 3 Super.
+    pub(crate) fn mods(&self, state: u16) -> u32 {
+        let mut mods = 0;
+        if state & SHIFT != 0 {
+            mods |= 1;
+        }
+        if state & CONTROL != 0 {
+            mods |= 2;
+        }
+        if state & self.alt != 0 {
+            mods |= 4;
+        }
+        if state & self.logo != 0 {
+            mods |= 8;
+        }
+        mods
+    }
+}
+
+fn is_keypad(sym: u32) -> bool {
+    (0xff80..=0xffbd).contains(&sym) || (0x1100_0000..=0x1100_ffff).contains(&sym)
+}
+
+/// The one-character uppercase, or the character itself (as for U+00DF, whose uppercase is two).
+fn upper(c: char) -> char {
+    let mut mapped = c.to_uppercase();
+    let first = mapped.next();
+    if mapped.next().is_some() {
+        return c;
+    }
+    match first {
+        Some(up) => up,
+        None => c,
+    }
+}
+
+fn is_case_pair(a: u32, b: u32) -> bool {
+    match (char_of(a), char_of(b)) {
+        (Some(low), Some(high)) => low != high && upper(low) == high,
+        _ => false,
+    }
+}
+
+/// The keysym of the uppercase form, or `sym` itself if it has none.
+fn uppercase_sym(sym: u32) -> u32 {
+    let low = match char_of(sym) {
+        Some(c) => c,
+        None => return sym,
+    };
+    let high = upper(low);
+    if high == low {
+        return sym;
+    }
+    let point = high as u32;
+    if point <= 0xff {
+        return point;
+    }
+    // A legacy or Latin-1 letter keeps to the legacy sets where Appendix A has its capital.
+    if sym < UNICODE && point <= 0xffff {
+        for &entry in legacy::TABLE.iter() {
+            if entry & 0xffff == point {
+                return entry >> 16;
+            }
+        }
+    }
+    // Latin-1 letters whose capital has no keysym of its own (U+00B5) aren't a pair.
+    if sym <= 0xff {
+        return sym;
+    }
+    point.saturating_add(UNICODE)
+}
+
+/// The character a keysym types, if any. Never a control character.
+pub(crate) fn char_of(sym: u32) -> Option<char> {
+    match sym {
+        0x20..=0x7e | 0xa0..=0xff => char::from_u32(sym),
+        0x0100_0100..=0x0110_ffff => char::from_u32(sym.wrapping_sub(UNICODE)),
+        // The keypad's printing keys sit 0xff80 above their ASCII.
+        0xff80 => Some(' '),
+        0xffaa..=0xffb9 | 0xffbd => char::from_u32(sym.wrapping_sub(0xff80)),
+        _ => legacy_char(sym),
+    }
+}
+
+fn legacy_char(sym: u32) -> Option<char> {
+    let mut low = 0;
+    let mut high = legacy::TABLE.len();
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let entry = match legacy::TABLE.get(middle) {
+            Some(&entry) => entry,
+            None => return None,
+        };
+        let found = entry >> 16;
+        if found == sym {
+            return char::from_u32(entry & 0xffff);
+        }
+        if found < sym {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    None
+}

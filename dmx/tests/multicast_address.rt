@@ -1,0 +1,33 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+// sACN: multicast address is 239.255.hi.lo; bad universes are rejected.
+// exit 0 = pass; any other code = the check that failed.
+
+use dmx::*;
+
+fn is(universe: u16, hi: u8, lo: u8) -> bool {
+    match sacn_multicast_ip(universe) {
+        Ok(ip) => ip[0] == 239 && ip[1] == 255 && ip[2] == hi && ip[3] == lo,
+        Err(_) => false,
+    }
+}
+
+fn main() -> u8 {
+    if !is(1, 0, 1) {
+        return 1;
+    }
+    if !is(256, 1, 0) {
+        return 2;
+    }
+    if !is(63999, 249, 255) {
+        return 3;
+    }
+    if sacn_multicast_ip(0).is_ok() {
+        return 4;
+    }
+    if sacn_multicast_ip(64000).is_ok() {
+        return 5;
+    }
+    0
+}

@@ -1,0 +1,201 @@
+// Non-blocking UDP with bounded datagram queues.
+// Contract: datagrams keep their boundaries; a full send queue -> E_FULL;
+// an inbound datagram that does not fit the receive queue is discarded and counted.
+// Source: RFC 768 (UDP); std::net only.
+
+use std::collections::VecDeque;
+use std::io::ErrorKind;
+use std::net::UdpSocket;
+
+use crate::{fail, Fail, SocketAddr};
+
+pub const MAX_DATAGRAM: usize = 65507; // IPv4 UDP payload maximum
+
+// Above any UDP payload (IPv6 allows 65527), so the OS never truncates.
+const READ_BUF: usize = 65536;
+
+#[derive(Clone, Copy)]
+pub struct UdpLimits {
+    pub recv_msgs: usize,
+    pub recv_bytes: usize,
+    pub send_msgs: usize,
+    pub send_bytes: usize,
+}
+
+#[derive(Drop)]
+pub struct Datagram {
+    pub peer: SocketAddr, // source on receive, destination on send
+    pub data: Vec<u8>,
+}
+
+pub struct Udp {
+    sock: UdpSocket,
+    lim: UdpLimits,
+    rx: VecDeque<Datagram>,
+    tx: VecDeque<Datagram>,
+    rx_bytes: usize, // sum of data lengths in rx; <= lim.recv_bytes
+    tx_bytes: usize, // sum of data lengths in tx; <= lim.send_bytes
+    dropped: u64,
+    buf: Vec<u8>, // receive scratch, READ_BUF bytes
+}
+
+impl Udp {
+    /// Bound, non-blocking. E_ARG if any limit is 0.
+    #[unconfined]
+    pub fn bind(addr: SocketAddr, lim: UdpLimits) -> Result<Udp, Fail> {
+        if lim.recv_msgs == 0 || lim.recv_bytes == 0 || lim.send_msgs == 0 || lim.send_bytes == 0 {
+            return Err(fail(crate::E_ARG, "zero limit"));
+        }
+        let sock = match UdpSocket::bind(addr) {
+            Ok(sock) => sock,
+            Err(_) => return Err(fail(crate::E_IO, "bind failed")),
+        };
+        if sock.set_nonblocking(true).is_err() {
+            return Err(fail(crate::E_IO, "set_nonblocking failed"));
+        }
+        Ok(Udp {
+            sock,
+            lim,
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+            rx_bytes: 0,
+            tx_bytes: 0,
+            dropped: 0,
+            buf: vec![0u8; READ_BUF],
+        })
+    }
+
+    #[unconfined]
+    pub fn local_addr(&self) -> Result<SocketAddr, Fail> {
+        match self.sock.local_addr() {
+            Ok(addr) => Ok(addr),
+            Err(_) => Err(fail(crate::E_IO, "local_addr failed")),
+        }
+    }
+
+    /// Allows sending to broadcast addresses.
+    #[unconfined]
+    pub fn set_broadcast(&self, on: bool) -> Result<(), Fail> {
+        match self.sock.set_broadcast(on) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(fail(crate::E_IO, "set_broadcast failed")),
+        }
+    }
+
+    /// Queues one datagram. E_LIMIT if data.len() > MAX_DATAGRAM or send_bytes; E_FULL if either send cap would be exceeded.
+    pub fn send_to(&mut self, peer: SocketAddr, data: &[u8]) -> Result<(), Fail> {
+        if data.len() > MAX_DATAGRAM || data.len() > self.lim.send_bytes {
+            return Err(fail(crate::E_LIMIT, "datagram too long"));
+        }
+        let room = self.lim.send_bytes.saturating_sub(self.tx_bytes);
+        if self.tx.len() >= self.lim.send_msgs || data.len() > room {
+            return Err(fail(crate::E_FULL, "send queue full"));
+        }
+        let mut copy = Vec::new();
+        copy.extend_from_slice(data);
+        self.tx_bytes = self.tx_bytes.saturating_add(data.len());
+        self.tx.push_back(Datagram { peer, data: copy });
+        Ok(())
+    }
+
+    /// Pump: sends queued datagrams until would-block, then receives at most recv_msgs datagrams.
+    /// A datagram the OS refuses is removed from the queue and reported as E_IO.
+    #[unconfined]
+    pub fn poll(&mut self) -> Result<(), Fail> {
+        let sent = self.flush();
+        let received = self.fill();
+        match sent {
+            Ok(()) => received,
+            Err(e) => Err(e),
+        }
+    }
+
+    // Sends until the queue is empty or the socket would block.
+    #[unconfined]
+    fn flush(&mut self) -> Result<(), Fail> {
+        let mut refused = false;
+        loop {
+            let result = match self.tx.front() {
+                Some(d) => self.sock.send_to(&d.data, d.peer),
+                None => break,
+            };
+            match result {
+                Ok(_) => self.pop_tx(),
+                Err(e) => match e.kind() {
+                    ErrorKind::WouldBlock => break,
+                    ErrorKind::Interrupted => {}
+                    _ => {
+                        self.pop_tx();
+                        refused = true;
+                    }
+                },
+            }
+        }
+        if refused {
+            return Err(fail(crate::E_IO, "send failed"));
+        }
+        Ok(())
+    }
+
+    fn pop_tx(&mut self) {
+        if let Some(d) = self.tx.pop_front() {
+            self.tx_bytes = self.tx_bytes.saturating_sub(d.data.len());
+        }
+    }
+
+    // Takes at most recv_msgs datagrams from the socket.
+    #[unconfined]
+    fn fill(&mut self) -> Result<(), Fail> {
+        let mut taken = 0;
+        while taken < self.lim.recv_msgs {
+            match self.sock.recv_from(&mut self.buf) {
+                Ok((n, peer)) => {
+                    taken += 1;
+                    self.store(n, peer);
+                }
+                Err(e) => match e.kind() {
+                    ErrorKind::WouldBlock => break,
+                    ErrorKind::Interrupted => {}
+                    _ => return Err(fail(crate::E_IO, "receive failed")),
+                },
+            }
+        }
+        Ok(())
+    }
+
+    // Queues buf[..n], or counts it as dropped if it does not fit.
+    fn store(&mut self, n: usize, peer: SocketAddr) {
+        let room = self.lim.recv_bytes.saturating_sub(self.rx_bytes);
+        if self.rx.len() < self.lim.recv_msgs && n <= room {
+            if let Some(bytes) = self.buf.get(..n) {
+                let mut data = Vec::new();
+                data.extend_from_slice(bytes);
+                self.rx_bytes = self.rx_bytes.saturating_add(n);
+                self.rx.push_back(Datagram { peer, data });
+                return;
+            }
+        }
+        self.dropped = self.dropped.saturating_add(1);
+    }
+
+    /// Oldest received datagram.
+    pub fn recv(&mut self) -> Option<Datagram> {
+        match self.rx.pop_front() {
+            Some(d) => {
+                self.rx_bytes = self.rx_bytes.saturating_sub(d.data.len());
+                Some(d)
+            }
+            None => None,
+        }
+    }
+
+    /// Datagrams queued to send.
+    pub fn pending(&self) -> usize {
+        self.tx.len()
+    }
+
+    /// Inbound datagrams discarded since bind (saturating).
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+}

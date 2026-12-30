@@ -1,0 +1,66 @@
+#![dialect(Rust)]
+
+use crate::auth::find_cookie;
+use crate::display::{Display, parse_display};
+
+fn record(family: u16, address: &[u8], number: &[u8], name: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&family.to_be_bytes());
+    for field in [address, number, name, data] {
+        out.extend_from_slice(&(field.len() as u16).to_be_bytes());
+        out.extend_from_slice(field);
+    }
+    out
+}
+
+const COOKIE: &[u8] = b"MIT-MAGIC-COOKIE-1";
+
+#[test]
+fn local_display_names_parse() {
+    assert_eq!(parse_display(":0"), Some(Display { number: 0, screen: 0 }));
+    assert_eq!(parse_display("unix:12.3"), Some(Display { number: 12, screen: 3 }));
+    assert_eq!(parse_display(":4294967295"), Some(Display { number: u32::MAX, screen: 0 }));
+}
+
+#[test]
+fn remote_or_malformed_display_names_are_refused() {
+    for text in [
+        "", ":", "0", "host:0", "localhost:10.0", "::0", ":a", ":-1", ":+1", ": 1", ":1.", ":.1", ":1.2.3",
+        ":4294967296", ":0.4294967296",
+    ] {
+        assert_eq!(parse_display(text), None, "{text}");
+    }
+}
+
+#[test]
+fn an_exact_local_cookie_wins_over_a_wild_one() {
+    let mut file = record(65535, b"", b"", COOKIE, b"wild");
+    file.extend(record(256, b"other", b"1", COOKIE, b"elsewhere"));
+    file.extend(record(256, b"box", b"2", COOKIE, b"display two"));
+    file.extend(record(256, b"box", b"1", b"XDM-AUTHORIZATION-1", b"other kind"));
+    file.extend(record(256, b"box", b"1", COOKIE, b"mine"));
+    assert_eq!(find_cookie(&file, b"box", 1), Some(b"mine".to_vec()));
+    assert_eq!(find_cookie(&file, b"box", 3), Some(b"wild".to_vec()));
+}
+
+#[test]
+fn an_empty_number_matches_every_display() {
+    let file = record(256, b"box", b"", COOKIE, b"any");
+    assert_eq!(find_cookie(&file, b"box", 57), Some(b"any".to_vec()));
+    assert_eq!(find_cookie(&file, b"bo", 57), None);
+}
+
+#[test]
+fn a_truncated_or_garbage_file_keeps_what_matched_before_it() {
+    let good = record(65535, b"", b"0", COOKIE, b"wild");
+    let next = record(256, b"box", b"0", COOKIE, b"mine");
+    for cut in 0..next.len() {
+        let mut file = good.clone();
+        file.extend_from_slice(&next[..cut]);
+        assert_eq!(find_cookie(&file, b"box", 0), Some(b"wild".to_vec()));
+    }
+    for cut in 0..good.len() {
+        assert_eq!(find_cookie(&good[..cut], b"box", 0), None);
+    }
+    assert_eq!(find_cookie(&[0xff; 40], b"box", 0), None);
+}

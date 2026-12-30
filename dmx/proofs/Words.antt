@@ -1,0 +1,89 @@
+-- dmx lemmas: shifts and masks as arithmetic; reads by index.
+-- STATUS: proofs pass (check.sh real steps, rattle 3237c1496).
+
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_take
+from native.Bits use
+    bit_and-bit_not-two-pow-sub-one, bit_and-two-pow-sub-one, bit_or_comm, mul-two-pow-bit_or
+from native.List use drop, get_elem?, get_or, length, take
+from native.Nat use mod-eq_of_lt
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- masks
+
+pub low_seven : (x : ℕ) → bit_and x 127 ≡ x % 128
+low_seven = bit_and-two-pow-sub-one 7
+
+pub low_byte : (x : ℕ) → bit_and x 255 ≡ x % 256
+low_byte = bit_and-two-pow-sub-one 8
+
+pub low_twelve : (x : ℕ) → bit_and x 4095 ≡ x % 4096
+low_twelve = bit_and-two-pow-sub-one 12
+
+pub high_nibble : (x : ℕ) → x < 65536 → bit_and x 61440 ≡ x / 4096 * 4096
+high_nibble x h = bit_and-bit_not-two-pow-sub-one 16 12 x h
+
+pub with_nibble : (n : ℕ) → n < 4096 → bit_or 28672 n ≡ 28672 + n
+with_nibble n h = mul-two-pow-bit_or 12 7 n h
+
+-- ---- joined bytes
+
+pub join_high : (x y : ℕ) → x < 256 → y < 256 → bit_or (x * 2 ^ 8 % 2 ^ 16) y ≡ x * 256 + y
+join_high x y hx hy =
+    let fits : x * 256 < 65536 = omega hx in
+    ap (λ w. bit_or w y) (mod-eq_of_lt fits) ∙ mul-two-pow-bit_or 8 x y hy
+
+pub join_low : (x y : ℕ) → x < 256 → y < 256 → bit_or y (x * 2 ^ 8 % 2 ^ 16) ≡ y + x * 256
+join_low x y hx hy =
+    let turned : x * 256 + y ≡ y + x * 256 = omega in
+    bit_or_comm y (x * 2 ^ 8 % 2 ^ 16) ∙ join_high x y hx hy ∙ turned
+
+pub join_four : (a b c e : ℕ)
+    → a < 256
+    → b < 256
+    → c < 256
+    → e < 256
+    → bit_or (bit_or (bit_or (a * 2 ^ 24 % 2 ^ 32) (b * 2 ^ 16 % 2 ^ 32)) (c * 2 ^ 8 % 2 ^ 32)) e
+    ≡ a * 16777216 + b * 65536 + c * 256 + e
+join_four a b c e ha hb hc he =
+    let fa : a * 16777216 < 4294967296 = omega ha in
+    let fb : b * 65536 < 4294967296 = omega hb in
+    let fc : c * 256 < 4294967296 = omega hc in
+    let sb : b * 65536 < 16777216 = omega hb in
+    let sc : c * 256 < 65536 = omega hc in
+    let one : bit_or (a * 2 ^ 24 % 2 ^ 32) (b * 2 ^ 16 % 2 ^ 32) ≡ (a * 256 + b) * 65536 =
+      ap₂ bit_or (mod-eq_of_lt fa) (mod-eq_of_lt fb)
+      ∙ mul-two-pow-bit_or 24 a (b * 65536) sb
+      ∙ omega in
+    let next :
+      bit_or ((a * 256 + b) * 65536) (c * 2 ^ 8 % 2 ^ 32) ≡ ((a * 256 + b) * 256 + c) * 256 =
+      ap (bit_or ((a * 256 + b) * 65536)) (mod-eq_of_lt fc)
+      ∙ mul-two-pow-bit_or 16 (a * 256 + b) (c * 256) sc
+      ∙ omega in
+    ap (λ w. bit_or (bit_or w (c * 2 ^ 8 % 2 ^ 32)) e) one
+    ∙ ap (λ w. bit_or w e) next
+    ∙ mul-two-pow-bit_or 8 ((a * 256 + b) * 256 + c) e he
+    ∙ omega
+
+-- ---- reads
+
+pub read_at : (xs : List ℕ) (i : ℕ) {x : ℕ} → get_elem? xs i ≡ some x → get_or xs i 0 ≡ x
+read_at [] i found = absurd (grind only found)
+read_at (_ ∷ _) zero found = grind only found
+read_at (_ ∷ rest) (suc i) found = read_at rest i found
+
+pub at_shift : (xs : List ℕ) (n i : ℕ) → get_elem? (drop n xs) i ≡ get_elem? xs (n + i)
+at_shift xs zero i = ap (get_elem? xs) omega
+at_shift [] (suc n) i = refl
+at_shift (x ∷ xs) (suc n) i =
+    let next : suc n + i ≡ suc (n + i) = omega in
+    at_shift xs n i ∙ ap (get_elem? (x ∷ xs)) (sym next)
+
+-- Equal prefixes agree at each index: for an early `return false`.
+pub same_prefix_at : (xs ys : List ℕ) (n i : ℕ)
+    → i < n
+    → take n xs ≡ take n ys
+    → get_elem? xs i ≡ get_elem? ys i
+same_prefix_at xs ys n i h same = grind (at_take xs n i h, at_take ys n i h, same)

@@ -1,0 +1,444 @@
+// Standalone program: main returns 0 on pass, else the number of the failing check (1..154).
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use math::vec::{V2, V3, V4};
+
+fn close(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.00001
+}
+
+fn v2_zero() -> u8 {
+    let z = V2::zero();
+    if !(z.x == 0.0) { return 1; }
+    if !(z.y == 0.0) { return 2; }
+    0
+}
+
+fn v2_add() -> u8 {
+    let r = V2 { x: 1.0, y: 2.0 }.add(V2 { x: 5.0, y: 7.0 });
+    if !(r.x == 6.0) { return 3; }
+    if !(r.y == 9.0) { return 4; }
+    let z = V2 { x: 1.0, y: 2.0 }.add(V2::zero());
+    if !(z.x == 1.0) { return 5; }
+    if !(z.y == 2.0) { return 6; }
+    0
+}
+
+fn v2_sub() -> u8 {
+    let r = V2 { x: 1.0, y: 2.0 }.sub(V2 { x: 5.0, y: 7.0 });
+    if !(r.x == -4.0) { return 7; }
+    if !(r.y == -5.0) { return 8; }
+    let z = V2 { x: 1.0, y: 2.0 }.sub(V2::zero());
+    if !(z.x == 1.0) { return 9; }
+    if !(z.y == 2.0) { return 10; }
+    0
+}
+
+fn v2_scale() -> u8 {
+    let r = V2 { x: 1.0, y: 2.0 }.scale(2.0);
+    if !(r.x == 2.0) { return 11; }
+    if !(r.y == 4.0) { return 12; }
+    let z = V2 { x: 1.0, y: 2.0 }.scale(0.0);
+    if !(z.x == 0.0) { return 13; }
+    if !(z.y == 0.0) { return 14; }
+    0
+}
+
+fn v2_dot() -> u8 {
+    if !(V2 { x: 1.0, y: 2.0 }.dot(V2 { x: 5.0, y: 7.0 }) == 19.0) { return 15; }
+    if !(V2 { x: 1.0, y: 0.0 }.dot(V2 { x: 0.0, y: 1.0 }) == 0.0) { return 16; }
+    0
+}
+
+fn v2_length() -> u8 {
+    if !(V2 { x: 1.0, y: 2.0 }.length_sq() == 5.0) { return 17; }
+    if !(V2 { x: 3.0, y: 4.0 }.length() == 5.0) { return 18; }
+    if !(V2::zero().length() == 0.0) { return 19; }
+    0
+}
+
+fn v2_normalize() -> u8 {
+    let r = V2 { x: 3.0, y: 4.0 }.normalize();
+    match r {
+        Ok(u) => {
+            if !(close(u.x, 0.6)) { return 20; }
+            if !(close(u.y, 0.8)) { return 21; }
+            if !(close(u.length(), 1.0)) { return 22; }
+        }
+        Err(_) => return 23,
+    }
+    match V2::zero().normalize() {
+        Ok(_) => return 24,
+        Err(e) => if !(e.code == 1) { return 25; },
+    }
+    0
+}
+
+fn v2_lerp() -> u8 {
+    let start = V2 { x: 1.0, y: 2.0 }.lerp(V2 { x: 5.0, y: 7.0 }, 0.0);
+    if !(start.x == 1.0) { return 26; }
+    if !(start.y == 2.0) { return 27; }
+    let end = V2 { x: 1.0, y: 2.0 }.lerp(V2 { x: 5.0, y: 7.0 }, 1.0);
+    if !(end.x == 5.0) { return 28; }
+    if !(end.y == 7.0) { return 29; }
+    let half = V2 { x: 1.0, y: 2.0 }.lerp(V2 { x: 5.0, y: 7.0 }, 0.5);
+    if !(half.x == 3.0) { return 30; }
+    if !(half.y == 4.5) { return 31; }
+    let past = V2 { x: 1.0, y: 2.0 }.lerp(V2 { x: 5.0, y: 7.0 }, 2.0);
+    if !(past.x == 9.0) { return 32; }
+    if !(past.y == 12.0) { return 33; }
+    0
+}
+
+fn v3_zero() -> u8 {
+    let z = V3::zero();
+    if !(z.x == 0.0) { return 34; }
+    if !(z.y == 0.0) { return 35; }
+    if !(z.z == 0.0) { return 36; }
+    0
+}
+
+fn v3_add() -> u8 {
+    let r = V3 { x: 1.0, y: 2.0, z: 3.0 }.add(V3 { x: 5.0, y: 7.0, z: 9.0 });
+    if !(r.x == 6.0) { return 37; }
+    if !(r.y == 9.0) { return 38; }
+    if !(r.z == 12.0) { return 39; }
+    let z = V3 { x: 1.0, y: 2.0, z: 3.0 }.add(V3::zero());
+    if !(z.x == 1.0) { return 40; }
+    if !(z.y == 2.0) { return 41; }
+    if !(z.z == 3.0) { return 42; }
+    0
+}
+
+fn v3_sub() -> u8 {
+    let r = V3 { x: 1.0, y: 2.0, z: 3.0 }.sub(V3 { x: 5.0, y: 7.0, z: 9.0 });
+    if !(r.x == -4.0) { return 43; }
+    if !(r.y == -5.0) { return 44; }
+    if !(r.z == -6.0) { return 45; }
+    let z = V3 { x: 1.0, y: 2.0, z: 3.0 }.sub(V3::zero());
+    if !(z.x == 1.0) { return 46; }
+    if !(z.y == 2.0) { return 47; }
+    if !(z.z == 3.0) { return 48; }
+    0
+}
+
+fn v3_scale() -> u8 {
+    let r = V3 { x: 1.0, y: 2.0, z: 3.0 }.scale(2.0);
+    if !(r.x == 2.0) { return 49; }
+    if !(r.y == 4.0) { return 50; }
+    if !(r.z == 6.0) { return 51; }
+    let z = V3 { x: 1.0, y: 2.0, z: 3.0 }.scale(0.0);
+    if !(z.x == 0.0) { return 52; }
+    if !(z.y == 0.0) { return 53; }
+    if !(z.z == 0.0) { return 54; }
+    0
+}
+
+fn v3_dot() -> u8 {
+    if !(V3 { x: 1.0, y: 2.0, z: 3.0 }.dot(V3 { x: 5.0, y: 7.0, z: 9.0 }) == 46.0) { return 55; }
+    if !(V3 { x: 1.0, y: 0.0, z: 0.0 }.dot(V3 { x: 0.0, y: 1.0, z: 0.0 }) == 0.0) { return 56; }
+    0
+}
+
+fn v3_length() -> u8 {
+    if !(V3 { x: 1.0, y: 2.0, z: 3.0 }.length_sq() == 14.0) { return 57; }
+    if !(V3 { x: 3.0, y: 4.0, z: 0.0 }.length() == 5.0) { return 58; }
+    if !(V3::zero().length() == 0.0) { return 59; }
+    0
+}
+
+fn v3_normalize() -> u8 {
+    let r = V3 { x: 3.0, y: 4.0, z: 0.0 }.normalize();
+    match r {
+        Ok(u) => {
+            if !(close(u.x, 0.6)) { return 60; }
+            if !(close(u.y, 0.8)) { return 61; }
+            if !(close(u.length(), 1.0)) { return 62; }
+        }
+        Err(_) => return 63,
+    }
+    match V3::zero().normalize() {
+        Ok(_) => return 64,
+        Err(e) => if !(e.code == 1) { return 65; },
+    }
+    0
+}
+
+fn v3_lerp() -> u8 {
+    let start = V3 { x: 1.0, y: 2.0, z: 3.0 }.lerp(V3 { x: 5.0, y: 7.0, z: 9.0 }, 0.0);
+    if !(start.x == 1.0) { return 66; }
+    if !(start.y == 2.0) { return 67; }
+    if !(start.z == 3.0) { return 68; }
+    let end = V3 { x: 1.0, y: 2.0, z: 3.0 }.lerp(V3 { x: 5.0, y: 7.0, z: 9.0 }, 1.0);
+    if !(end.x == 5.0) { return 69; }
+    if !(end.y == 7.0) { return 70; }
+    if !(end.z == 9.0) { return 71; }
+    let half = V3 { x: 1.0, y: 2.0, z: 3.0 }.lerp(V3 { x: 5.0, y: 7.0, z: 9.0 }, 0.5);
+    if !(half.x == 3.0) { return 72; }
+    if !(half.y == 4.5) { return 73; }
+    if !(half.z == 6.0) { return 74; }
+    let past = V3 { x: 1.0, y: 2.0, z: 3.0 }.lerp(V3 { x: 5.0, y: 7.0, z: 9.0 }, 2.0);
+    if !(past.x == 9.0) { return 75; }
+    if !(past.y == 12.0) { return 76; }
+    if !(past.z == 15.0) { return 77; }
+    0
+}
+
+fn v3_cross() -> u8 {
+    let c = V3 { x: 1.0, y: 0.0, z: 0.0 }.cross(V3 { x: 0.0, y: 1.0, z: 0.0 });
+    if !(c.x == 0.0) { return 78; }
+    if !(c.y == 0.0) { return 79; }
+    if !(c.z == 1.0) { return 80; }
+    let d = V3 { x: 0.0, y: 1.0, z: 0.0 }.cross(V3 { x: 0.0, y: 0.0, z: 1.0 });
+    if !(d.x == 1.0) { return 81; }
+    if !(d.y == 0.0) { return 82; }
+    if !(d.z == 0.0) { return 83; }
+    let e = V3 { x: 0.0, y: 0.0, z: 1.0 }.cross(V3 { x: 1.0, y: 0.0, z: 0.0 });
+    if !(e.x == 0.0) { return 84; }
+    if !(e.y == 1.0) { return 85; }
+    if !(e.z == 0.0) { return 86; }
+    let f = V3 { x: 0.0, y: 1.0, z: 0.0 }.cross(V3 { x: 1.0, y: 0.0, z: 0.0 });
+    if !(f.x == 0.0) { return 87; }
+    if !(f.y == 0.0) { return 88; }
+    if !(f.z == -1.0) { return 89; }
+    let s = V3 { x: 1.0, y: 2.0, z: 3.0 }.cross(V3 { x: 1.0, y: 2.0, z: 3.0 });
+    if !(s.x == 0.0) { return 90; }
+    if !(s.y == 0.0) { return 91; }
+    if !(s.z == 0.0) { return 92; }
+    0
+}
+
+fn v3_extend() -> u8 {
+    let r = V3 { x: 1.0, y: 2.0, z: 3.0 }.extend(9.0);
+    if !(r.x == 1.0) { return 93; }
+    if !(r.y == 2.0) { return 94; }
+    if !(r.z == 3.0) { return 95; }
+    if !(r.w == 9.0) { return 96; }
+    0
+}
+
+fn v4_zero() -> u8 {
+    let z = V4::zero();
+    if !(z.x == 0.0) { return 97; }
+    if !(z.y == 0.0) { return 98; }
+    if !(z.z == 0.0) { return 99; }
+    if !(z.w == 0.0) { return 100; }
+    0
+}
+
+fn v4_add() -> u8 {
+    let r = V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.add(V4 { x: 5.0, y: 7.0, z: 9.0, w: 11.0 });
+    if !(r.x == 6.0) { return 101; }
+    if !(r.y == 9.0) { return 102; }
+    if !(r.z == 12.0) { return 103; }
+    if !(r.w == 15.0) { return 104; }
+    let z = V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.add(V4::zero());
+    if !(z.x == 1.0) { return 105; }
+    if !(z.y == 2.0) { return 106; }
+    if !(z.z == 3.0) { return 107; }
+    if !(z.w == 4.0) { return 108; }
+    0
+}
+
+fn v4_sub() -> u8 {
+    let r = V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.sub(V4 { x: 5.0, y: 7.0, z: 9.0, w: 11.0 });
+    if !(r.x == -4.0) { return 109; }
+    if !(r.y == -5.0) { return 110; }
+    if !(r.z == -6.0) { return 111; }
+    if !(r.w == -7.0) { return 112; }
+    let z = V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.sub(V4::zero());
+    if !(z.x == 1.0) { return 113; }
+    if !(z.y == 2.0) { return 114; }
+    if !(z.z == 3.0) { return 115; }
+    if !(z.w == 4.0) { return 116; }
+    0
+}
+
+fn v4_scale() -> u8 {
+    let r = V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.scale(2.0);
+    if !(r.x == 2.0) { return 117; }
+    if !(r.y == 4.0) { return 118; }
+    if !(r.z == 6.0) { return 119; }
+    if !(r.w == 8.0) { return 120; }
+    let z = V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.scale(0.0);
+    if !(z.x == 0.0) { return 121; }
+    if !(z.y == 0.0) { return 122; }
+    if !(z.z == 0.0) { return 123; }
+    if !(z.w == 0.0) { return 124; }
+    0
+}
+
+fn v4_dot() -> u8 {
+    if !(V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.dot(V4 { x: 5.0, y: 7.0, z: 9.0, w: 11.0 }) == 90.0) { return 125; }
+    if !(V4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 }.dot(V4 { x: 0.0, y: 1.0, z: 0.0, w: 0.0 }) == 0.0) { return 126; }
+    0
+}
+
+fn v4_length() -> u8 {
+    if !(V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.length_sq() == 30.0) { return 127; }
+    if !(V4 { x: 3.0, y: 4.0, z: 0.0, w: 0.0 }.length() == 5.0) { return 128; }
+    if !(V4::zero().length() == 0.0) { return 129; }
+    0
+}
+
+fn v4_normalize() -> u8 {
+    let r = V4 { x: 3.0, y: 4.0, z: 0.0, w: 0.0 }.normalize();
+    match r {
+        Ok(u) => {
+            if !(close(u.x, 0.6)) { return 130; }
+            if !(close(u.y, 0.8)) { return 131; }
+            if !(close(u.length(), 1.0)) { return 132; }
+        }
+        Err(_) => return 133,
+    }
+    match V4::zero().normalize() {
+        Ok(_) => return 134,
+        Err(e) => if !(e.code == 1) { return 135; },
+    }
+    0
+}
+
+fn v4_lerp() -> u8 {
+    let start = V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.lerp(V4 { x: 5.0, y: 7.0, z: 9.0, w: 11.0 }, 0.0);
+    if !(start.x == 1.0) { return 136; }
+    if !(start.y == 2.0) { return 137; }
+    if !(start.z == 3.0) { return 138; }
+    if !(start.w == 4.0) { return 139; }
+    let end = V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.lerp(V4 { x: 5.0, y: 7.0, z: 9.0, w: 11.0 }, 1.0);
+    if !(end.x == 5.0) { return 140; }
+    if !(end.y == 7.0) { return 141; }
+    if !(end.z == 9.0) { return 142; }
+    if !(end.w == 11.0) { return 143; }
+    let half = V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.lerp(V4 { x: 5.0, y: 7.0, z: 9.0, w: 11.0 }, 0.5);
+    if !(half.x == 3.0) { return 144; }
+    if !(half.y == 4.5) { return 145; }
+    if !(half.z == 6.0) { return 146; }
+    if !(half.w == 7.5) { return 147; }
+    let past = V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.lerp(V4 { x: 5.0, y: 7.0, z: 9.0, w: 11.0 }, 2.0);
+    if !(past.x == 9.0) { return 148; }
+    if !(past.y == 12.0) { return 149; }
+    if !(past.z == 15.0) { return 150; }
+    if !(past.w == 18.0) { return 151; }
+    0
+}
+
+fn v4_xyz() -> u8 {
+    let r = V4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 }.xyz();
+    if !(r.x == 1.0) { return 152; }
+    if !(r.y == 2.0) { return 153; }
+    if !(r.z == 3.0) { return 154; }
+    0
+}
+
+fn main() -> u8 {
+    let code = v2_zero();
+    if code != 0 {
+        return code;
+    }
+    let code = v2_add();
+    if code != 0 {
+        return code;
+    }
+    let code = v2_sub();
+    if code != 0 {
+        return code;
+    }
+    let code = v2_scale();
+    if code != 0 {
+        return code;
+    }
+    let code = v2_dot();
+    if code != 0 {
+        return code;
+    }
+    let code = v2_length();
+    if code != 0 {
+        return code;
+    }
+    let code = v2_normalize();
+    if code != 0 {
+        return code;
+    }
+    let code = v2_lerp();
+    if code != 0 {
+        return code;
+    }
+    let code = v3_zero();
+    if code != 0 {
+        return code;
+    }
+    let code = v3_add();
+    if code != 0 {
+        return code;
+    }
+    let code = v3_sub();
+    if code != 0 {
+        return code;
+    }
+    let code = v3_scale();
+    if code != 0 {
+        return code;
+    }
+    let code = v3_dot();
+    if code != 0 {
+        return code;
+    }
+    let code = v3_length();
+    if code != 0 {
+        return code;
+    }
+    let code = v3_normalize();
+    if code != 0 {
+        return code;
+    }
+    let code = v3_lerp();
+    if code != 0 {
+        return code;
+    }
+    let code = v3_cross();
+    if code != 0 {
+        return code;
+    }
+    let code = v3_extend();
+    if code != 0 {
+        return code;
+    }
+    let code = v4_zero();
+    if code != 0 {
+        return code;
+    }
+    let code = v4_add();
+    if code != 0 {
+        return code;
+    }
+    let code = v4_sub();
+    if code != 0 {
+        return code;
+    }
+    let code = v4_scale();
+    if code != 0 {
+        return code;
+    }
+    let code = v4_dot();
+    if code != 0 {
+        return code;
+    }
+    let code = v4_length();
+    if code != 0 {
+        return code;
+    }
+    let code = v4_normalize();
+    if code != 0 {
+        return code;
+    }
+    let code = v4_lerp();
+    if code != 0 {
+        return code;
+    }
+    let code = v4_xyz();
+    if code != 0 {
+        return code;
+    }
+    0
+}

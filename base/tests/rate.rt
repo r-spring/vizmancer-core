@@ -1,0 +1,85 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use base::Rate;
+
+fn rate(num: u32, den: u32) -> Rate {
+    Rate::new(num, den).unwrap()
+}
+
+// last(200..=205) at frame rate 60.
+fn run(sample: Rate, want: [i64; 6]) -> bool {
+    let mut i = 0;
+    while i < 6 {
+        if Rate::last(200 + (i as i64), sample, rate(60, 1)) != Some(want[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn main() -> u8 {
+    let r = rate(120, 2);
+    if r.num() != 60 || r.den() != 1 || r.as_f64() != 60.0 {
+        return 1;
+    }
+    if Rate::new(0, 1).is_some() || Rate::new(1, 0).is_some() || Rate::new(0, 0).is_some() {
+        return 2;
+    }
+    let cd = rate(44100, 1);
+    let film = rate(60, 1);
+    if Rate::last(0, cd, film) != Some(0) || Rate::last(200, cd, film) != Some(147000) {
+        return 3;
+    }
+    let starts: [i64; 3] = [200, 1_000_000_000, -1_000_000_000];
+    let mut i = 0;
+    while i < 3 {
+        let mut n = starts[i];
+        while n < starts[i] + 100 {
+            if Rate::last(n, cd, film) != Some(n * 735) || Rate::last(n - 1, cd, film) != Some((n - 1) * 735) {
+                return 4;
+            }
+            n += 1;
+        }
+        i += 1;
+    }
+    if !run(rate(90, 1), [300, 302, 303, 305, 306, 308]) {
+        return 5;
+    }
+    if !run(rate(30, 1), [100, 101, 101, 102, 102, 103]) {
+        return 6;
+    }
+    if !run(rate(10, 1), [33, 34, 34, 34, 34, 34]) {
+        return 7;
+    }
+    if !run(rate(44100, 1024), [144, 144, 145, 146, 146, 147]) {
+        return 8;
+    }
+    let sound = rate(48000, 1);
+    let ntsc = rate(30000, 1001);
+    if Rate::last(1000, sound, ntsc) != Some(1601600) {
+        return 9;
+    }
+    let mut n: i64 = 1;
+    while n <= 1000 {
+        let step = Rate::last(n, sound, ntsc).unwrap() - Rate::last(n - 1, sound, ntsc).unwrap();
+        if step != 1601 && step != 1602 {
+            return 10;
+        }
+        n += 1;
+    }
+    // Halves round up, also below zero: -1.5 -> -1, -0.5 -> 0.
+    if Rate::last(-1, rate(90, 1), film) != Some(-1) || Rate::last(-1, rate(30, 1), film) != Some(0) {
+        return 11;
+    }
+    if Rate::last(i64::MAX, cd, film).is_some() || Rate::last(i64::MIN, cd, film).is_some() {
+        return 12;
+    }
+    // Overflows i128, not only i64.
+    let big = rate(4294967295, 1);
+    let tiny = rate(1, 4294967295);
+    if Rate::last(i64::MAX, big, tiny).is_some() || Rate::last(i64::MIN, big, tiny).is_some() {
+        return 13;
+    }
+    0
+}

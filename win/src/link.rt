@@ -1,0 +1,244 @@
+//! The connection to the X server: requests out, replies, events and errors in.
+//! Source: X11 protocol, sections 1 (Protocol Formats), 8 (Connection Setup) and Appendix B.
+
+#![dialect(Rust)]
+
+use std::collections::VecDeque;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+use crate::wire::{self, put_padded, put_u16, u16_at, u32_at, u8_at};
+use crate::{BROKEN, Fail, X_ERROR, fail};
+
+/// A server that takes longer than this to answer or to accept bytes counts as gone.
+const PATIENCE: u64 = 10; // seconds
+const CHUNK: usize = 65536;
+/// No reply that this crate asks for comes near this.
+const MAX_PACKET: usize = 1 << 28;
+
+pub(crate) struct Link {
+    stream: UnixStream,
+    /// Requests that `flush` hasn't sent yet.
+    pub(crate) out: Vec<u8>,
+    /// Received bytes. Those before `taken` are used up.
+    input: Vec<u8>,
+    taken: usize,
+    chunk: Vec<u8>,
+    /// Events and errors that came while waiting for a reply.
+    waiting: VecDeque<Vec<u8>>,
+    /// The last request's sequence number. The server counts from 1 and wraps.
+    sequence: u16,
+    /// Why nothing can be sent or received any more.
+    broken: Option<String>,
+}
+
+impl Link {
+    pub(crate) fn new(stream: UnixStream) -> Result<Link, Fail> {
+        let patience = Some(Duration::from_secs(PATIENCE));
+        if stream.set_read_timeout(patience).is_err() || stream.set_write_timeout(patience).is_err() {
+            return fail(BROKEN, "cannot set timeouts on the X socket");
+        }
+        Ok(Link {
+            stream,
+            out: Vec::new(),
+            input: Vec::new(),
+            taken: 0,
+            chunk: vec![0; CHUNK],
+            waiting: VecDeque::new(),
+            sequence: 0,
+            broken: None,
+        })
+    }
+
+    /// Asks for a connection, and returns the server's whole answer, whether or not it agrees.
+    pub(crate) fn start(&mut self, cookie: &[u8]) -> Result<Vec<u8>, Fail> {
+        let name: &[u8] = if cookie.is_empty() { b"" } else { b"MIT-MAGIC-COOKIE-1" };
+        self.out.push(b'l');
+        self.out.push(0);
+        put_u16(&mut self.out, 11);
+        put_u16(&mut self.out, 0);
+        put_u16(&mut self.out, name.len() as u16);
+        put_u16(&mut self.out, cookie.len() as u16);
+        put_u16(&mut self.out, 0);
+        put_padded(&mut self.out, name);
+        put_padded(&mut self.out, cookie);
+        self.flush()?;
+        loop {
+            if let Some(words) = u16_at(self.unread(), 6) {
+                let length = 8 + words as usize * 4;
+                if let Some(answer) = self.take(length) {
+                    return Ok(answer);
+                }
+            }
+            self.receive()?;
+        }
+    }
+
+    pub(crate) fn begin(&mut self, opcode: u8, data: u8) -> usize {
+        wire::begin(&mut self.out, opcode, data)
+    }
+
+    /// Ends the request that `begin` started, and returns its sequence number.
+    pub(crate) fn end(&mut self, start: usize) -> u16 {
+        wire::end(&mut self.out, start);
+        self.sequence = self.sequence.wrapping_add(1);
+        self.sequence
+    }
+
+    pub(crate) fn flush(&mut self) -> Result<(), Fail> {
+        self.check()?;
+        let sent = self.stream.write_all(&self.out);
+        self.out.clear();
+        match sent {
+            Ok(()) => Ok(()),
+            // Part of a request may have gone out, so the stream is of no more use.
+            Err(error) => self.lose(format!("X server stopped listening: {error}")),
+        }
+    }
+
+    /// Flushes, then waits for the reply to a request. What else arrives is kept for `next`.
+    pub(crate) fn reply(&mut self, sequence: u16) -> Result<Vec<u8>, Fail> {
+        self.flush()?;
+        loop {
+            while let Some(packet) = self.packet()? {
+                let kind = u8_at(&packet, 0).unwrap_or(0);
+                if kind <= 1 && u16_at(&packet, 2) == Some(sequence) {
+                    return if kind == 1 { Ok(packet) } else { Err(x_error(&packet)) };
+                }
+                // Nobody waits for another request's reply any more.
+                if kind != 1 {
+                    self.waiting.push_back(packet);
+                }
+            }
+            self.receive()?;
+        }
+    }
+
+    /// Reads what has arrived, and doesn't wait. What came before the connection broke can still be read.
+    pub(crate) fn fill(&mut self) -> Result<(), Fail> {
+        self.check()?;
+        if self.stream.set_nonblocking(true).is_err() {
+            return self.lose("cannot poll the X socket".to_string());
+        }
+        let mut answer = Ok(());
+        loop {
+            match self.stream.read(&mut self.chunk) {
+                Ok(0) => {
+                    answer = self.lose("X server closed the connection".to_string());
+                    break;
+                }
+                Ok(count) => {
+                    self.input.extend_from_slice(self.chunk.get(..count).unwrap_or(&[]));
+                    // The rest can wait for the next poll, so that a flood can't hold this one.
+                    if count < CHUNK {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => {
+                    answer = self.lose(format!("cannot read from the X server: {error}"));
+                    break;
+                }
+            }
+        }
+        if self.stream.set_nonblocking(false).is_err() {
+            return self.lose("cannot poll the X socket".to_string());
+        }
+        answer
+    }
+
+    /// The next event or error that has arrived.
+    pub(crate) fn next(&mut self) -> Option<Vec<u8>> {
+        if let Some(packet) = self.waiting.pop_front() {
+            return Some(packet);
+        }
+        loop {
+            // `packet` keeps the reason in `broken`, which the next `fill` returns.
+            let Ok(Some(packet)) = self.packet() else { return None };
+            if packet.first() != Some(&1) {
+                return Some(packet);
+            }
+        }
+    }
+
+    /// Puts packets that `next` gave back at the front, in their order.
+    pub(crate) fn put_back(&mut self, packets: Vec<Vec<u8>>) {
+        for packet in packets.into_iter().rev() {
+            self.waiting.push_front(packet);
+        }
+    }
+
+    fn check(&self) -> Result<(), Fail> {
+        match &self.broken {
+            Some(reason) => fail(BROKEN, reason),
+            None => Ok(()),
+        }
+    }
+
+    fn lose<T>(&mut self, reason: String) -> Result<T, Fail> {
+        self.broken = Some(reason.clone());
+        Err(Fail { code: BROKEN, msg: reason })
+    }
+
+    /// Waits for more bytes, at most `PATIENCE`.
+    fn receive(&mut self) -> Result<(), Fail> {
+        self.check()?;
+        loop {
+            match self.stream.read(&mut self.chunk) {
+                Ok(0) => return self.lose("X server closed the connection".to_string()),
+                Ok(count) => {
+                    self.input.extend_from_slice(self.chunk.get(..count).unwrap_or(&[]));
+                    return Ok(());
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return self.lose(format!("no answer from the X server: {error}")),
+            }
+        }
+    }
+
+    fn unread(&self) -> &[u8] {
+        self.input.get(self.taken..).unwrap_or(&[])
+    }
+
+    /// The next `length` bytes, once they are all here.
+    fn take(&mut self, length: usize) -> Option<Vec<u8>> {
+        let bytes = self.unread().get(..length)?.to_vec();
+        self.taken = self.taken.saturating_add(length);
+        if self.taken >= self.input.len() {
+            self.input.clear();
+            self.taken = 0;
+        } else if self.taken >= CHUNK {
+            self.input = self.unread().to_vec();
+            self.taken = 0;
+        }
+        Some(bytes)
+    }
+
+    /// The next whole packet: 32 bytes, and more for a reply (1) or a generic event (35).
+    fn packet(&mut self) -> Result<Option<Vec<u8>>, Fail> {
+        let head = self.unread();
+        let (Some(kind), Some(words)) = (u8_at(head, 0), u32_at(head, 4)) else { return Ok(None) };
+        let mut length = 32;
+        if kind == 1 || kind & 0x7f == 35 {
+            length += words as usize * 4;
+        }
+        if length > MAX_PACKET {
+            return self.lose("X server sent a packet of absurd length".to_string());
+        }
+        Ok(self.take(length))
+    }
+}
+
+/// An error packet (Appendix B, "Errors").
+pub(crate) fn x_error(packet: &[u8]) -> Fail {
+    let code = u8_at(packet, 1).unwrap_or(0);
+    let opcode = u8_at(packet, 10).unwrap_or(0);
+    let minor = u16_at(packet, 8).unwrap_or(0);
+    let value = u32_at(packet, 4).unwrap_or(0);
+    Fail {
+        code: X_ERROR + code as i32,
+        msg: format!("X error {code} for request {opcode}.{minor}, value {value}"),
+    }
+}

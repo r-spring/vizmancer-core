@@ -1,0 +1,18 @@
+#![dialect(Rust)]
+// compare test: pcm_bad_channels. exit 0 = pass, else number of the failed check (100 = unexpected Err).
+
+use compare::{pcm, Tol, Fail};
+
+fn main() -> u8 {
+    let a = [0.0f32, 0.0, 0.0];
+    let exact = Tol { abs: 0.0, frac_bad: 0.0 };
+    match pcm(&a, &a, 0, exact) {
+        Ok(_) => return 1,
+        Err(e) => { if e.code != 3 { return 2; } }
+    }
+    match pcm(&a, &a, 2, exact) {
+        Ok(_) => return 3,
+        Err(e) => { if e.code != 3 { return 4; } }
+    }
+    0
+}

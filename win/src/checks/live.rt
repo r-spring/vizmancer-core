@@ -1,0 +1,494 @@
+//! Tests against a real X server. They act as the user through XTEST and read the screen back.
+//! Source: X11 protocol, Appendix B (requests, events); XTEST extension protocol (FakeInput); ICCCM 4.2.8 (WM_DELETE_WINDOW).
+
+#![dialect(Rust)]
+
+use std::thread::sleep;
+use std::time::Duration;
+
+use crate::wire::{put_padded, put_u16, put_u32, put_zeros, u16_at, u32_at, u8_at};
+use crate::{Event, Window};
+
+
+const KEY_PRESS: u8 = 2;
+const KEY_RELEASE: u8 = 3;
+const BUTTON_PRESS: u8 = 4;
+const BUTTON_RELEASE: u8 = 5;
+const MOTION: u8 = 6;
+
+fn no_display() -> bool {
+    let unset = match std::env::var("DISPLAY") {
+        Ok(name) => name.is_empty(),
+        Err(_) => true,
+    };
+    if unset {
+        println!("SKIP no DISPLAY");
+    }
+    unset
+}
+
+fn open(w: u32, h: u32) -> Window {
+    let mut window = Window::open("win test", w, h).expect("open a window");
+    sync(&mut window);
+    window
+}
+
+/// Sends a request whose body is `body` and returns its sequence number.
+fn send(w: &mut Window, opcode: u8, data: u8, body: &[u8]) -> u16 {
+    let start = w.link.begin(opcode, data);
+    w.link.out.extend_from_slice(body);
+    w.link.end(start)
+}
+
+fn ask(w: &mut Window, opcode: u8, data: u8, body: &[u8]) -> Vec<u8> {
+    let seq = send(w, opcode, data, body);
+    w.link.reply(seq).expect("a reply")
+}
+
+/// A round trip (GetInputFocus): the server has handled everything sent before it.
+fn sync(w: &mut Window) {
+    ask(w, 43, 0, &[]);
+}
+
+fn words(values: &[u32]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for &value in values {
+        put_u32(&mut body, value);
+    }
+    body
+}
+
+fn named(name: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    put_u16(&mut body, name.len() as u16);
+    put_u16(&mut body, 0);
+    put_padded(&mut body, name.as_bytes());
+    body
+}
+
+fn atom(w: &mut Window, name: &str) -> u32 {
+    let reply = ask(w, 16, 0, &named(name));
+    u32_at(&reply, 8).expect("an atom")
+}
+
+fn xtest_opcode(w: &mut Window) -> u8 {
+    let reply = ask(w, 98, 0, &named("XTEST"));
+    assert!(u8_at(&reply, 8) == Some(1), "the server has no XTEST");
+    u8_at(&reply, 9).expect("an opcode")
+}
+
+fn fake(w: &mut Window, xtest: u8, kind: u8, detail: u8, x: i16, y: i16) {
+    let mut body = Vec::new();
+    body.push(kind);
+    body.push(detail);
+    put_u16(&mut body, 0);
+    put_u32(&mut body, 0);
+    put_u32(&mut body, 0);
+    put_zeros(&mut body, 8);
+    put_u16(&mut body, x as u16);
+    put_u16(&mut body, y as u16);
+    put_zeros(&mut body, 8);
+    send(w, xtest, 2, &body);
+}
+
+/// Where the window's top left is on the root (TranslateCoordinates).
+fn origin(w: &mut Window) -> (i16, i16) {
+    let body = words(&[w.id, w.root, 0]);
+    let reply = ask(w, 40, 0, &body);
+    let x = u16_at(&reply, 12).expect("x") as i16;
+    let y = u16_at(&reply, 14).expect("y") as i16;
+    (x, y)
+}
+
+fn focus(w: &mut Window) {
+    let body = words(&[w.id, 0]);
+    send(w, 42, 1, &body);
+    sync(w);
+}
+
+/// The first keycode whose unshifted keysym is `sym`.
+fn keycode_of(w: &mut Window, sym: u32) -> u8 {
+    let reply = ask(w, 101, 0, &[8, 248, 0, 0]);
+    let per = u8_at(&reply, 1).expect("keysyms per keycode") as usize;
+    for index in 0..248 {
+        if u32_at(&reply, 32 + index * per * 4) == Some(sym) {
+            return (8 + index) as u8;
+        }
+    }
+    assert!(false, "no key has keysym {:x}", sym);
+    0
+}
+
+/// Polls until `done` accepts what has arrived, for at most two seconds.
+fn events_until(w: &mut Window, done: fn(&[Event]) -> bool) -> Vec<Event> {
+    let mut seen = Vec::new();
+    for _ in 0..400 {
+        for event in w.poll().expect("poll") {
+            seen.push(event);
+        }
+        if done(&seen) {
+            return seen;
+        }
+        sleep(Duration::from_millis(5));
+    }
+    assert!(false, "timed out after {} events", seen.len());
+    seen
+}
+
+#[test]
+fn an_opened_window_has_the_size_asked_for() {
+    if no_display() {
+        return;
+    }
+    let mut w = open(200, 150);
+    assert!(w.size() == (200, 150));
+    w.poll().expect("poll");
+    assert!(w.size() == (200, 150));
+}
+
+fn button_one_released(seen: &[Event]) -> bool {
+    for event in seen {
+        if let Event::Button { n: 1, down: false } = event {
+            return true;
+        }
+    }
+    false
+}
+
+fn wheel_turned(seen: &[Event]) -> bool {
+    for event in seen {
+        if let Event::Wheel(_, _) = event {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn motion_clicks_and_the_wheel_arrive_where_they_happen() {
+    if no_display() {
+        return;
+    }
+    let mut w = open(200, 150);
+    let xtest = xtest_opcode(&mut w);
+    let (x, y) = origin(&mut w);
+    // Two moves, so the second is a change even if an earlier test left the pointer there.
+    fake(&mut w, xtest, MOTION, 0, x + 1, y + 1);
+    fake(&mut w, xtest, MOTION, 0, x + 40, y + 30);
+    fake(&mut w, xtest, BUTTON_PRESS, 1, 0, 0);
+    fake(&mut w, xtest, BUTTON_RELEASE, 1, 0, 0);
+    sync(&mut w);
+    let seen = events_until(&mut w, button_one_released);
+    let mut at = (-1.0, -1.0);
+    let mut downs = 0;
+    let mut ups = 0;
+    for event in &seen {
+        match event {
+            Event::Move(mx, my) => at = (*mx, *my),
+            Event::Button { n, down } => {
+                assert!(*n == 1);
+                assert!(at == (40.0, 30.0), "clicked at {} {}", at.0, at.1);
+                if *down {
+                    assert!(ups == 0);
+                    downs += 1;
+                } else {
+                    ups += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(downs == 1 && ups == 1);
+
+    fake(&mut w, xtest, BUTTON_PRESS, 4, 0, 0);
+    fake(&mut w, xtest, BUTTON_RELEASE, 4, 0, 0);
+    sync(&mut w);
+    let mut seen = events_until(&mut w, wheel_turned);
+    // A second round trip, so a wrong extra event from the release would be here too.
+    sync(&mut w);
+    for event in w.poll().expect("poll") {
+        seen.push(event);
+    }
+    let mut turns = 0;
+    for event in &seen {
+        match event {
+            Event::Wheel(dx, dy) => {
+                assert!(*dx == 0.0 && *dy == 1.0, "wheel {} {}", dx, dy);
+                turns += 1;
+            }
+            Event::Button { n, down: _ } => assert!(false, "the wheel gave button {}", n),
+            _ => {}
+        }
+    }
+    assert!(turns == 1);
+}
+
+fn a_released(seen: &[Event]) -> bool {
+    for event in seen {
+        if let Event::Key { sym: 0x61 | 0x41, down: false, .. } = event {
+            return true;
+        }
+    }
+    false
+}
+
+fn shift_released(seen: &[Event]) -> bool {
+    for event in seen {
+        if let Event::Key { sym: 0xffe1, down: false, .. } = event {
+            return true;
+        }
+    }
+    false
+}
+
+fn text_of(seen: &[Event]) -> String {
+    let mut text = String::new();
+    for event in seen {
+        if let Event::Text(c) = event {
+            text.push(*c);
+        }
+    }
+    text
+}
+
+#[test]
+fn a_key_gives_its_keysym_and_text_with_and_without_shift() {
+    if no_display() {
+        return;
+    }
+    let mut w = open(200, 150);
+    let xtest = xtest_opcode(&mut w);
+    let a = keycode_of(&mut w, 0x61);
+    let shift = keycode_of(&mut w, 0xffe1);
+    focus(&mut w);
+
+    // Everything is released before anything is checked, so a failure leaves no key held.
+    fake(&mut w, xtest, KEY_PRESS, a, 0, 0);
+    fake(&mut w, xtest, KEY_RELEASE, a, 0, 0);
+    sync(&mut w);
+    let seen = events_until(&mut w, a_released);
+    let mut downs = 0;
+    let mut ups = 0;
+    for event in &seen {
+        if let Event::Key { code, sym, down, mods } = event {
+            assert!(*code == a as u32, "keycode {}", code);
+            assert!(*sym == 0x61, "keysym {:x}", sym);
+            assert!(*mods & 0xf == 0, "mods {}", mods);
+            if *down {
+                downs += 1;
+            } else {
+                ups += 1;
+            }
+        }
+    }
+    assert!(downs == 1 && ups == 1);
+    assert!(text_of(&seen) == "a", "text {}", text_of(&seen));
+
+    fake(&mut w, xtest, KEY_PRESS, shift, 0, 0);
+    fake(&mut w, xtest, KEY_PRESS, a, 0, 0);
+    fake(&mut w, xtest, KEY_RELEASE, a, 0, 0);
+    fake(&mut w, xtest, KEY_RELEASE, shift, 0, 0);
+    sync(&mut w);
+    let seen = events_until(&mut w, shift_released);
+    let mut shifted = false;
+    for event in &seen {
+        if let Event::Key { code, down: true, mods, .. } = event {
+            if *code == a as u32 {
+                assert!(*mods & 1 == 1, "mods {}", mods);
+                shifted = true;
+            }
+        }
+    }
+    assert!(shifted);
+    assert!(text_of(&seen) == "A", "text {}", text_of(&seen));
+}
+
+#[test]
+fn a_held_key_repeats_without_releases() {
+    if no_display() {
+        return;
+    }
+    let mut w = open(200, 150);
+    let xtest = xtest_opcode(&mut w);
+    let a = keycode_of(&mut w, 0x61);
+    focus(&mut w);
+    fake(&mut w, xtest, KEY_PRESS, a, 0, 0);
+    sync(&mut w);
+    // Servers start to repeat after 660 ms or less, unless they are told otherwise.
+    sleep(Duration::from_millis(1200));
+    fake(&mut w, xtest, KEY_RELEASE, a, 0, 0);
+    sync(&mut w);
+    let seen = events_until(&mut w, a_released);
+    let mut downs = 0;
+    let mut ups = 0;
+    for event in &seen {
+        if let Event::Key { down, .. } = event {
+            if *down {
+                downs += 1;
+            } else {
+                ups += 1;
+            }
+        }
+    }
+    assert!(ups == 1, "{} releases", ups);
+    if downs == 1 {
+        println!("SKIP this server doesn't repeat keys");
+    }
+}
+
+/// Red, green, blue and white quarters.
+fn quarters(w: usize, h: usize) -> Vec<u8> {
+    let mut px = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let colour: [u8; 4] = match (x < w / 2, y < h / 2) {
+                (true, true) => [255, 0, 0, 255],
+                (false, true) => [0, 255, 0, 255],
+                (true, false) => [0, 0, 255, 255],
+                (false, false) => [255, 255, 255, 255],
+            };
+            px.extend_from_slice(&colour);
+        }
+    }
+    px
+}
+
+/// No two pixels match, so a row or a strip put in the wrong place shows.
+fn gradient(w: usize, h: usize) -> Vec<u8> {
+    let mut px = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let high = ((x >> 8) | (y >> 8) << 4) as u8;
+            px.extend_from_slice(&[x as u8, y as u8, high, 255]);
+        }
+    }
+    px
+}
+
+/// The window's pixels (GetImage, ZPixmap), B G R x on a 24-bit little-endian visual.
+fn grab(window: &mut Window, w: usize, h: usize) -> Vec<u8> {
+    let mut body = words(&[window.id, 0]);
+    put_u16(&mut body, w as u16);
+    put_u16(&mut body, h as u16);
+    put_u32(&mut body, 0xffff_ffff);
+    let reply = ask(window, 73, 2, &body);
+    assert!(reply.len() >= 32 + w * h * 4, "short image: {} bytes", reply.len());
+    reply[32..32 + w * h * 4].to_vec()
+}
+
+/// The top left `cw` by `ch` of the window shows the same part of `px`, a picture `pw` by `ph` with its bottom row first.
+fn check_shown(shown: &[u8], w: usize, px: &[u8], pw: usize, ph: usize, cw: usize, ch: usize) {
+    for y in 0..ch {
+        for x in 0..cw {
+            let s = (y * w + x) * 4;
+            let p = ((ph - 1 - y) * pw + x) * 4;
+            let got = [shown[s + 2], shown[s + 1], shown[s]];
+            let want = [px[p], px[p + 1], px[p + 2]];
+            assert!(got == want, "pixel {} {}: {:?} not {:?}", x, y, got, want);
+        }
+    }
+}
+
+#[test]
+fn a_presented_picture_reads_back_and_is_clipped_to_the_window() {
+    if no_display() {
+        return;
+    }
+    let mut w = open(64, 48);
+    let exact = quarters(64, 48);
+    w.present(64, 48, &exact).expect("present");
+    let shown = grab(&mut w, 64, 48);
+    check_shown(&shown, 64, &exact, 64, 48, 64, 48);
+
+    // Wider and taller: rows must be cut at the picture's width, not the window's.
+    let large = gradient(96, 72);
+    w.present(96, 72, &large).expect("present larger");
+    let shown = grab(&mut w, 64, 48);
+    check_shown(&shown, 64, &large, 96, 72, 64, 48);
+
+    let small = quarters(32, 24);
+    w.present(32, 24, &small).expect("present smaller");
+    let shown = grab(&mut w, 64, 48);
+    check_shown(&shown, 64, &small, 32, 24, 32, 24);
+    sync(&mut w);
+    w.poll().expect("no X error");
+}
+
+#[test]
+fn a_picture_larger_than_one_request_arrives_whole() {
+    if no_display() {
+        return;
+    }
+    let mut w = open(1500, 1100);
+    let px = gradient(1500, 1100);
+    w.present(1500, 1100, &px).expect("present");
+    let shown = grab(&mut w, 1500, 1100);
+    check_shown(&shown, 1500, &px, 1500, 1100, 1500, 1100);
+    w.poll().expect("no X error");
+}
+
+fn resized(seen: &[Event]) -> bool {
+    for event in seen {
+        if let Event::Resize(300, 220) = event {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn a_resize_is_reported_and_changes_the_size() {
+    if no_display() {
+        return;
+    }
+    let mut w = open(200, 150);
+    // ConfigureWindow, mask 0xC: width and height.
+    let body = words(&[w.id, 0xc, 300, 220]);
+    send(&mut w, 12, 0, &body);
+    sync(&mut w);
+    events_until(&mut w, resized);
+    assert!(w.size() == (300, 220));
+}
+
+fn closed(seen: &[Event]) -> bool {
+    for event in seen {
+        if let Event::Close = event {
+            return true;
+        }
+    }
+    false
+}
+
+/// SendEvent of a ClientMessage (code 33, format 32) to the window, as a window manager does.
+fn client_message(w: &mut Window, kind: u32, first: u32) {
+    let mut body = words(&[w.id, 0]);
+    body.push(33);
+    body.push(32);
+    put_u16(&mut body, 0);
+    put_u32(&mut body, w.id);
+    put_u32(&mut body, kind);
+    put_u32(&mut body, first);
+    put_zeros(&mut body, 16);
+    send(w, 25, 0, &body);
+}
+
+#[test]
+fn a_delete_window_message_asks_to_close() {
+    if no_display() {
+        return;
+    }
+    let mut w = open(200, 150);
+    let protocols = atom(&mut w, "WM_PROTOCOLS");
+    let delete = atom(&mut w, "WM_DELETE_WINDOW");
+
+    // Another protocol in the same message type is not a request to close.
+    let other = atom(&mut w, "WM_TAKE_FOCUS");
+    client_message(&mut w, protocols, other);
+    sync(&mut w);
+    let seen = w.poll().expect("poll");
+    assert!(!closed(&seen));
+
+    client_message(&mut w, protocols, delete);
+    sync(&mut w);
+    events_until(&mut w, closed);
+}

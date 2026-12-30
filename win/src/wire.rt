@@ -1,0 +1,65 @@
+//! Little-endian fields of X11 packets. Reads are total: a field past the end reads as `None`.
+//! Source: X11 protocol, sections 1 and 8, and Appendix B (Protocol Encoding).
+
+#![dialect(Rust)]
+
+use crate::measure::padding;
+
+pub(crate) fn u8_at(b: &[u8], at: usize) -> Option<u8> {
+    b.get(at).copied()
+}
+
+pub(crate) fn u16_at(b: &[u8], at: usize) -> Option<u16> {
+    let low = u8_at(b, at)?;
+    let high = u8_at(b, at.checked_add(1)?)?;
+    Some(u16::from_le_bytes([low, high]))
+}
+
+pub(crate) fn i16_at(b: &[u8], at: usize) -> Option<i16> {
+    Some(u16_at(b, at)? as i16)
+}
+
+pub(crate) fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+    let low = u16_at(b, at)?;
+    let high = u16_at(b, at.checked_add(2)?)?;
+    Some(low as u32 | (high as u32) << 16)
+}
+
+pub(crate) fn put_u16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+pub(crate) fn put_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+pub(crate) fn put_zeros(out: &mut Vec<u8>, count: usize) {
+    for _ in 0..count {
+        out.push(0);
+    }
+}
+
+/// Bytes, then zeros up to a multiple of four.
+pub(crate) fn put_padded(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(bytes);
+    put_zeros(out, padding(bytes.len()));
+}
+
+/// Starts a request and returns where it starts. `end` fills in its length.
+pub(crate) fn begin(out: &mut Vec<u8>, opcode: u8, data: u8) -> usize {
+    let start = out.len();
+    out.push(opcode);
+    out.push(data);
+    put_u16(out, 0);
+    start
+}
+
+/// Pads the request and writes its length in words. The caller keeps it under 65,536 words.
+pub(crate) fn end(out: &mut Vec<u8>, start: usize) {
+    let bytes = out.len() - start;
+    put_zeros(out, padding(bytes));
+    let words = ((out.len() - start) / 4) as u16;
+    let [low, high] = words.to_le_bytes();
+    out[start + 2] = low;
+    out[start + 3] = high;
+}

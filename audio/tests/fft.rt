@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! fft and spectrum. Forward values grow with N, so their tolerances are multiples of N.
+#![dialect(Rust)]
+
+use audio::{fft, spectrum};
+
+const TAU: f64 = std::f64::consts::TAU;
+
+/// Values in [-1, 1) from a linear congruential generator.
+fn noise(n: usize, seed: u32) -> Vec<f32> {
+    let mut state = seed;
+    let mut out: Vec<f32> = Vec::with_capacity(n);
+    let mut i: usize = 0;
+    while i < n {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        out.push(((state / 65536) as f32) / 32768.0 - 1.0);
+        i += 1;
+    }
+    out
+}
+
+fn filled(n: usize, value: f32) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::with_capacity(n);
+    let mut i: usize = 0;
+    while i < n {
+        out.push(value);
+        i += 1;
+    }
+    out
+}
+
+/// Equal lengths and no element further apart than `tol`. A NaN fails.
+fn close(a: &[f32], b: &[f32], tol: f32) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if !((a[i] - b[i]).abs() <= tol) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The definition of the transform, in f64.
+fn dft(re: &[f32], im: &[f32], inverse: bool) -> (Vec<f32>, Vec<f32>) {
+    let n = re.len();
+    let sign: f64 = if inverse { 1.0 } else { -1.0 };
+    let scale: f64 = if inverse { 1.0 / (n as f64) } else { 1.0 };
+    let mut out_re: Vec<f32> = Vec::with_capacity(n);
+    let mut out_im: Vec<f32> = Vec::with_capacity(n);
+    let mut k: usize = 0;
+    while k < n {
+        let mut sr: f64 = 0.0;
+        let mut si: f64 = 0.0;
+        let mut t: usize = 0;
+        while t < n {
+            let angle = sign * TAU * (((k * t) % n) as f64) / (n as f64);
+            let (s, c) = angle.sin_cos();
+            sr += (re[t] as f64) * c - (im[t] as f64) * s;
+            si += (re[t] as f64) * s + (im[t] as f64) * c;
+            t += 1;
+        }
+        out_re.push((sr * scale) as f32);
+        out_im.push((si * scale) as f32);
+        k += 1;
+    }
+    (out_re, out_im)
+}
+
+fn impulse() -> bool {
+    let n: usize = 64;
+    let mut re = filled(n, 0.0);
+    let mut im = filled(n, 0.0);
+    re[0] = 1.0;
+    let tol = 1e-6 * (n as f32);
+    fft(&mut re, &mut im, false).is_ok()
+        && close(&re, &filled(n, 1.0), tol)
+        && close(&im, &filled(n, 0.0), tol)
+}
+
+fn dc() -> bool {
+    let n: usize = 64;
+    let mut re = filled(n, 1.0);
+    let mut im = filled(n, 0.0);
+    let mut want = filled(n, 0.0);
+    want[0] = n as f32;
+    let tol = 1e-6 * (n as f32);
+    fft(&mut re, &mut im, false).is_ok() && close(&re, &want, tol) && close(&im, &filled(n, 0.0), tol)
+}
+
+/// exp(+2*pi*i*m*t/N) lands in bin m going forward, and in bin N-m going back.
+fn tone(inverse: bool) -> bool {
+    let n: usize = 64;
+    let m: usize = 5;
+    let mut re = filled(n, 0.0);
+    let mut im = filled(n, 0.0);
+    let mut t: usize = 0;
+    while t < n {
+        let (s, c) = (TAU * (((m * t) % n) as f64) / (n as f64)).sin_cos();
+        re[t] = c as f32;
+        im[t] = s as f32;
+        t += 1;
+    }
+    let mut want = filled(n, 0.0);
+    if inverse {
+        want[n - m] = 1.0;
+    } else {
+        want[m] = n as f32;
+    }
+    let tol = if inverse { 1e-6 } else { 1e-6 * (n as f32) };
+    fft(&mut re, &mut im, inverse).is_ok()
+        && close(&re, &want, tol)
+        && close(&im, &filled(n, 0.0), tol)
+}
+
+fn against_dft(n: usize, inverse: bool) -> bool {
+    let mut re = noise(n, 1);
+    let mut im = noise(n, 2);
+    let (want_re, want_im) = dft(&re, &im, inverse);
+    let tol = if inverse { 2e-6 } else { 2e-6 * (n as f32) };
+    fft(&mut re, &mut im, inverse).is_ok() && close(&re, &want_re, tol) && close(&im, &want_im, tol)
+}
+
+fn round_trip() -> bool {
+    let n: usize = 4096;
+    let mut re = noise(n, 3);
+    let mut im = noise(n, 4);
+    fft(&mut re, &mut im, false).is_ok()
+        && fft(&mut re, &mut im, true).is_ok()
+        && close(&re, &noise(n, 3), 1e-5)
+        && close(&im, &noise(n, 4), 1e-5)
+}
+
+/// F(2a - 3b) = 2F(a) - 3F(b).
+fn linearity() -> bool {
+    let n: usize = 256;
+    let mut ar = noise(n, 5);
+    let mut ai = noise(n, 6);
+    let mut br = noise(n, 7);
+    let mut bi = noise(n, 8);
+    let mut cr = filled(n, 0.0);
+    let mut ci = filled(n, 0.0);
+    let mut i: usize = 0;
+    while i < n {
+        cr[i] = 2.0 * ar[i] - 3.0 * br[i];
+        ci[i] = 2.0 * ai[i] - 3.0 * bi[i];
+        i += 1;
+    }
+    if !(fft(&mut ar, &mut ai, false).is_ok()
+        && fft(&mut br, &mut bi, false).is_ok()
+        && fft(&mut cr, &mut ci, false).is_ok())
+    {
+        return false;
+    }
+    let mut j: usize = 0;
+    while j < n {
+        ar[j] = 2.0 * ar[j] - 3.0 * br[j];
+        ai[j] = 2.0 * ai[j] - 3.0 * bi[j];
+        j += 1;
+    }
+    let tol = 1e-5 * (n as f32);
+    close(&cr, &ar, tol) && close(&ci, &ai, tol)
+}
+
+/// Code 22, and both inputs as they were.
+fn rejects(n_re: usize, n_im: usize, inverse: bool) -> bool {
+    let mut re = noise(n_re, 9);
+    let mut im = noise(n_im, 10);
+    let refused = match fft(&mut re, &mut im, inverse) {
+        Ok(_) => false,
+        Err(e) => e.code == 22,
+    };
+    refused && close(&re, &noise(n_re, 9), 0.0) && close(&im, &noise(n_im, 10), 0.0)
+}
+
+fn spectrum_rejects(n: usize) -> bool {
+    match spectrum(&filled(n, 1.0)) {
+        Ok(_) => false,
+        Err(e) => e.code == 22,
+    }
+}
+
+/// A sine on bin m reads A*N/4 there and A*N/8 on each side (periodic Hann), and nothing elsewhere.
+fn spectrum_sine() -> bool {
+    let n: usize = 1024;
+    let m: usize = 37;
+    let amplitude: f64 = 0.8;
+    let mut p: Vec<f32> = Vec::with_capacity(n);
+    let mut t: usize = 0;
+    while t < n {
+        let angle = TAU * (((m * t) % n) as f64) / (n as f64);
+        p.push((amplitude * angle.sin()) as f32);
+        t += 1;
+    }
+    let mut want = filled(n / 2 + 1, 0.0);
+    let peak = (amplitude as f32) * (n as f32) / 4.0;
+    want[m - 1] = peak / 2.0;
+    want[m] = peak;
+    want[m + 1] = peak / 2.0;
+    match spectrum(&p) {
+        Ok(mags) => close(&mags, &want, 1e-6 * (n as f32)),
+        Err(_) => false,
+    }
+}
+
+/// The smallest length: the window is [0, 1].
+fn spectrum_two() -> bool {
+    let mut p = filled(2, 7.0);
+    p[1] = -3.0;
+    match spectrum(&p) {
+        Ok(mags) => close(&mags, &filled(2, 3.0), 1e-6),
+        Err(_) => false,
+    }
+}
+
+fn check(name: &str, ok: bool) -> u8 {
+    if ok {
+        0
+    } else {
+        println!("FAIL {}", name);
+        1
+    }
+}
+
+fn main() -> u8 {
+    let mut failed: u8 = 0;
+    failed |= check("impulse", impulse());
+    failed |= check("dc", dc());
+    failed |= check("tone forward", tone(false));
+    failed |= check("tone inverse", tone(true));
+    failed |= check("dft 1", against_dft(1, false) && against_dft(1, true));
+    failed |= check("dft 2", against_dft(2, false) && against_dft(2, true));
+    failed |= check("dft 4", against_dft(4, false) && against_dft(4, true));
+    failed |= check("dft 8", against_dft(8, false) && against_dft(8, true));
+    failed |= check("dft 64", against_dft(64, false) && against_dft(64, true));
+    failed |= check("dft 256", against_dft(256, false) && against_dft(256, true));
+    failed |= check("round trip 4096", round_trip());
+    failed |= check("linearity", linearity());
+    failed |= check("length 0", rejects(0, 0, false) && rejects(0, 0, true));
+    failed |= check("length 3", rejects(3, 3, false) && rejects(3, 3, true));
+    failed |= check("length 12", rejects(12, 12, false));
+    failed |= check("mismatch", rejects(8, 4, false) && rejects(4, 8, true) && rejects(1, 0, false));
+    failed |= check("spectrum length", spectrum_rejects(0) && spectrum_rejects(1) && spectrum_rejects(3));
+    failed |= check("spectrum sine", spectrum_sine());
+    failed |= check("spectrum 2", spectrum_two());
+    failed
+}

@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use dsp::{window, apply_window, Window};
+
+fn close(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1e-6
+}
+
+/// symmetric n=9 and periodic n=8 share one half: [0..=4], mirrored
+fn check_shape(kind: Window, half: [f32; 5]) {
+    let s = window(kind, 9, false);
+    let p = window(kind, 8, true);
+    assert!(s.len() == 9);
+    assert!(p.len() == 8);
+    let mut i = 0;
+    while i < 9 {
+        let k = if i <= 4 { i } else { 8 - i };
+        assert!(close(s[i], half[k]));
+        if i < 8 {
+            assert!(close(p[i], half[k]));
+        }
+        i += 1;
+    }
+}
+
+fn check_values() {
+    check_shape(Window::Rect, [1.0, 1.0, 1.0, 1.0, 1.0]);
+    check_shape(Window::Hann, [0.0, 0.14644661, 0.5, 0.8535534, 1.0]);
+    check_shape(Window::Hamming, [0.08, 0.21473088, 0.54, 0.86526912, 1.0]);
+    check_shape(Window::Blackman, [0.0, 0.06644661, 0.34, 0.7735534, 1.0]);
+    check_shape(Window::BlackmanHarris, [0.00006, 0.02173584, 0.21747, 0.69576416, 1.0]);
+}
+
+fn check_small(kind: Window) {
+    assert!(window(kind, 0, false).len() == 0);
+    assert!(window(kind, 0, true).len() == 0);
+    let s = window(kind, 1, false);
+    let p = window(kind, 1, true);
+    assert!(s.len() == 1 && s[0] == 1.0);
+    assert!(p.len() == 1 && p[0] == 1.0);
+}
+
+fn check_apply() {
+    let w = [0.0f32, 0.5, 2.0];
+    let mut pcm = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+    assert!(apply_window(&mut pcm, 2, &w).is_ok());
+    let want = [0.0f32, 0.0, 1.5, 2.0, 10.0, 12.0];
+    let mut i = 0;
+    while i < 6 {
+        assert!(pcm[i] == want[i]);
+        i += 1;
+    }
+    let mut none: [f32; 0] = [];
+    let empty: [f32; 0] = [];
+    assert!(apply_window(&mut none, 1, &empty).is_ok());
+}
+
+/// expects E_SHAPE and pcm unchanged
+fn check_reject(ch: usize, w: &[f32]) {
+    let mut pcm = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+    match apply_window(&mut pcm, ch, w) {
+        Ok(()) => assert!(false),
+        Err(e) => assert!(e.code == dsp::E_SHAPE),
+    }
+    let mut i = 0;
+    while i < 6 {
+        assert!(pcm[i] == (i + 1) as f32);
+        i += 1;
+    }
+}
+
+fn main() -> u8 {
+    check_values();
+    check_small(Window::Rect);
+    check_small(Window::Hann);
+    check_small(Window::Hamming);
+    check_small(Window::Blackman);
+    check_small(Window::BlackmanHarris);
+    check_apply();
+    let w = [0.5f32, 0.5, 0.5];
+    check_reject(0, &w);
+    check_reject(65, &w);
+    check_reject(4, &w);
+    check_reject(1, &w);
+    check_reject(3, &w);
+    0
+}

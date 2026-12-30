@@ -1,0 +1,85 @@
+-- dmx lemmas: writing a zeroed buffer from front to back (sacn_encode).
+-- STATUS: proofs pass (check.sh real steps, rattle 3237c1496).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.dmx.specs use fill
+from native.List use
+    length, length-append, length-replicate, replicate, replicate-append-replicate, set
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+zeros_none : replicate {A = ℕ} 0 0 ≡ []
+unfolding replicate
+zeros_none = refl
+
+zeros_next : (k : ℕ) → replicate {A = ℕ} (suc k) 0 ≡ 0 ∷ replicate k 0
+unfolding replicate
+zeros_next k = refl
+
+set_after : (p q : List ℕ) (y : ℕ) (i x : ℕ)
+    → i ≡ length p
+    → set (p ++ (y ∷ q)) i x ≡ p ++ (x ∷ q)
+set_after [] q y zero x _ = refl
+set_after [] q y (suc i) x e = absurd (omega only e)
+set_after (_ ∷ _) q y zero x e = absurd (omega only e)
+set_after (a ∷ p) q y (suc i) x e = ap (λ r. a ∷ r) (set_after p q y i x (omega only e))
+
+pub fill_none : (total : ℕ) → fill total [] ≡ replicate total 0
+unfolding fill
+fill_none total =
+    let all : total - 0 ≡ total = omega in
+    ap (λ m. replicate m 0) all
+
+pub fill_full : (total : ℕ) (p : List ℕ) → length p ≡ total → fill total p ≡ p
+unfolding fill
+fill_full total p e =
+    let none_left : total - length p ≡ 0 = omega e in
+    ap (λ m. p ++ replicate m 0) none_left ∙ ap (λ r. p ++ r) zeros_none ∙ append-nil p
+
+pub fill_next : (total : ℕ) (p : List ℕ) (i x : ℕ)
+    → i ≡ length p
+    → i < total
+    → set (fill total p) i x ≡ fill total (p ++ [ x ])
+unfolding fill
+fill_next total p i x e h =
+    let k = total - suc (length p) in
+    let before : total - length p ≡ suc k = omega (e, h) in
+    let after : total - length (p ++ [ x ]) ≡ k = omega (length-append p [ x ]) in
+    ap (λ m. set (p ++ replicate m 0) i x) before
+    ∙ ap (λ r. set (p ++ r) i x) (zeros_next k)
+    ∙ set_after p (replicate k 0) 0 i x e
+    ∙ sym (append_assoc p [ x ] (replicate k 0))
+    ∙ ap (λ m. p ++ [ x ] ++ replicate m 0) (sym after)
+
+-- Zeros that are left unwritten.
+pub fill_pad : (total : ℕ) (p : List ℕ) (k : ℕ)
+    → length p + k ≤ total
+    → fill total (p ++ replicate k 0) ≡ fill total p
+unfolding fill
+fill_pad total p k h =
+    let left = total - length (p ++ replicate k 0) in
+    let sizes : k + left ≡ total - length p =
+      omega (h, length-append p (replicate k 0), length-replicate {A = ℕ} k 0) in
+    append_assoc p (replicate k 0) (replicate left 0)
+    ∙ ap (λ r. p ++ r) (replicate-append-replicate k left 0)
+    ∙ ap (λ m. p ++ replicate m 0) sizes
+
+-- A run of writes, one byte at a time.
+abbrev pub write_all : List ℕ → ℕ → List ℕ → List ℕ
+write_all v i [] = v
+write_all v i (x ∷ rest) = write_all (set v i x) (suc i) rest
+
+pub fill_run : (total : ℕ) (p : List ℕ) (i : ℕ) (xs : List ℕ)
+    → i ≡ length p
+    → i + length xs ≤ total
+    → write_all (fill total p) i xs ≡ fill total (p ++ xs)
+fill_run total p i [] _ _ = ap (fill total) (sym (append-nil p))
+fill_run total p i (x ∷ rest) e h =
+    ap (λ v. write_all v (suc i) rest) (fill_next total p i x e (omega only h))
+    ∙ fill_run total (p ++ [ x ]) (suc i) rest (omega only (e, length-append p [ x ])) (omega only h)
+    ∙ ap (fill total) (append_assoc p [ x ] rest)
+
+pub fill_length : (total : ℕ) (p : List ℕ) → length p ≤ total → length (fill total p) ≡ total
+unfolding fill
+fill_length total p h =
+    omega (h, length-append p (replicate (total - length p) 0), length-replicate {A = ℕ} (total - length p) 0)

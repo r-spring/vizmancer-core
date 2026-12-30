@@ -1,0 +1,271 @@
+-- dmx lemmas: decoding a packet gives its frame back; names end at the first zero.
+-- STATUS: proofs pass (check.sh real steps, rattle 3237c1496).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.dmx.specs use
+    ArtDecodes, ArtFrame, ArtValid, NoZero, SacnDecodes, SacnFrame, SacnValid, art_fields,
+    art_packet, be16, be32, flen, sacn_fields, sacn_framed, sacn_framing, sacn_header, sacn_name, sacn_named,
+    sacn_packet, sacn_pid, sacn_root, two, until_zero
+from Rattle.dmx.types use ArtDmx, Sacn
+from RattleGenerated.Prelude use Err, Ok, Result, min
+from native.List use
+    drop, drop-take, drop_left, elements, get_or, get_or-drop, get_or-take, length, length-append,
+    length-drop, length-replicate, length-take, lengths, replicate, take, take-take, take_left,
+    take_of_length-le
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- until_zero
+
+until_zero_stop : (xs rest : List ℕ) → NoZero xs → until_zero (xs ++ (0 ∷ rest)) ≡ xs
+until_zero_stop [] rest _ = refl
+until_zero_stop (x ∷ xs) rest h =
+    let more = until_zero_stop xs rest λ j lt. h (suc j) (omega only lt) in
+    let first : x ≢ 0 = h 0 omega in
+    grind_qf (first, more)
+
+until_zero_all : (xs : List ℕ) → NoZero xs → until_zero xs ≡ xs
+until_zero_all [] _ = refl
+until_zero_all (x ∷ xs) h =
+    let more = until_zero_all xs λ j lt. h (suc j) (omega only lt) in
+    let first : x ≢ 0 = h 0 omega in
+    grind_qf (first, more)
+
+until_zero_take : (xs : List ℕ) (n : ℕ)
+    → n < length xs
+    → ((j : ℕ) → j < n → get_or xs j 0 ≢ 0)
+    → get_or xs n 0 ≡ 0
+    → until_zero xs ≡ take n xs
+until_zero_take [] n h _ _ = absurd (omega only h)
+until_zero_take (x ∷ xs) zero _ _ end = grind_qf only end
+until_zero_take (x ∷ xs) (suc n) h before end =
+    let more = until_zero_take xs n (omega only h) (λ j lt. before (suc j) (omega only lt)) end in
+    let first : x ≢ 0 = before 0 omega in
+    grind_qf (first, more)
+
+-- What the decoder's name loop leaves, if it stops early.
+pub name_read : (b : List ℕ) (n : ℕ)
+    → 108 ≤ length b
+    → n < 64
+    → ((j : ℕ) → j < n → get_or b (44 + j) 0 ≢ 0)
+    → get_or b (44 + n) 0 ≡ 0
+    → drop 44 (take (44 + n) b) ≡ sacn_name b
+name_read b n long h before end =
+    let field = take 64 (drop 44 b) in
+    let size : length field ≡ 64 = omega (long, length-take 64 (drop 44 b), length-drop 44 b) in
+    let reads : (j : ℕ) → j < 64 → get_or field j 0 ≡ get_or b (44 + j) 0 =
+      λ j lt. get_or-take 64 (drop 44 b) j 0 lt ∙ get_or-drop 44 b j 0 in
+    let left : 44 + n - 44 ≡ n = omega in
+    let least : min n 64 ≡ n = omega h in
+    let stops : until_zero field ≡ take n field =
+      until_zero_take field n (omega (size, h))
+        (λ j lt zero_at. before j lt (sym (reads j (omega (lt, h))) ∙ zero_at)) (reads n h ∙ end) in
+    drop-take 44 (44 + n) b
+    ∙ ap (λ m. take m (drop 44 b)) left
+    ∙ sym (take-take n 64 (drop 44 b) ∙ ap (λ m. take m (drop 44 b)) least)
+    ∙ sym stops
+
+-- And if it finds no zero.
+pub name_too_long : (b : List ℕ)
+    → 108 ≤ length b
+    → ((j : ℕ) → j < 64 → get_or b (44 + j) 0 ≢ 0)
+    → length (sacn_name b) ≡ 64
+name_too_long b long none =
+    let field = take 64 (drop 44 b) in
+    let size : length field ≡ 64 = omega (long, length-take 64 (drop 44 b), length-drop 44 b) in
+    let whole : until_zero field ≡ field =
+      until_zero_all field λ j lt zero_at.
+        let small : j < 64 = omega (lt, size) in
+        none j small (sym (get_or-take 64 (drop 44 b) j 0 small ∙ get_or-drop 44 b j 0) ∙ zero_at) in
+    ap length whole ∙ size
+
+-- ---- parts of a joined list
+
+after : (p q : List ℕ) (i j : ℕ) → i ≡ length p + j → get_or (p ++ q) i 0 ≡ get_or q j 0
+after [] q i j e = ap (λ k. get_or q k 0) (omega only e)
+after (_ ∷ _) q zero j e = absurd (omega only e)
+after (_ ∷ p) q (suc i) j e = after p q i j (omega only e)
+
+segment : (p s t : List ℕ) (k m : ℕ)
+    → k ≡ length p
+    → m ≡ length s
+    → take m (drop k (p ++ (s ++ t))) ≡ s
+segment p s t k m ek em =
+    ap (λ i. take m (drop i (p ++ (s ++ t)))) ek
+    ∙ ap (take m) (drop_left p (s ++ t))
+    ∙ ap (λ i. take i (s ++ t)) em
+    ∙ take_left s t
+
+-- ---- Art-Net
+
+pub art_packet_frame : (d : ArtDmx) → ArtValid d → ArtFrame (art_packet d)
+art_packet_frame d (_, least, most, even) =
+    let n = length d.«data» in
+    let count : be16 (art_packet d) 16 ≡ n = omega in
+    (omega, refl, refl, refl, refl, omega (count, least), omega (count, most),
+      ap (λ m. m % 2) count ∙ even, omega count)
+
+pub art_packet_fields : (d : ArtDmx) → ArtValid d → art_fields (art_packet d) ≡ d
+art_packet_fields d (small, _, _, _) =
+    let same : d.universe % 256 + d.universe / 256 % 128 * 256 ≡ d.universe = omega small in
+    ap
+      (λ u. record {
+        sequence = d.sequence;
+        physical = d.physical;
+        universe = u;
+        «data» = d.«data»;
+      }) same
+
+pub art_comes_back : {E : Type 0} (d : ArtDmx) (r : Result ArtDmx E)
+    → ArtValid d
+    → ArtDecodes (art_packet d) r
+    → r ≡ Ok d
+art_comes_back d (Ok e) valid (_, is) = ap Ok (is ∙ art_packet_fields d valid)
+art_comes_back d (Err _) valid refused = absurd (refused (art_packet_frame d valid))
+
+-- ---- sACN
+
+-- Where the fixed parts end, for the encoder.
+pub named_length : (d : Sacn) → length d.cid ≡ 16 → length d.name ≤ 63 → length (sacn_named d) ≡ 108
+named_length d sixteen short =
+    omega (sixteen, short, length-append (sacn_framing d ++ d.name) (replicate (64 - length d.name) 0),
+      length-append (sacn_framing d) d.name, length-replicate {A = ℕ} (64 - length d.name) 0,
+      framing_length d sixteen)
+  where
+    framing_length : (d : Sacn) → length d.cid ≡ 16 → length (sacn_framing d) ≡ 44
+    framing_length d sixteen = grind (length-append, sixteen)
+
+-- `cid` is a [u8; 16] and `name` a String, which the types say and a bare `Sacn` value doesn't.
+mod _ (d : Sacn) (valid : SacnValid d) (sixteen : length d.cid ≡ 16) (text : IsUtf8 d.name) where
+  middle : List ℕ
+  middle = two (flen (length d.«data» + 88)) ++ [ 0, 0, 0, 2 ]
+
+  pad : List ℕ
+  pad = replicate (64 - length d.name) 0
+
+  tail : List ℕ
+  tail =
+      [ d.priority, 0, 0, d.sequence, d.options, d.universe / 256, d.universe % 256 ]
+      ++ two (flen (length d.«data» + 11))
+      ++ [ 2, 161, 0, 0, 0, 1, (length d.«data» + 1) / 256, (length d.«data» + 1) % 256, 0 ]
+
+  -- One packet, split at 22, 38, 44 and 108.
+  at_cid :
+      sacn_packet d
+      ≡ sacn_root (length d.«data») ++ (d.cid ++ (middle ++ (d.name ++ (pad ++ (tail ++ d.«data»)))))
+  unfolding middle pad tail
+  at_cid = simp append_assoc
+
+  at_middle :
+      sacn_packet d
+      ≡ sacn_root (length d.«data») ++ d.cid ++ (middle ++ (d.name ++ (pad ++ (tail ++ d.«data»))))
+  unfolding middle pad tail
+  at_middle = simp append_assoc
+
+  at_name : sacn_packet d ≡ sacn_framing d ++ (d.name ++ pad ++ (tail ++ d.«data»))
+  unfolding pad tail
+  at_name = simp append_assoc
+
+  at_tail : sacn_packet d ≡ sacn_named d ++ (tail ++ d.«data»)
+  unfolding tail
+  at_tail = simp append_assoc
+
+  long_38 : length (sacn_root (length d.«data») ++ d.cid) ≡ 38
+  long_38 = grind (length-append, sixteen)
+
+  long_44 : length (sacn_framing d) ≡ 44
+  long_44 = grind (length-append, sixteen)
+
+  long_field : length (d.name ++ pad) ≡ 64
+  unfolding pad
+  long_field =
+      omega (valid.3, length-append d.name (replicate (64 - length d.name) 0),
+        length-replicate {A = ℕ} (64 - length d.name) 0)
+
+  long_108 : length (sacn_named d) ≡ 108
+  long_108 = grind (length-append, length-replicate, sixteen, valid.3)
+
+  long_126 : length (sacn_header d) ≡ 126
+  long_126 = grind (length-append, length-replicate, sixteen, valid.3)
+
+  long_all : length (sacn_packet d) ≡ 126 + length d.«data»
+  long_all = omega (long_126, length-append (sacn_header d) d.«data»)
+
+  middle_is : (j : ℕ) → j < 6 → get_or (sacn_packet d) (38 + j) 0 ≡ get_or middle j 0
+  middle_is j h =
+      let rest = d.name ++ (pad ++ (tail ++ d.«data»)) in
+      let six : length middle ≡ 6 = unfold middle in refl in
+      ap (λ b. get_or b (38 + j) 0) at_middle
+      ∙ after (sacn_root (length d.«data») ++ d.cid) (middle ++ rest) (38 + j) j (omega long_38)
+      ∙ grind (elements, six, h)
+
+  tail_is : (j : ℕ) → j < 18 → get_or (sacn_packet d) (108 + j) 0 ≡ get_or tail j 0
+  tail_is j h =
+      let size : length tail ≡ 18 = unfold tail in refl in
+      ap (λ b. get_or b (108 + j) 0) at_tail
+      ∙ after (sacn_named d) (tail ++ d.«data») (108 + j) j (omega long_108)
+      ∙ grind (elements, size, h)
+
+  name_is : sacn_name (sacn_packet d) ≡ d.name
+  unfolding pad
+  name_is =
+      let k = 63 - length d.name in
+      let more : 64 - length d.name ≡ suc k = omega valid.3 in
+      let zeros : pad ≡ 0 ∷ replicate k 0 =
+        ap (λ m. replicate m 0) more ∙ unfold replicate in refl in
+      let field : take 64 (drop 44 (sacn_packet d)) ≡ d.name ++ pad =
+        ap (λ b. take 64 (drop 44 b)) at_name
+        ∙ segment (sacn_framing d) (d.name ++ pad) (tail ++ d.«data») 44 64 (sym long_44)
+            (sym long_field) in
+      ap until_zero (field ∙ ap (λ z. d.name ++ z) zeros)
+      ∙ until_zero_stop d.name (replicate k 0) valid.4
+
+  cid_is : take 16 (drop 22 (sacn_packet d)) ≡ d.cid
+  cid_is =
+      ap (λ b. take 16 (drop 22 b)) at_cid
+      ∙ segment (sacn_root (length d.«data»)) d.cid
+          (middle ++ (d.name ++ (pad ++ (tail ++ d.«data»)))) 22 16 refl (sym sixteen)
+
+  data_is : drop 126 (sacn_packet d) ≡ d.«data»
+  data_is =
+      ap (λ i. drop i (sacn_packet d)) (sym long_126) ∙ drop_left (sacn_header d) d.«data»
+
+  universe_is : be16 (sacn_packet d) 113 ≡ d.universe
+  unfolding tail
+  universe_is = omega (tail_is 5 omega, tail_is 6 omega)
+
+  pub sacn_packet_frame : SacnFrame (sacn_packet d)
+  unfolding middle tail
+  sacn_packet_frame =
+      (omega (long_all, valid.1), omega (long_all, valid.2), refl, refl, refl, omega long_all, refl,
+        omega (long_all, middle_is 0 omega, middle_is 1 omega),
+        omega (middle_is 2 omega, middle_is 3 omega, middle_is 4 omega, middle_is 5 omega),
+        omega (long_all, tail_is 7 omega, tail_is 8 omega), tail_is 9 omega, tail_is 10 omega,
+        omega (tail_is 11 omega, tail_is 12 omega), omega (tail_is 13 omega, tail_is 14 omega),
+        omega (long_all, tail_is 15 omega, tail_is 16 omega), tail_is 17 omega,
+        (omega (universe_is, valid.0.0), omega (universe_is, valid.0.1)),
+        omega (ap length name_is, valid.3), subst IsUtf8 (sym name_is) text)
+
+  pub sacn_packet_fields : sacn_fields (sacn_packet d) ≡ d
+  unfolding tail
+  sacn_packet_fields =
+      grind_qf (cid_is, name_is, tail_is 0 omega, tail_is 3 omega, tail_is 4 omega, universe_is,
+        data_is)
+
+pub sacn_comes_back : {E : Type 0} (d : Sacn) (r : Result Sacn E)
+    → SacnValid d
+    → length d.cid ≡ 16
+    → IsUtf8 d.name
+    → SacnDecodes (sacn_packet d) r
+    → r ≡ Ok d
+sacn_comes_back d (Ok e) valid sixteen text (_, is) =
+    ap Ok (is ∙ sacn_packet_fields d valid sixteen text)
+sacn_comes_back d (Err _) valid sixteen text refused =
+    absurd (refused (sacn_packet_frame d valid sixteen text))
+
+pub framed_length : (d : Sacn) → length (sacn_named d) ≡ 108 → length (sacn_framed d) ≡ 115
+framed_length d named =
+    omega (named, length-append (sacn_named d)
+      [ d.priority, 0, 0, d.sequence, d.options, d.universe / 256, d.universe % 256 ])

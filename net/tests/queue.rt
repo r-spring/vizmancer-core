@@ -1,0 +1,80 @@
+// ByteQueue against its doc contract.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use net::queue::ByteQueue;
+
+fn starts_empty() {
+    let q = ByteQueue::new(8);
+    assert!(q.cap() == 8);
+    assert!(q.len() == 0);
+    assert!(q.is_empty());
+    assert!(q.space() == 8);
+    assert!(q.peek().len() == 0);
+}
+
+fn push_takes_the_prefix_that_fits() {
+    let mut q = ByteQueue::new(4);
+    assert!(q.push(b"ab") == 2);
+    assert!(q.push(b"cdef") == 2);
+    assert!(q.push(b"x") == 0);
+    assert!(q.space() == 0);
+    assert!(q.peek() == b"abcd");
+}
+
+fn consume_drops_oldest_and_saturates() {
+    let mut q = ByteQueue::new(4);
+    q.push(b"abcd");
+    q.consume(1);
+    assert!(q.peek() == b"bcd");
+    assert!(q.space() == 1);
+    q.consume(usize::MAX);
+    assert!(q.is_empty());
+    assert!(q.space() == 4);
+}
+
+fn zero_cap_holds_nothing() {
+    let mut q = ByteQueue::new(0);
+    assert!(q.push(b"a") == 0);
+    q.consume(1);
+    assert!(q.is_empty());
+}
+
+// Many rounds, so that the storage is compacted several times.
+fn order_survives_compaction() {
+    let mut q = ByteQueue::new(5);
+    let mut next_in: u8 = 0;
+    let mut next_out: u8 = 0;
+    let mut round = 0;
+    while round < 100 {
+        while q.space() > 0 {
+            let one = [next_in];
+            assert!(q.push(&one) == 1);
+            next_in = next_in.wrapping_add(1);
+        }
+        let mut i = 0;
+        while i < 3 {
+            assert!(q.peek()[0] == next_out);
+            q.consume(1);
+            next_out = next_out.wrapping_add(1);
+            i += 1;
+        }
+        assert!(q.len() == 2);
+        round += 1;
+    }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    println!("starts_empty");
+    starts_empty();
+    println!("push_takes_the_prefix_that_fits");
+    push_takes_the_prefix_that_fits();
+    println!("consume_drops_oldest_and_saturates");
+    consume_drops_oldest_and_saturates();
+    println!("zero_cap_holds_nothing");
+    zero_cap_holds_nothing();
+    println!("order_survives_compaction");
+    order_survives_compaction();
+    0
+}

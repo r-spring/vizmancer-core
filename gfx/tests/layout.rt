@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+// sizeof from vulkan_core.h (C, LP64); +8 = trailing slice len (see vk.rt header).
+
+
+use gfx::vk;
+
+use std::mem::size_of;
+
+fn check(name: &str, got: usize, want: usize, bad: &mut u32) {
+    if got != want {
+        println!("{name}: size {got}, want {want}");
+        *bad = bad.wrapping_add(1);
+    }
+}
+
+fn main() -> u8 {
+    let mut bad: u32 = 0;
+    check("ApplicationInfo", size_of::<vk::ApplicationInfo>(), 48, &mut bad);
+    check("InstanceCreateInfo", size_of::<vk::InstanceCreateInfo>(), 64, &mut bad);
+    check("DeviceQueueCreateInfo", size_of::<vk::DeviceQueueCreateInfo>(), 40 + 8, &mut bad);
+    check("PhysicalDeviceVulkan13Features", size_of::<vk::PhysicalDeviceVulkan13Features>(), 80, &mut bad);
+    check("DeviceCreateInfo", size_of::<vk::DeviceCreateInfo>(), 72, &mut bad);
+    check("MemoryAllocateInfo", size_of::<vk::MemoryAllocateInfo>(), 32, &mut bad);
+    check("BufferCreateInfo", size_of::<vk::BufferCreateInfo>(), 56, &mut bad);
+    check("ImageCreateInfo", size_of::<vk::ImageCreateInfo>(), 88, &mut bad);
+    check("ImageViewCreateInfo", size_of::<vk::ImageViewCreateInfo>(), 80, &mut bad);
+    check("SamplerCreateInfo", size_of::<vk::SamplerCreateInfo>(), 80, &mut bad);
+    check("ShaderModuleCreateInfo", size_of::<vk::ShaderModuleCreateInfo>(), 40 + 8, &mut bad);
+    check("DescriptorSetLayoutBinding", size_of::<vk::DescriptorSetLayoutBinding>(), 24, &mut bad);
+    check("DescriptorSetLayoutCreateInfo", size_of::<vk::DescriptorSetLayoutCreateInfo>(), 32 + 8, &mut bad);
+    check("PushConstantRange", size_of::<vk::PushConstantRange>(), 12, &mut bad);
+    check("PipelineLayoutCreateInfo", size_of::<vk::PipelineLayoutCreateInfo>(), 48 + 8, &mut bad);
+    check("DescriptorPoolSize", size_of::<vk::DescriptorPoolSize>(), 8, &mut bad);
+    check("DescriptorPoolCreateInfo", size_of::<vk::DescriptorPoolCreateInfo>(), 40 + 8, &mut bad);
+    check("DescriptorSetAllocateInfo", size_of::<vk::DescriptorSetAllocateInfo>(), 40, &mut bad);
+    check("DescriptorImageInfo", size_of::<vk::DescriptorImageInfo>(), 24, &mut bad);
+    check("DescriptorBufferInfo", size_of::<vk::DescriptorBufferInfo>(), 24, &mut bad);
+    check("WriteDescriptorSet", size_of::<vk::WriteDescriptorSet>(), 64, &mut bad);
+    check("PipelineShaderStageCreateInfo", size_of::<vk::PipelineShaderStageCreateInfo>(), 48, &mut bad);
+    check("PipelineVertexInputStateCreateInfo", size_of::<vk::PipelineVertexInputStateCreateInfo>(), 48, &mut bad);
+    check("PipelineInputAssemblyStateCreateInfo", size_of::<vk::PipelineInputAssemblyStateCreateInfo>(), 32, &mut bad);
+    check("PipelineViewportStateCreateInfo", size_of::<vk::PipelineViewportStateCreateInfo>(), 48, &mut bad);
+    check("PipelineRasterizationStateCreateInfo", size_of::<vk::PipelineRasterizationStateCreateInfo>(), 64, &mut bad);
+    check("PipelineMultisampleStateCreateInfo", size_of::<vk::PipelineMultisampleStateCreateInfo>(), 48, &mut bad);
+    check("PipelineColorBlendAttachmentState", size_of::<vk::PipelineColorBlendAttachmentState>(), 32, &mut bad);
+    check("PipelineColorBlendStateCreateInfo", size_of::<vk::PipelineColorBlendStateCreateInfo>(), 56, &mut bad);
+    check("PipelineDynamicStateCreateInfo", size_of::<vk::PipelineDynamicStateCreateInfo>(), 32 + 8, &mut bad);
+    check("PipelineRenderingCreateInfo", size_of::<vk::PipelineRenderingCreateInfo>(), 40, &mut bad);
+    check("GraphicsPipelineCreateInfo", size_of::<vk::GraphicsPipelineCreateInfo>(), 144, &mut bad);
+    check("CommandPoolCreateInfo", size_of::<vk::CommandPoolCreateInfo>(), 24, &mut bad);
+    check("CommandBufferAllocateInfo", size_of::<vk::CommandBufferAllocateInfo>(), 32, &mut bad);
+    check("CommandBufferBeginInfo", size_of::<vk::CommandBufferBeginInfo>(), 32, &mut bad);
+    check("ComponentMapping", size_of::<vk::ComponentMapping>(), 16, &mut bad);
+    check("ImageSubresourceRange", size_of::<vk::ImageSubresourceRange>(), 20, &mut bad);
+    check("ImageSubresourceLayers", size_of::<vk::ImageSubresourceLayers>(), 16, &mut bad);
+    check("Extent2D", size_of::<vk::Extent2D>(), 8, &mut bad);
+    check("Extent3D", size_of::<vk::Extent3D>(), 12, &mut bad);
+    check("Offset2D", size_of::<vk::Offset2D>(), 8, &mut bad);
+    check("Offset3D", size_of::<vk::Offset3D>(), 12, &mut bad);
+    check("Rect2D", size_of::<vk::Rect2D>(), 16, &mut bad);
+    check("Viewport", size_of::<vk::Viewport>(), 24, &mut bad);
+    check("BufferImageCopy", size_of::<vk::BufferImageCopy>(), 56, &mut bad);
+    check("ImageMemoryBarrier2", size_of::<vk::ImageMemoryBarrier2>(), 96, &mut bad);
+    check("BufferMemoryBarrier2", size_of::<vk::BufferMemoryBarrier2>(), 80, &mut bad);
+    check("DependencyInfo", size_of::<vk::DependencyInfo>(), 64, &mut bad);
+    check("RenderingAttachmentInfo", size_of::<vk::RenderingAttachmentInfo>(), 72, &mut bad);
+    check("RenderingInfo", size_of::<vk::RenderingInfo>(), 72, &mut bad);
+    check("CommandBufferSubmitInfo", size_of::<vk::CommandBufferSubmitInfo>(), 32, &mut bad);
+    check("SubmitInfo2", size_of::<vk::SubmitInfo2>(), 64, &mut bad);
+    check("FenceCreateInfo", size_of::<vk::FenceCreateInfo>(), 24, &mut bad);
+    check("PhysicalDeviceLimits", size_of::<vk::PhysicalDeviceLimits>(), 504, &mut bad);
+    check("PhysicalDeviceSparseProperties", size_of::<vk::PhysicalDeviceSparseProperties>(), 20, &mut bad);
+    check("PhysicalDeviceProperties", size_of::<vk::PhysicalDeviceProperties>(), 824, &mut bad);
+    check("QueueFamilyProperties", size_of::<vk::QueueFamilyProperties>(), 24, &mut bad);
+    check("FormatProperties", size_of::<vk::FormatProperties>(), 12, &mut bad);
+    check("MemoryType", size_of::<vk::MemoryType>(), 8, &mut bad);
+    check("MemoryHeap", size_of::<vk::MemoryHeap>(), 16, &mut bad);
+    check("PhysicalDeviceMemoryProperties", size_of::<vk::PhysicalDeviceMemoryProperties>(), 520, &mut bad);
+    check("MemoryRequirements", size_of::<vk::MemoryRequirements>(), 24, &mut bad);
+    check("Nil", size_of::<vk::Nil>(), 8, &mut bad);
+    check("Instance", size_of::<vk::Instance>(), 8, &mut bad);
+    check("PhysicalDevice", size_of::<vk::PhysicalDevice>(), 8, &mut bad);
+    check("Device", size_of::<vk::Device>(), 8, &mut bad);
+    check("Queue", size_of::<vk::Queue>(), 8, &mut bad);
+    check("CommandBuffer", size_of::<vk::CommandBuffer>(), 8, &mut bad);
+    check("DeviceMemory", size_of::<vk::DeviceMemory>(), 8, &mut bad);
+    check("Buffer", size_of::<vk::Buffer>(), 8, &mut bad);
+    check("Image", size_of::<vk::Image>(), 8, &mut bad);
+    check("ImageView", size_of::<vk::ImageView>(), 8, &mut bad);
+    check("Sampler", size_of::<vk::Sampler>(), 8, &mut bad);
+    check("ShaderModule", size_of::<vk::ShaderModule>(), 8, &mut bad);
+    check("DescriptorSetLayout", size_of::<vk::DescriptorSetLayout>(), 8, &mut bad);
+    check("PipelineLayout", size_of::<vk::PipelineLayout>(), 8, &mut bad);
+    check("Pipeline", size_of::<vk::Pipeline>(), 8, &mut bad);
+    check("DescriptorPool", size_of::<vk::DescriptorPool>(), 8, &mut bad);
+    check("DescriptorSet", size_of::<vk::DescriptorSet>(), 8, &mut bad);
+    check("CommandPool", size_of::<vk::CommandPool>(), 8, &mut bad);
+    check("Fence", size_of::<vk::Fence>(), 8, &mut bad);
+    if bad == 0 { 0 } else { 1 }
+}

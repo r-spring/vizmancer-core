@@ -1,0 +1,57 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Floats
+pub mod Vec
+pub mod Mat
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+pub from Rattle.math.crate.proofs.Vec use
+    vec-impl-V2-add-returns-clause-add_x,
+    vec-impl-V2-add-returns-clause-add_y,
+    vec-impl-V2-sub-returns-clause-sub_x,
+    vec-impl-V2-sub-returns-clause-sub_y,
+    vec-impl-V2-scale-returns-clause-scale_x,
+    vec-impl-V2-scale-returns-clause-scale_y,
+    vec-impl-V2-dot-returns,
+    vec-impl-V2-lerp-returns-clause-lerp_x,
+    vec-impl-V2-lerp-returns-clause-lerp_y,
+    vec-impl-V3-add-returns-clause-add_x,
+    vec-impl-V3-add-returns-clause-add_y,
+    vec-impl-V3-add-returns-clause-add_z,
+    vec-impl-V3-sub-returns-clause-sub_x,
+    vec-impl-V3-sub-returns-clause-sub_y,
+    vec-impl-V3-sub-returns-clause-sub_z,
+    vec-impl-V3-scale-returns-clause-scale_x,
+    vec-impl-V3-scale-returns-clause-scale_y,
+    vec-impl-V3-scale-returns-clause-scale_z,
+    vec-impl-V3-dot-returns,
+    vec-impl-V3-lerp-returns-clause-lerp_x,
+    vec-impl-V3-lerp-returns-clause-lerp_y,
+    vec-impl-V3-lerp-returns-clause-lerp_z,
+    vec-impl-V3-cross-returns-clause-cross_x,
+    vec-impl-V3-cross-returns-clause-cross_y,
+    vec-impl-V3-cross-returns-clause-cross_z,
+    vec-impl-V4-add-returns-clause-add_x,
+    vec-impl-V4-add-returns-clause-add_y,
+    vec-impl-V4-add-returns-clause-add_z,
+    vec-impl-V4-add-returns-clause-add_w,
+    vec-impl-V4-sub-returns-clause-sub_x,
+    vec-impl-V4-sub-returns-clause-sub_y,
+    vec-impl-V4-sub-returns-clause-sub_z,
+    vec-impl-V4-sub-returns-clause-sub_w,
+    vec-impl-V4-scale-returns-clause-scale_x,
+    vec-impl-V4-scale-returns-clause-scale_y,
+    vec-impl-V4-scale-returns-clause-scale_z,
+    vec-impl-V4-scale-returns-clause-scale_w,
+    vec-impl-V4-dot-returns,
+    vec-impl-V4-lerp-returns-clause-lerp_x,
+    vec-impl-V4-lerp-returns-clause-lerp_y,
+    vec-impl-V4-lerp-returns-clause-lerp_z,
+    vec-impl-V4-lerp-returns-clause-lerp_w
+pub from Rattle.math.crate.proofs.Mat use
+    mat-cell-returns,
+    mat-impl-M4-transform_vec4-returns-clause-value_x,
+    mat-impl-M4-transform_vec4-returns-clause-value_y,
+    mat-impl-M4-transform_vec4-returns-clause-value_z,
+    mat-impl-M4-transform_vec4-returns-clause-value_w

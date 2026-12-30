@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! MIDI 1.0 wire format and stream parser.
+
+use crate::{E_FORMAT, E_RANGE, E_TRUNCATED, Fail, Msg, Parser};
+
+pub fn data_len(status: u8) -> usize
+    ensures { result ≤ 2 }
+{
+    if status < 0x80 {
+        0
+    } else if status < 0xC0 {
+        2
+    } else if status < 0xE0 {
+        1
+    } else if status < 0xF0 {
+        2
+    } else if status == 0xF1 || status == 0xF3 {
+        1
+    } else if status == 0xF2 {
+        2
+    } else {
+        0
+    }
+}
+
+fn fail(code: i32, msg: &str) -> Fail {
+    Fail { code: code, msg: String::from(msg) }
+}
+
+fn range_fail() -> Fail {
+    fail(E_RANGE, "MIDI value out of range")
+}
+
+/// Status and one data byte.
+fn put1(out: &mut Vec<u8>, status: u8, a: u8) -> Result<(), Fail> {
+    if a > 127 {
+        return Err(range_fail());
+    }
+    out.push(status);
+    out.push(a);
+    Ok(())
+}
+
+/// Channel message with one data byte.
+fn chan1(out: &mut Vec<u8>, kind: u8, ch: u8, a: u8) -> Result<(), Fail> {
+    if ch > 15 {
+        return Err(range_fail());
+    }
+    put1(out, kind | ch, a)
+}
+
+/// Channel message with two data bytes.
+fn chan2(out: &mut Vec<u8>, kind: u8, ch: u8, a: u8, b: u8) -> Result<(), Fail> {
+    if ch > 15 || a > 127 || b > 127 {
+        return Err(range_fail());
+    }
+    out.push(kind | ch);
+    out.push(a);
+    out.push(b);
+    Ok(())
+}
+
+fn single(out: &mut Vec<u8>, status: u8) -> Result<(), Fail> {
+    out.push(status);
+    Ok(())
+}
+
+fn put_sysex(out: &mut Vec<u8>, data: &[u8]) -> Result<(), Fail> {
+    let mut i: usize = 0;
+    while i < data.len() {
+        if data[i] > 127 {
+            return Err(range_fail());
+        }
+        i += 1;
+    }
+    out.push(0xF0);
+    let mut j: usize = 0;
+    while j < data.len() {
+        out.push(data[j]);
+        j += 1;
+    }
+    out.push(0xF7);
+    Ok(())
+}
+
+pub fn encode(m: &Msg, out: &mut Vec<u8>) -> Result<(), Fail> {
+    match m {
+        Msg::NoteOff { ch, key, vel } => chan2(out, 0x80, *ch, *key, *vel),
+        Msg::NoteOn { ch, key, vel } => chan2(out, 0x90, *ch, *key, *vel),
+        Msg::KeyPressure { ch, key, val } => chan2(out, 0xA0, *ch, *key, *val),
+        Msg::Control { ch, ctl, val } => chan2(out, 0xB0, *ch, *ctl, *val),
+        Msg::Program { ch, num } => chan1(out, 0xC0, *ch, *num),
+        Msg::ChannelPressure { ch, val } => chan1(out, 0xD0, *ch, *val),
+        Msg::PitchBend { ch, val } => {
+            let v: i16 = *val;
+            if v < -8192 || v > 8191 {
+                return Err(range_fail());
+            }
+            let u = (v + 8192) as u16;
+            chan2(out, 0xE0, *ch, (u & 0x7F) as u8, (u >> 7) as u8)
+        }
+        Msg::SysEx(data) => put_sysex(out, data),
+        Msg::QuarterFrame(v) => put1(out, 0xF1, *v),
+        Msg::SongPosition(pos) => {
+            let p: u16 = *pos;
+            if p > 16383 {
+                return Err(range_fail());
+            }
+            out.push(0xF2);
+            out.push((p & 0x7F) as u8);
+            out.push((p >> 7) as u8);
+            Ok(())
+        }
+        Msg::SongSelect(v) => put1(out, 0xF3, *v),
+        Msg::TuneRequest => single(out, 0xF6),
+        Msg::Clock => single(out, 0xF8),
+        Msg::Start => single(out, 0xFA),
+        Msg::Continue => single(out, 0xFB),
+        Msg::Stop => single(out, 0xFC),
+        Msg::ActiveSensing => single(out, 0xFE),
+        Msg::Reset => single(out, 0xFF),
+    }
+}
+
+/// The message of a complete non-SysEx status; `None` if undefined.
+/// `a` and `b` are data bytes, 0 where the status takes none.
+fn build(status: u8, a: u8, b: u8) -> Option<Msg> {
+    let ch = status & 0x0F;
+    let wide: u16 = ((a & 0x7F) as u16) | (((b & 0x7F) as u16) << 7);
+    if status < 0x80 {
+        None
+    } else if status < 0x90 {
+        Some(Msg::NoteOff { ch: ch, key: a, vel: b })
+    } else if status < 0xA0 {
+        Some(Msg::NoteOn { ch: ch, key: a, vel: b })
+    } else if status < 0xB0 {
+        Some(Msg::KeyPressure { ch: ch, key: a, val: b })
+    } else if status < 0xC0 {
+        Some(Msg::Control { ch: ch, ctl: a, val: b })
+    } else if status < 0xD0 {
+        Some(Msg::Program { ch: ch, num: a })
+    } else if status < 0xE0 {
+        Some(Msg::ChannelPressure { ch: ch, val: a })
+    } else if status < 0xF0 {
+        Some(Msg::PitchBend { ch: ch, val: (wide as i16) - 8192 })
+    } else if status == 0xF1 {
+        Some(Msg::QuarterFrame(a))
+    } else if status == 0xF2 {
+        Some(Msg::SongPosition(wide))
+    } else if status == 0xF3 {
+        Some(Msg::SongSelect(a))
+    } else if status == 0xF6 {
+        Some(Msg::TuneRequest)
+    } else if status == 0xF8 {
+        Some(Msg::Clock)
+    } else if status == 0xFA {
+        Some(Msg::Start)
+    } else if status == 0xFB {
+        Some(Msg::Continue)
+    } else if status == 0xFC {
+        Some(Msg::Stop)
+    } else if status == 0xFE {
+        Some(Msg::ActiveSensing)
+    } else if status == 0xFF {
+        Some(Msg::Reset)
+    } else {
+        None
+    }
+}
+
+/// `b` starts with F0.
+fn decode_sysex(b: &[u8]) -> Result<Msg, Fail> {
+    let mut data: Vec<u8> = Vec::new();
+    let mut i: usize = 1;
+    while i < b.len() {
+        let x = b[i];
+        if x == 0xF7 {
+            if i + 1 != b.len() {
+                return Err(fail(E_FORMAT, "bytes after end of SysEx"));
+            }
+            return Ok(Msg::SysEx(data));
+        }
+        if x > 127 {
+            return Err(fail(E_FORMAT, "status byte inside SysEx"));
+        }
+        data.push(x);
+        i += 1;
+    }
+    Err(fail(E_TRUNCATED, "SysEx has no end"))
+}
+
+pub fn decode(b: &[u8]) -> Result<Msg, Fail> {
+    if b.len() == 0 {
+        return Err(fail(E_TRUNCATED, "empty message"));
+    }
+    let status = b[0];
+    if status < 0x80 {
+        return Err(fail(E_FORMAT, "no status byte"));
+    }
+    if status == 0xF0 {
+        return decode_sysex(b);
+    }
+    let n = data_len(status);
+    let mut a: u8 = 0;
+    let mut c: u8 = 0;
+    let mut i: usize = 0;
+    while i < n && i < 2 {
+        if i + 1 >= b.len() {
+            return Err(fail(E_TRUNCATED, "message ends early"));
+        }
+        let x = b[i + 1];
+        if x > 127 {
+            return Err(fail(E_FORMAT, "status byte in message data"));
+        }
+        if i == 0 {
+            a = x;
+        } else {
+            c = x;
+        }
+        i += 1;
+    }
+    match build(status, a, c) {
+        Some(m) => {
+            if b.len() != i + 1 {
+                return Err(fail(E_FORMAT, "bytes after message"));
+            }
+            Ok(m)
+        }
+        None => Err(fail(E_FORMAT, "undefined status byte")),
+    }
+}
+
+pub fn new_parser(max_sysex: usize) -> Parser {
+    Parser {
+        status: 0,
+        data: [0, 0],
+        have: 0,
+        sysex: Vec::new(),
+        in_sysex: false,
+        max_sysex: max_sysex,
+    }
+}
+
+/// A status byte below F8. It ends any SysEx.
+fn push_status(p: &mut Parser, byte: u8) -> Option<Msg> {
+    let was_sysex = p.in_sysex;
+    p.in_sysex = false;
+    p.status = 0;
+    p.have = 0;
+    if byte == 0xF7 && was_sysex {
+        let data = std::mem::replace(&mut p.sysex, Vec::new());
+        return Some(Msg::SysEx(data));
+    }
+    // Any other status drops an unfinished SysEx.
+    p.sysex = Vec::new();
+    if byte == 0xF0 {
+        p.in_sysex = true;
+        None
+    } else if byte == 0xF6 {
+        Some(Msg::TuneRequest)
+    } else {
+        if data_len(byte) > 0 {
+            p.status = byte;
+        }
+        None
+    }
+}
+
+fn push_data(p: &mut Parser, byte: u8) -> Option<Msg> {
+    if p.in_sysex {
+        if p.sysex.len() < p.max_sysex {
+            p.sysex.push(byte);
+        } else {
+            // Too long: forget it. The rest and its F7 are then ignored.
+            p.in_sysex = false;
+            p.sysex = Vec::new();
+        }
+        return None;
+    }
+    let status = p.status;
+    if status == 0 {
+        return None;
+    }
+    let n = data_len(status);
+    if p.have == 0 {
+        p.data[0] = byte;
+        p.have = 1;
+    } else {
+        p.data[1] = byte;
+        p.have = 2;
+    }
+    if p.have < n {
+        return None;
+    }
+    let a = p.data[0];
+    let b = if n == 2 { p.data[1] } else { 0 };
+    p.have = 0;
+    // Only channel messages have running status.
+    if status >= 0xF0 {
+        p.status = 0;
+    }
+    build(status, a, b)
+}
+
+pub fn push(p: &mut Parser, byte: u8) -> Option<Msg> {
+    if byte >= 0xF8 {
+        // Real-time: leaves the parser's state alone.
+        build(byte, 0, 0)
+    } else if byte >= 0x80 {
+        push_status(p, byte)
+    } else {
+        push_data(p, byte)
+    }
+}
+
+pub fn feed(p: &mut Parser, b: &[u8]) -> Vec<Msg> {
+    let mut out: Vec<Msg> = Vec::new();
+    let mut i: usize = 0;
+    while i < b.len() {
+        match push(p, b[i]) {
+            Some(m) => out.push(m),
+            None => {}
+        }
+        i += 1;
+    }
+    out
+}

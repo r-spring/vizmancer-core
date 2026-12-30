@@ -1,0 +1,21 @@
+#![dialect(Rust)]
+// compare test: img8_identical. exit 0 = pass, else number of the failed check (100 = unexpected Err).
+
+use compare::{img8, Tol, Report};
+
+fn main() -> u8 {
+    let a = [1u8, 2, 3, 4];
+    let exact = Tol { abs: 0.0, frac_bad: 0.0 };
+    match img8(&a, &a, 1, 1, exact) {
+        Ok(r) => {
+            if !r.ok { return 1; }
+            match r.first_bad { Some(_) => return 2, None => {} }
+            if r.n != 4 { return 3; }
+            if r.bad != 0 { return 4; }
+            if r.max_diff != 0.0 { return 5; }
+            if r.mean_diff != 0.0 { return 6; }
+            0
+        }
+        Err(_) => 100,
+    }
+}

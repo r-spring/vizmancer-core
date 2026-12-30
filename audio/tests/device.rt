@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Sound devices, on ALSA's `null`, which needs no sound card.
+
+#![dialect(Rust)]
+
+use audio::{In, Out, Spec};
+
+fn spec(ch: u32) -> Spec {
+    Spec { rate: 48000, ch, period: 512 }
+}
+
+fn out_code(dev: &str, s: Spec) -> i32 {
+    match Out::open(dev, s) {
+        Ok(_) => 0,
+        Err(e) => e.code,
+    }
+}
+
+fn in_code(dev: &str, s: Spec) -> i32 {
+    match In::open(dev, s) {
+        Ok(_) => 0,
+        Err(e) => e.code,
+    }
+}
+
+fn plays(ch: u32) -> bool {
+    let Ok(mut o) = Out::open("null", spec(ch)) else {
+        return false;
+    };
+    let got = o.spec();
+    if got.rate != 48000 || got.ch != ch || got.period == 0 {
+        return false;
+    }
+    for frames in [0usize, 1, 511, 512, 513, 1500] {
+        let samples = vec![0.25f32; frames * ch as usize];
+        if o.write(&samples).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn records(ch: u32) -> bool {
+    let Ok(mut i) = In::open("null", spec(ch)) else {
+        return false;
+    };
+    let got = i.spec();
+    if got.rate != 48000 || got.ch != ch || got.period == 0 {
+        return false;
+    }
+    for frames in [0usize, 1, 512, 1500] {
+        let mut samples = vec![0.5f32; frames * ch as usize];
+        match i.read(&mut samples) {
+            Ok(n) => {
+                if n != frames {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn refuses_part_of_a_frame() -> bool {
+    let Ok(mut o) = Out::open("null", spec(2)) else {
+        return false;
+    };
+    let Ok(mut i) = In::open("null", spec(2)) else {
+        return false;
+    };
+    let mut samples = [0.0f32; 3];
+    let is_write_refused = match o.write(&samples) {
+        Ok(_) => false,
+        Err(e) => e.code == 22,
+    };
+    let is_read_refused = match i.read(&mut samples) {
+        Ok(_) => false,
+        Err(e) => e.code == 22,
+    };
+    is_write_refused && is_read_refused && o.write(&samples[..2]).is_ok()
+}
+
+fn refuses_names() -> bool {
+    let mut long = String::new();
+    for _ in 0..127 {
+        long.push('a');
+    }
+    // 127 bytes fit, so ALSA is asked and knows no such device.
+    if out_code(&long, spec(2)) != 2 {
+        return false;
+    }
+    long.push('a');
+    for name in ["", "null\0", "nu\0ll", "file:'|true',raw", "file:x,raw", "plug:file:x", "{type null}", long.as_str()] {
+        if out_code(name, spec(2)) != 22 || in_code(name, spec(2)) != 22 {
+            return false;
+        }
+    }
+    true
+}
+
+fn reopens() -> bool {
+    for _ in 0..50 {
+        if out_code("null", spec(2)) != 0 || in_code("null", spec(1)) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn main() -> u8 {
+    if let Err(e) = Out::open("null", spec(2)) {
+        println!("SKIP null device: {} {}", e.code, e.msg);
+        return 0;
+    }
+
+    // ALSA may refuse it, but nothing may panic.
+    let _ = out_code("null", Spec { rate: 1, ch: 1, period: u32::MAX });
+
+    let checks = [
+        ("play mono", plays(1)),
+        ("play stereo", plays(2)),
+        ("play 32 channels", plays(32)),
+        ("record mono", records(1)),
+        ("record 32 channels", records(32)),
+        ("part of a frame", refuses_part_of_a_frame()),
+        ("unknown device", out_code("no_such_device", spec(2)) == 2 && in_code("no_such_device", spec(2)) == 2),
+        ("no channels", out_code("null", spec(0)) == 22 && in_code("null", spec(0)) == 22),
+        ("33 channels", out_code("null", spec(33)) == 22 && in_code("null", spec(33)) == 22),
+        ("no rate", out_code("null", Spec { rate: 0, ch: 2, period: 512 }) == 22),
+        ("no period", out_code("null", Spec { rate: 48000, ch: 2, period: 0 }) == 22),
+        ("names", refuses_names()),
+        ("open again", reopens()),
+    ];
+    let mut status = 0;
+    for (name, passes) in checks {
+        if !passes {
+            println!("FAIL {}", name);
+            status = 1;
+        }
+    }
+    status
+}

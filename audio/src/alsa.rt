@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Sound devices through ALSA: blocking, interleaved f32.
+
+mod ffi;
+
+use crate::fail::{Fail, fail};
+use ffi::{Chunk, FRAMES, Pcm, SAMPLES};
+use std::thread::try_sleep;
+use std::time::Duration;
+
+const PLAYBACK: u32 = 0;
+const CAPTURE: u32 = 1;
+
+const EINTR: i64 = -4;
+const EIO: i32 = 5;
+const EAGAIN: i64 = -11;
+const EINVAL: i32 = 22;
+const EPIPE: i64 = -32;
+const EBADFD: i32 = -77;
+const ESTRPIPE: i64 = -86;
+const ETIMEDOUT: i32 = 110;
+
+/// Transfers in a row that may move no frame before a call gives up.
+const MAX_STALLS: u32 = 100;
+/// The longest buffer to ask for, in microseconds.
+const MAX_LATENCY: u64 = 2_000_000;
+
+/// A stream's format. `period` is in frames.
+#[derive(Clone, Copy)]
+pub struct Spec {
+    pub rate: u32,
+    pub ch: u32,
+    pub period: u32,
+}
+
+/// An open device. `pcm` is `None` only once it is closed.
+struct Device {
+    pcm: Option<&'static mut Pcm>,
+    spec: Spec,
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        if let Some(pcm) = self.pcm.take() {
+            let _ = ffi::close(pcm);
+        }
+    }
+}
+
+/// A playback device. Dropping it closes it at once, so up to four periods may go unheard.
+pub struct Out {
+    device: Device,
+}
+
+/// A capture device. Dropping it closes it.
+pub struct In {
+    device: Device,
+}
+
+impl Out {
+    /// Opens a device by its ALSA name, such as `default` or `hw:0,0`. A name that runs a command or
+    /// writes a file is refused.
+    pub fn open(dev: &str, s: Spec) -> Result<Out, Fail> {
+        Ok(Out { device: open(dev, s, PLAYBACK)? })
+    }
+
+    /// What the device runs at.
+    pub fn spec(&self) -> Spec {
+        self.device.spec
+    }
+
+    /// Queues all of `p`, and waits while the device is full.
+    pub fn write(&mut self, p: &[f32]) -> Result<(), Fail> {
+        let ch = channels(self.device.spec, p.len())?;
+        let Some(pcm) = &mut self.device.pcm else {
+            return Err(fail(EIO, "device is closed"));
+        };
+
+        let mut chunk = Chunk { s: [0.0; SAMPLES] };
+        let (mut done, mut stalls) = (0usize, 0u32);
+        while done < p.len() {
+            let frames = ((p.len() - done) / ch).min(FRAMES);
+            for i in 0..frames * ch {
+                chunk.s[i] = p[done + i];
+            }
+            let code = ffi::write(&mut **pcm, &chunk, frames as u64);
+            if code > 0 {
+                done += (code as usize).min(frames) * ch;
+                stalls = 0;
+            } else {
+                stalls += 1;
+                mend(&mut **pcm, code, stalls, false)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl In {
+    /// Opens a device by its ALSA name and starts it. A name that runs a command or writes a file is refused.
+    pub fn open(dev: &str, s: Spec) -> Result<In, Fail> {
+        let mut device = open(dev, s, CAPTURE)?;
+        if let Some(pcm) = &mut device.pcm {
+            start(&mut **pcm)?;
+        }
+        Ok(In { device })
+    }
+
+    /// What the device runs at.
+    pub fn spec(&self) -> Spec {
+        self.device.spec
+    }
+
+    /// Waits until `p` is full, and returns its frames. It returns fewer only if the device fails midway,
+    /// and then the next call has the error.
+    pub fn read(&mut self, p: &mut [f32]) -> Result<usize, Fail> {
+        let ch = channels(self.device.spec, p.len())?;
+        let Some(pcm) = &mut self.device.pcm else {
+            return Err(fail(EIO, "device is closed"));
+        };
+
+        let mut chunk = Chunk { s: [0.0; SAMPLES] };
+        let (mut done, mut stalls) = (0usize, 0u32);
+        while done < p.len() {
+            let frames = ((p.len() - done) / ch).min(FRAMES);
+            let code = ffi::read(&mut **pcm, &mut chunk, frames as u64);
+            if code > 0 {
+                let samples = (code as usize).min(frames) * ch;
+                for i in 0..samples {
+                    p[done + i] = chunk.s[i];
+                }
+                done += samples;
+                stalls = 0;
+            } else {
+                stalls += 1;
+                if let Err(error) = mend(&mut **pcm, code, stalls, true) {
+                    if done > 0 {
+                        return Ok(done / ch);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(done / ch)
+    }
+}
+
+/// How many channels, once `len` samples are known to be whole frames.
+fn channels(spec: Spec, len: usize) -> Result<usize, Fail> {
+    let ch = spec.ch as usize;
+    if ch == 0 || len % ch != 0 {
+        return Err(fail(EINVAL, "length is not a multiple of the channels"));
+    }
+    Ok(ch)
+}
+
+fn open(dev: &str, s: Spec, stream: u32) -> Result<Device, Fail> {
+    if s.ch == 0 || s.ch > 32 {
+        return Err(fail(EINVAL, "channels must be 1 to 32"));
+    }
+    if s.rate == 0 || s.period == 0 {
+        return Err(fail(EINVAL, "rate and period must not be 0"));
+    }
+    let name = device_name(dev)?;
+
+    let pcm = match ffi::open(&name, stream) {
+        Ok(it) => it,
+        Err(code) => return Err(failed(code as i64, "cannot open the sound device")),
+    };
+    // From here on, a return closes it.
+    let mut device = Device { pcm: Some(pcm), spec: s };
+    if let Some(pcm) = &mut device.pcm {
+        // Four periods, rounded up. This is under 2^55.
+        let rate = s.rate as u64;
+        let latency = (s.period as u64 * 4_000_000 + rate - 1) / rate;
+        let code = ffi::set_params(&mut **pcm, s.ch, s.rate, latency.min(MAX_LATENCY) as u32);
+        if code < 0 {
+            return Err(failed(code as i64, "the device refuses this format"));
+        }
+
+        let (mut buffer, mut period) = (0u64, 0u64);
+        let code = ffi::get_params(&mut **pcm, &mut buffer, &mut period);
+        if code < 0 {
+            return Err(failed(code as i64, "cannot read the device's period"));
+        }
+        if period > u32::MAX as u64 {
+            return Err(fail(EIO, "the device's period is too long"));
+        }
+        device.spec.period = period as u32;
+    }
+    Ok(device)
+}
+
+/// `dev` with zeros after it. ALSA's names can hold a shell command (`file:'|..'`), a definition in braces or
+/// a file to overwrite, and a name may come from a project that someone else made.
+fn device_name(dev: &str) -> Result<[u8; 128], Fail> {
+    let bytes = dev.as_bytes();
+    if bytes.len() == 0 || bytes.len() > 127 {
+        return Err(fail(EINVAL, "device name must have 1 to 127 bytes"));
+    }
+    if dev.contains("file:") || dev.contains("tee:") {
+        return Err(fail(EINVAL, "device name writes a file"));
+    }
+
+    let mut name = [0u8; 128];
+    for i in 0..bytes.len() {
+        let byte = bytes[i];
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => {}
+            b':' | b',' | b'=' | b'_' | b'-' | b'.' | b'+' => {}
+            _ => return Err(fail(EINVAL, "device name has a forbidden character")),
+        }
+        name[i] = byte;
+    }
+    Ok(name)
+}
+
+/// After a transfer that moved nothing: makes the device ready for another, or says why it can't be.
+fn mend(pcm: &mut Pcm, code: i64, stalls: u32, is_capture: bool) -> Result<(), Fail> {
+    if stalls > MAX_STALLS {
+        if code == 0 {
+            return Err(fail(ETIMEDOUT, "the sound device moves no frames"));
+        }
+        return Err(failed(code, "the sound device doesn't recover"));
+    }
+    if code == 0 || code == EAGAIN {
+        let _ = try_sleep(Duration::from_millis(5));
+        return Ok(());
+    }
+    if code != EINTR && code != EPIPE && code != ESTRPIPE {
+        return Err(failed(code, "the sound device failed"));
+    }
+
+    let answer = ffi::recover(pcm, code as i32);
+    if answer < 0 {
+        return Err(failed(answer as i64, "the sound device doesn't recover"));
+    }
+    if is_capture { start(pcm) } else { Ok(()) }
+}
+
+/// Starts capture. One that runs already, as after a resume, answers -EBADFD.
+fn start(pcm: &mut Pcm) -> Result<(), Fail> {
+    let code = ffi::start(pcm);
+    if code < 0 && code != EBADFD {
+        return Err(failed(code as i64, "cannot start the sound device"));
+    }
+    Ok(())
+}
+
+/// From a negative errno.
+fn failed(code: i64, msg: &str) -> Fail {
+    if code < 0 && code > -4096 {
+        fail((-code) as i32, msg)
+    } else {
+        fail(EIO, msg)
+    }
+}

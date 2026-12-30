@@ -1,0 +1,434 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Gpu, Tex, Pass. Source: public Vulkan 1.3 specification.
+use std::rc::Rc;
+
+use crate::batch::Batch;
+use crate::dev::{caps, Dev, HostBuf, Img, SwzView, Use};
+use crate::vk::*;
+use crate::{fail, spirv, vkr, Caps, Fail, Fmt, Swz, E_ARG, E_LIMIT};
+
+const MAX_TEX: u32 = 16;
+const PUSH_LEN: usize = 32;
+const TEXEL_ALIGN: u64 = 16;
+// SPIR-V execution models.
+const MODEL_VERTEX: u32 = 0;
+const MODEL_FRAGMENT: u32 = 4;
+
+/// An offscreen texture. May outlive its `Gpu`.
+pub struct Tex {
+    img: Rc<Img>,
+    // How passes sample it, if not as stored.
+    swz: Option<Rc<SwzView>>,
+}
+
+impl Tex {
+    /// Width and height in texels.
+    pub fn size(&self) -> (u32, u32) {
+        (self.img.w, self.img.h)
+    }
+
+    pub fn fmt(&self) -> Fmt {
+        self.img.fmt
+    }
+}
+
+/// A fullscreen render pass. May outlive its `Gpu`.
+pub struct Pass(Rc<PassIn>);
+
+pub(crate) struct PassIn {
+    dev: Rc<Dev>,
+    set_layout: DescriptorSetLayout,
+    pipe_layout: PipelineLayout,
+    pipeline: Pipeline,
+    n_tex: u32,
+    ubo_len: u32,
+    out: Fmt,
+}
+
+impl Drop for PassIn {
+    fn drop(&mut self) {
+        destroy_pipeline(self.dev.device, self.pipeline);
+        destroy_pipeline_layout(self.dev.device, self.pipe_layout);
+        destroy_descriptor_set_layout(self.dev.device, self.set_layout);
+    }
+}
+
+struct Shader {
+    dev: Rc<Dev>,
+    module: ShaderModule,
+}
+
+impl Shader {
+    fn new(dev: &Rc<Dev>, words: &[u32]) -> Result<Shader, Fail> {
+        let info = ShaderModuleCreateInfo::new(words);
+        let mut module = ShaderModule::null();
+        vkr(create_shader_module(dev.device, &info, &mut module), "vkCreateShaderModule")?;
+        Ok(Shader { dev: Rc::clone(dev), module })
+    }
+}
+
+impl Drop for Shader {
+    fn drop(&mut self) {
+        destroy_shader_module(self.dev.device, self.module);
+    }
+}
+
+struct Filter {
+    dev: Rc<Dev>,
+    sampler: Sampler,
+}
+
+impl Filter {
+    fn new(dev: &Rc<Dev>, filter: u32) -> Result<Filter, Fail> {
+        let info = SamplerCreateInfo::new(filter);
+        let mut sampler = Sampler::null();
+        vkr(create_sampler(dev.device, &info, &mut sampler), "vkCreateSampler")?;
+        Ok(Filter { dev: Rc::clone(dev), sampler })
+    }
+}
+
+impl Drop for Filter {
+    fn drop(&mut self) {
+        destroy_sampler(self.dev.device, self.sampler);
+    }
+}
+
+/// Fields drop in order: recorded work goes before what it refers to.
+pub struct Gpu {
+    batch: Batch,
+    readback: Option<HostBuf>,
+    linear: Filter,
+    nearest: Filter,
+    dev: Rc<Dev>,
+}
+
+fn img_bytes(img: &Img) -> u64 {
+    (img.w as u64) * (img.h as u64) * img.fmt.bytes()
+}
+
+// Two reads in one layout need no barrier. Any write does, even in the same layout.
+fn barrier(cb: CommandBuffer, img: &Img, to: Use) {
+    let from = img.layout.get();
+    let same_read = match (from, to) {
+        (Use::Sampled, Use::Sampled) => true,
+        (Use::CopySrc, Use::CopySrc) => true,
+        _ => false,
+    };
+    if same_read {
+        return;
+    }
+    let (old_layout, src_stage, src_access) = from.sync();
+    let (new_layout, dst_stage, dst_access) = to.sync();
+    let b = ImageMemoryBarrier2::new(
+        img.image, old_layout, new_layout, src_stage, src_access, dst_stage, dst_access,
+    );
+    let info = DependencyInfo::new(None, Some(&b));
+    cmd_pipeline_barrier2(cb, &info);
+    img.layout.set(to);
+}
+
+impl Gpu {
+    pub fn new(validate: bool) -> Result<Gpu, Fail> {
+        let dev = Dev::new(validate)?;
+        let linear = Filter::new(&dev, FILTER_LINEAR)?;
+        let nearest = Filter::new(&dev, FILTER_NEAREST)?;
+        let batch = Batch::new(&dev)?;
+        Ok(Gpu { batch, readback: None, linear, nearest, dev })
+    }
+
+    fn owns(&self, t: &Tex) -> Result<(), Fail> {
+        if Rc::ptr_eq(&self.dev, &t.img.dev) {
+            Ok(())
+        } else {
+            Err(fail(E_ARG, "texture of another Gpu"))
+        }
+    }
+
+    // Makes room, then opens the batch.
+    fn open(&mut self, n_tex: u32, bytes: u64) -> Result<CommandBuffer, Fail> {
+        if self.batch.full(n_tex, bytes) {
+            self.batch.flush()?;
+        }
+        self.batch.begin()
+    }
+
+    /// The content starts as transparent black.
+    pub fn texture(&mut self, w: u32, h: u32, fmt: Fmt) -> Result<Tex, Fail> {
+        let img = match Img::new(&self.dev, w, h, fmt) {
+            Ok(i) => Rc::new(i),
+            Err(e) => {
+                if e.code == E_ARG {
+                    return Err(e);
+                }
+                // The batch may hold dropped textures: free them and try once more.
+                self.batch.flush()?;
+                Rc::new(Img::new(&self.dev, w, h, fmt)?)
+            }
+        };
+        let cb = self.open(0, 0)?;
+        self.batch.keep_img(&img);
+        barrier(cb, &img, Use::CopyDst);
+        let color: [f32; 4] = [0.0, 0.0, 0.0, 0.0];
+        let range = ImageSubresourceRange::color();
+        cmd_clear_color_image(cb, img.image, IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, &range);
+        Ok(Tex { img, swz: None })
+    }
+
+    pub fn caps(&self, f: Fmt) -> Caps {
+        caps(&self.dev, f)
+    }
+
+    /// The same texels as `t`, but passes sample channel i as `s[i]`, a channel of the format.
+    /// Uploads, readbacks and drawing to it ignore `s`.
+    pub fn swizzle(&mut self, t: &Tex, s: [Swz; 4]) -> Result<Tex, Fail> {
+        self.owns(t)?;
+        let view = SwzView::new(&t.img, s)?;
+        Ok(Tex { img: Rc::clone(&t.img), swz: Some(Rc::new(view)) })
+    }
+
+    /// `data` has tight rows in the texture's format.
+    pub fn upload(&mut self, t: &Tex, data: &[u8]) -> Result<(), Fail> {
+        self.owns(t)?;
+        let img: &Img = &t.img;
+        let len = data.len() as u64;
+        if len != img_bytes(img) {
+            return Err(fail(E_ARG, "upload: data length is not w*h*texel size"));
+        }
+        let cb = self.open(0, len)?;
+        let (buf, off) = self.batch.stage(data, TEXEL_ALIGN)?;
+        self.batch.keep_img(&t.img);
+        barrier(cb, img, Use::CopyDst);
+        let region = BufferImageCopy::new(off, img.w, img.h);
+        cmd_copy_buffer_to_image(cb, buf, img.image, IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &region);
+        Ok(())
+    }
+
+    /// Bindings in set 0: the uniform block at 0 iff `ubo_len > 0`, textures from 1.
+    pub fn pass(
+        &mut self,
+        vs: &[u32],
+        fs: &[u32],
+        n_tex: u32,
+        ubo_len: u32,
+        out: Fmt,
+    ) -> Result<Pass, Fail> {
+        spirv::check(vs, MODEL_VERTEX)?;
+        spirv::check(fs, MODEL_FRAGMENT)?;
+        if n_tex > MAX_TEX || n_tex > self.dev.max_tex {
+            return Err(fail(E_LIMIT, "pass: too many textures"));
+        }
+        if ubo_len > self.dev.max_ubo {
+            return Err(fail(E_LIMIT, "pass: uniform block too large"));
+        }
+        spirv::fits(vs, 0, false)?;
+        spirv::fits(fs, n_tex, ubo_len > 0)?;
+        if !caps(&self.dev, out).render {
+            return Err(fail(E_LIMIT, "pass: the device can't draw to this format"));
+        }
+        let device = self.dev.device;
+        let mut p = PassIn {
+            dev: Rc::clone(&self.dev),
+            set_layout: DescriptorSetLayout::null(),
+            pipe_layout: PipelineLayout::null(),
+            pipeline: Pipeline::null(),
+            n_tex,
+            ubo_len,
+            out,
+        };
+
+        let mut bindings: Vec<DescriptorSetLayoutBinding> = Vec::new();
+        if ubo_len > 0 {
+            bindings.push(DescriptorSetLayoutBinding::new(
+                0, DESCRIPTOR_TYPE_UNIFORM_BUFFER, SHADER_STAGE_FRAGMENT_BIT,
+            ));
+        }
+        let mut b: u32 = 1;
+        while b <= n_tex {
+            bindings.push(DescriptorSetLayoutBinding::new(
+                b, DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SHADER_STAGE_FRAGMENT_BIT,
+            ));
+            b += 1;
+        }
+        let set_info = DescriptorSetLayoutCreateInfo::new(&bindings);
+        let mut set_layout = DescriptorSetLayout::null();
+        vkr(
+            create_descriptor_set_layout(device, &set_info, &mut set_layout),
+            "vkCreateDescriptorSetLayout",
+        )?;
+        p.set_layout = set_layout;
+
+        let ranges = [PushConstantRange::new(SHADER_STAGE_FRAGMENT_BIT, 0, 32)];
+        let layout_info = PipelineLayoutCreateInfo::new(&set_layout, &ranges);
+        let mut pipe_layout = PipelineLayout::null();
+        vkr(
+            create_pipeline_layout(device, &layout_info, &mut pipe_layout),
+            "vkCreatePipelineLayout",
+        )?;
+        p.pipe_layout = pipe_layout;
+
+        let vert = Shader::new(&self.dev, vs)?;
+        let frag = Shader::new(&self.dev, fs)?;
+        let stages = [
+            PipelineShaderStageCreateInfo::new(SHADER_STAGE_VERTEX_BIT, vert.module),
+            PipelineShaderStageCreateInfo::new(SHADER_STAGE_FRAGMENT_BIT, frag.module),
+        ];
+        let format: u32 = out.code();
+        let rendering = PipelineRenderingCreateInfo::new(&format);
+        let vertex_input = PipelineVertexInputStateCreateInfo::new();
+        let input_assembly = PipelineInputAssemblyStateCreateInfo::new();
+        let viewport = PipelineViewportStateCreateInfo::new();
+        let raster = PipelineRasterizationStateCreateInfo::new();
+        let multisample = PipelineMultisampleStateCreateInfo::new();
+        let attachment = PipelineColorBlendAttachmentState::new();
+        let blend = PipelineColorBlendStateCreateInfo::new(&attachment);
+        let dynamics: [u32; 2] = [DYNAMIC_STATE_VIEWPORT, DYNAMIC_STATE_SCISSOR];
+        let dynamic = PipelineDynamicStateCreateInfo::new(&dynamics);
+        let info = GraphicsPipelineCreateInfo::new(
+            &rendering, &stages, &vertex_input, &input_assembly, &viewport, &raster,
+            &multisample, &blend, &dynamic, pipe_layout,
+        );
+        let mut pipeline = Pipeline::null();
+        vkr(
+            create_graphics_pipeline(device, &info, &mut pipeline),
+            "vkCreateGraphicsPipelines",
+        )?;
+        p.pipeline = pipeline;
+        Ok(Pass(Rc::new(p)))
+    }
+
+    /// Clears `dst` and draws one triangle. An empty `push` means zeros.
+    pub fn run(
+        &mut self,
+        p: &Pass,
+        dst: &Tex,
+        src: &[&Tex],
+        ubo: &[u8],
+        push: &[u8],
+    ) -> Result<(), Fail> {
+        let pass: &PassIn = &p.0;
+        if !Rc::ptr_eq(&self.dev, &pass.dev) {
+            return Err(fail(E_ARG, "run: pass of another Gpu"));
+        }
+        self.owns(dst)?;
+        if dst.img.fmt != pass.out {
+            return Err(fail(E_ARG, "run: target format is not the pass's"));
+        }
+        if src.len() != pass.n_tex as usize {
+            return Err(fail(E_ARG, "run: wrong number of textures"));
+        }
+        if ubo.len() != pass.ubo_len as usize {
+            return Err(fail(E_ARG, "run: wrong uniform block length"));
+        }
+        if push.len() != 0 && push.len() != PUSH_LEN {
+            return Err(fail(E_ARG, "run: push length is not 0 or 32"));
+        }
+        for &t in src {
+            self.owns(t)?;
+            if Rc::ptr_eq(&t.img, &dst.img) {
+                return Err(fail(E_ARG, "run: target is also a source"));
+            }
+        }
+        let mut consts: [u8; 32] = [0u8; 32];
+        let mut i: usize = 0;
+        while i < PUSH_LEN {
+            if let Some(v) = push.get(i) {
+                consts[i] = *v;
+            }
+            i += 1;
+        }
+
+        let cb = self.open(pass.n_tex, ubo.len() as u64)?;
+        self.batch.keep_pass(&p.0);
+        self.batch.keep_img(&dst.img);
+
+        // Everything that can fail comes before the first command.
+        let has_set = pass.ubo_len > 0 || pass.n_tex > 0;
+        let mut set = DescriptorSet::null();
+        if has_set {
+            set = self.batch.set(pass.set_layout, pass.n_tex)?;
+        }
+        if pass.ubo_len > 0 {
+            let (buf, off) = self.batch.stage(ubo, self.dev.ubo_align)?;
+            let info = DescriptorBufferInfo::new(buf, off, pass.ubo_len as u64);
+            let write = WriteDescriptorSet::buffer(set, 0, &info);
+            update_descriptor_set(self.dev.device, &write);
+        }
+        let mut binding: u32 = 1;
+        for &t in src {
+            self.batch.keep_img(&t.img);
+            let view = match &t.swz {
+                Some(v) => {
+                    self.batch.keep_view(v);
+                    v.view
+                }
+                None => t.img.view,
+            };
+            let sampler = if t.img.linear { self.linear.sampler } else { self.nearest.sampler };
+            let info = DescriptorImageInfo::new(sampler, view);
+            let write = WriteDescriptorSet::image(set, binding, &info);
+            update_descriptor_set(self.dev.device, &write);
+            binding += 1;
+        }
+
+        for &t in src {
+            barrier(cb, &t.img, Use::Sampled);
+        }
+        barrier(cb, &dst.img, Use::Target);
+
+        let area = Rect2D::new(dst.img.w, dst.img.h);
+        let viewport = Viewport::new(dst.img.w, dst.img.h);
+        let color = RenderingAttachmentInfo::new(dst.img.view, [0.0, 0.0, 0.0, 0.0]);
+        let info = RenderingInfo::new(area, &color);
+        cmd_begin_rendering(cb, &info);
+        cmd_bind_pipeline(cb, pass.pipeline);
+        cmd_set_viewport(cb, &viewport);
+        cmd_set_scissor(cb, &area);
+        if has_set {
+            cmd_bind_descriptor_set(cb, pass.pipe_layout, set);
+        }
+        cmd_push_constants(cb, pass.pipe_layout, &consts);
+        cmd_draw(cb, 3);
+        cmd_end_rendering(cb);
+        Ok(())
+    }
+
+    /// Waits for all recorded work. Tight rows in the texture's format.
+    pub fn readback(&mut self, t: &Tex) -> Result<Vec<u8>, Fail> {
+        self.owns(t)?;
+        let img: &Img = &t.img;
+        let len = img_bytes(img);
+        let cb = self.open(0, 0)?;
+        let have = match &self.readback {
+            Some(h) => h.size,
+            None => 0,
+        };
+        if have < len {
+            self.readback = Some(HostBuf::new(&self.dev, len, BUFFER_USAGE_TRANSFER_DST_BIT, true)?);
+        }
+        let buf = match &self.readback {
+            Some(h) => h.buf,
+            None => return Err(fail(E_LIMIT, "readback: no buffer")),
+        };
+        self.batch.keep_img(&t.img);
+        barrier(cb, img, Use::CopySrc);
+        let region = BufferImageCopy::new(0, img.w, img.h);
+        cmd_copy_image_to_buffer(cb, img.image, IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, &region);
+        let b = BufferMemoryBarrier2::new(
+            buf,
+            PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+            ACCESS_2_TRANSFER_WRITE_BIT,
+            PIPELINE_STAGE_2_HOST_BIT,
+            ACCESS_2_HOST_READ_BIT,
+        );
+        let info = DependencyInfo::new(Some(&b), None);
+        cmd_pipeline_barrier2(cb, &info);
+        self.batch.flush()?;
+        let mut out: Vec<u8> = vec![0u8; len as usize];
+        match &self.readback {
+            Some(h) => h.read(0, &mut out)?,
+            None => return Err(fail(E_LIMIT, "readback: no buffer")),
+        }
+        Ok(out)
+    }
+}

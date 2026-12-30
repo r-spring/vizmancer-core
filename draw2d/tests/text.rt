@@ -1,0 +1,225 @@
+#![dialect(Rust)]
+use draw2d::*;
+use draw2d::text::{layout, text_path, Layout};
+
+// per_em 1000 and size 10 give scale 0.01: letters advance 6, blanks 3, lines step 12, first baseline -8
+const V: u32 = 'V' as u32;
+
+struct Fake {
+    per_em: f32,
+    adv: f32,
+    broken_outline: bool,
+}
+
+impl Glyphs for Fake {
+    fn metrics(&self) -> Metrics {
+        Metrics { ascent: 800.0, descent: -200.0, gap: 200.0, per_em: self.per_em }
+    }
+    fn glyph(&self, c: char) -> u32 {
+        c as u32
+    }
+    fn advance(&self, g: u32) -> f32 {
+        if g == ' ' as u32 { 300.0 } else { self.adv }
+    }
+    fn kern(&self, a: u32, b: u32) -> f32 {
+        if a == 'A' as u32 && b == V { -100.0 } else { 0.0 }
+    }
+    /// 500 unit square sitting on the baseline, clockwise with y up, like TrueType
+    fn outline(&self, g: u32) -> Result<Path, Fail> {
+        if self.broken_outline {
+            return Err(Fail { code: FONT, msg: String::from("broken") });
+        }
+        let mut p = Path::new();
+        if g != ' ' as u32 {
+            p.move_to(0.0, 0.0);
+            p.line_to(0.0, 500.0);
+            p.line_to(500.0, 500.0);
+            p.line_to(500.0, 0.0);
+            p.close();
+        }
+        Ok(p)
+    }
+}
+
+fn font() -> Fake {
+    Fake { per_em: 1000.0, adv: 600.0, broken_outline: false }
+}
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.001
+}
+
+/// glyph x positions and baselines, width and line count
+fn check(t: &str, s: &TextStyle, xs: &[f32], ys: &[f32], w: f32, lines: u32) -> bool {
+    let l: Layout = match layout(&font(), t, s) {
+        Ok(l) => l,
+        Err(e) => {
+            println!("error: {}", e.msg);
+            return false;
+        }
+    };
+    if l.glyphs.len() != xs.len() || l.lines != lines || !near(l.w, w) || !near(l.h, lines as f32 * 12.0 * s.leading) {
+        println!("got {} glyphs, {} lines, w {}, h {}", l.glyphs.len(), l.lines, l.w, l.h);
+        return false;
+    }
+    for i in 0..xs.len() {
+        if !near(l.glyphs[i].x, xs[i]) || !near(l.glyphs[i].y, ys[i]) {
+            println!("glyph {} at {} {}", i, l.glyphs[i].x, l.glyphs[i].y);
+            return false;
+        }
+    }
+    true
+}
+
+fn style(align: Align, tracking: f32, wrap: f32) -> TextStyle {
+    let mut s = TextStyle::new(10.0);
+    s.align = align;
+    s.tracking = tracking;
+    s.wrap = wrap;
+    s
+}
+
+fn bad(f: &Fake, t: &str, s: &TextStyle, code: i32) -> bool {
+    match text_path(f, t, s) {
+        Ok(_) => false,
+        Err(e) => e.code == code,
+    }
+}
+
+fn main() -> u8 {
+    let left = style(Align::Left, 0.0, 0.0);
+    if !check("aaa", &left, &[0.0, 6.0, 12.0], &[-8.0, -8.0, -8.0], 18.0, 1) {
+        println!("FAIL positions");
+        return 1;
+    }
+    if !check("aa\na", &style(Align::Center, 0.0, 0.0), &[-6.0, 0.0, -3.0], &[-8.0, -8.0, -20.0], 12.0, 2) {
+        println!("FAIL center");
+        return 1;
+    }
+    if !check("aa\na  ", &style(Align::Right, 0.0, 0.0), &[-12.0, -6.0, -6.0], &[-8.0, -8.0, -20.0], 12.0, 2) {
+        println!("FAIL right");
+        return 1;
+    }
+    if !check("AV\nA\nV", &left, &[0.0, 5.0, 0.0, 0.0], &[-8.0, -8.0, -20.0, -32.0], 11.0, 3) {
+        println!("FAIL kern");
+        return 1;
+    }
+    if !check("aaa", &style(Align::Left, 2.0, 0.0), &[0.0, 8.0, 16.0], &[-8.0, -8.0, -8.0], 22.0, 1) {
+        println!("FAIL tracking");
+        return 1;
+    }
+    let mut lead = left;
+    lead.leading = 2.0;
+    if !check("a\na", &lead, &[0.0, 0.0], &[-8.0, -32.0], 6.0, 2) {
+        println!("FAIL leading");
+        return 1;
+    }
+    let w15 = style(Align::Left, 0.0, 15.0);
+    if !check("aa  aa aa", &w15, &[0.0, 6.0, 0.0, 6.0, 0.0, 6.0], &[-8.0, -8.0, -20.0, -20.0, -32.0, -32.0], 12.0, 3) {
+        println!("FAIL wrap");
+        return 1;
+    }
+    if !check("a a aaa", &w15, &[0.0, 9.0, 0.0, 6.0, 12.0], &[-8.0, -8.0, -20.0, -20.0, -20.0], 18.0, 2) {
+        println!("FAIL wrap exact fit");
+        return 1;
+    }
+    let w7 = style(Align::Right, 0.0, 7.0);
+    if !check("aaa a  ", &w7, &[-18.0, -12.0, -6.0, -6.0], &[-8.0, -8.0, -8.0, -20.0], 18.0, 2) {
+        println!("FAIL long word");
+        return 1;
+    }
+    if !check("", &left, &[], &[], 0.0, 1) || !check("   ", &w7, &[], &[], 0.0, 1) {
+        println!("FAIL empty");
+        return 1;
+    }
+    if !check("a\r\n", &left, &[0.0], &[-8.0], 6.0, 2) || !check("\n\na", &left, &[0.0], &[-32.0], 6.0, 3) {
+        println!("FAIL newlines");
+        return 1;
+    }
+    if !check("\ta", &left, &[12.0], &[-8.0], 18.0, 1) || !check("a\ta", &left, &[0.0, 18.0], &[-8.0, -8.0], 24.0, 1) {
+        println!("FAIL tab");
+        return 1;
+    }
+
+    let p = match text_path(&font(), "a a", &left) {
+        Ok(p) => p,
+        Err(e) => {
+            println!("FAIL path: {}", e.msg);
+            return 1;
+        }
+    };
+    let polys = match p.flatten(&Affine::identity(), 0.01) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("FAIL flatten: {}", e.msg);
+            return 1;
+        }
+    };
+    if polys.len() != 2 {
+        println!("FAIL contours");
+        return 1;
+    }
+    for i in 0..polys.len() {
+        let q = &polys[i].pts;
+        let x0 = i as f32 * 9.0;
+        let mut area = 0.0f32;
+        for j in 0..q.len() {
+            let a = q[j];
+            let b = q[(j + 1) % q.len()];
+            area += 0.5 * (a[0] * b[1] - b[0] * a[1]);
+            if !(a[0] > x0 - 0.001 && a[0] < x0 + 5.001 && a[1] > -8.001 && a[1] < -2.999) {
+                println!("FAIL y range");
+                return 1;
+            }
+        }
+        // clockwise with y up, like the font's own contour
+        if !near(area, -25.0) {
+            println!("FAIL winding {}", area);
+            return 1;
+        }
+    }
+
+    let zero = TextStyle::new(0.0);
+    let nan = TextStyle::new(f32::NAN);
+    let inf = TextStyle::new(f32::INFINITY);
+    let mut track = left;
+    track.tracking = f32::NAN;
+    let mut wrap = left;
+    wrap.wrap = f32::INFINITY;
+    let mut tall = left;
+    tall.leading = f32::MAX;
+    if !bad(&font(), "a", &zero, BAD_ARG)
+        || !bad(&font(), "a", &nan, BAD_ARG)
+        || !bad(&font(), "a", &inf, BAD_ARG)
+        || !bad(&font(), "a", &track, BAD_ARG)
+        || !bad(&font(), "a", &wrap, BAD_ARG)
+        || !bad(&font(), "a", &tall, BAD_ARG)
+    {
+        println!("FAIL bad style");
+        return 1;
+    }
+    let mut f = font();
+    f.per_em = 0.0;
+    if !bad(&f, "a", &left, BAD_ARG) {
+        println!("FAIL per_em");
+        return 1;
+    }
+    f = font();
+    f.adv = f32::NAN;
+    if !bad(&f, "a", &left, BAD_ARG) {
+        println!("FAIL nan advance");
+        return 1;
+    }
+    f.adv = f32::MAX;
+    if !bad(&f, "aaaa", &TextStyle::new(1000.0), BAD_ARG) {
+        println!("FAIL huge advance");
+        return 1;
+    }
+    f = font();
+    f.broken_outline = true;
+    if !bad(&f, "a", &left, FONT) {
+        println!("FAIL outline error");
+        return 1;
+    }
+    0
+}

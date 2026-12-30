@@ -1,0 +1,113 @@
+// mesh API tests. Headless, no devices. Status: UNCHECKED (stubs).
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use mesh::{obj_read, obj_write, ply_read, ply_write, stl_read, stl_write, valid, Mesh};
+
+fn tri() -> Mesh {
+    Mesh {
+        pos: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        nrm: Vec::new(),
+        uv: Vec::new(),
+        idx: vec![0, 1, 2],
+    }
+}
+
+fn check_tri_is_valid() -> bool {
+    if !valid(&tri()) {
+        return false;
+    }
+    true
+}
+
+fn check_bad_index_is_invalid() -> bool {
+    let mut m = tri();
+    m.idx[2] = 3;
+    if valid(&m) {
+        return false;
+    }
+    true
+}
+
+fn check_obj_roundtrip() -> bool {
+    let m = tri();
+    let b = match obj_write(&m) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let r = match obj_read(&b) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if r.idx != m.idx {
+        return false;
+    }
+    true
+}
+
+fn check_ply_roundtrip() -> bool {
+    let m = tri();
+    let b = match ply_write(&m) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let r = match ply_read(&b) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if r.idx != m.idx {
+        return false;
+    }
+    true
+}
+
+fn check_stl_roundtrip_triangles() -> bool {
+    let m = tri();
+    let b = match stl_write(&m) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let r = match stl_read(&b) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if r.idx.len() != 3 {
+        return false;
+    }
+    true
+}
+
+fn check_garbage_is_err_not_panic() -> bool {
+    if !obj_read(&[255, 0, 7]).is_err() {
+        return false;
+    }
+    if !ply_read(&[]).is_err() {
+        return false;
+    }
+    if !stl_read(&[1, 2, 3]).is_err() {
+        return false;
+    }
+    true
+}
+
+fn main() -> u8 {
+    if !check_tri_is_valid() {
+        return 1;
+    }
+    if !check_bad_index_is_invalid() {
+        return 2;
+    }
+    if !check_obj_roundtrip() {
+        return 3;
+    }
+    if !check_ply_roundtrip() {
+        return 4;
+    }
+    if !check_stl_roundtrip_triangles() {
+        return 5;
+    }
+    if !check_garbage_is_err_not_panic() {
+        return 6;
+    }
+    0
+}
