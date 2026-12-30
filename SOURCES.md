@@ -17,6 +17,13 @@ dmx|Art-Net ArtDmx packet layout (ID, OpCode 0x5000 LE, ProtVer 14, Net/SubUni, 
 dmx|sACN E1.31 data packet layout (126-byte root/framing/DMP, flags+length, vectors, universe 1..63999)|ANSI E1.31-2018 Lightweight streaming protocol for DMX512 over ACN|public standard (ESTA)
 dmx|sACN multicast 239.255.hi.lo|ANSI E1.31-2018 multicast addressing section|public standard (ESTA)
 compare|tolerance compare: per-sample abs diff + max bad fraction; boundary inclusive|own design from INTERFACES.md ##compare, ##data (no external source)|INTERFACES.md ##compare
+audio|PCM open/set_params/get_params/writei/readi/recover/start/close|ALSA library API reference|https://www.alsa-project.org/alsa-doc/alsa-lib/group___p_c_m.html
+audio|device-name filter (file/tee plugins write files or run commands)|ALSA PCM plugins reference; own probes on libasound 1.2.11|https://www.alsa-project.org/alsa-doc/alsa-lib/pcm_plugins.html
+audio|foreign contracts as axioms, handle as &'static mut of a zero-size struct|rattle 3237c1496|rattle/compiler/backend/abi/ffi/README.md "Writing an axiom"
+audio|WAVE chunks, pad byte, fmt/fact/data|IBM+Microsoft Multimedia Programming Interface and Data Specifications 1.0, 1991|RIFF; WAVE
+audio|WAVE_FORMAT_EXTENSIBLE|Microsoft WAVEFORMATEXTENSIBLE|https://learn.microsoft.com/windows/win32/api/mmreg/ns-mmreg-waveformatextensible
+audio|radix-2 decimation-in-time FFT|DFT definition; Cooley+Tukey 1965, Math. Comp. 19(90):297-301|whole paper
+audio|spectrum: periodic Hann, unscaled magnitudes|Hann window definition|0.5-0.5cos(2*pi*i/N)
 dsp|biquad coefficients|W3C Note Audio EQ Cookbook|https://www.w3.org/TR/audio-eq-cookbook/
 dsp|window functions (rect, Hann, Hamming, Blackman, 4-term Blackman-Harris)|F.J. Harris, "On the use of windows for harmonic analysis with the DFT", Proc. IEEE 66(1), 1978|DOI 10.1109/PROC.1978.10837
 dsp|resampler: band-limited reconstruction by Kaiser-windowed sinc|C.E. Shannon, "Communication in the presence of noise", Proc. IRE 37(1), 1949; J.F. Kaiser window as in Harris 1978|DOI 10.1109/JRPROC.1949.232969

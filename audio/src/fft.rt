@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Fourier transform of power-of-two lengths, and a windowed magnitude spectrum.
+//!
+//! Iterative radix-2 decimation in time (Cooley and Tukey, 1965): put the input in bit-reversed
+//! order, then join transforms of length `len / 2` into transforms of length `len`.
+
+use crate::fail::{fail, Fail};
+
+/// Transforms `re + i*im` in place: `X[k] = sum_n x[n] * exp(-2*pi*i*k*n/N)`, unscaled.
+/// With `inverse`, the exponent's sign is positive and the result is scaled by `1/N`.
+/// `N` is the length of both slices and must be a power of two (1 is allowed).
+/// Otherwise returns code 22 and leaves both slices unchanged.
+/// Allocates one twiddle table of `N/2` entries (none for `N = 1`).
+pub fn fft(re: &mut [f32], im: &mut [f32], inverse: bool) -> Result<(), Fail> {
+    let n = re.len();
+    if im.len() != n {
+        return Err(fail(22, "fft: re and im differ in length"));
+    }
+    if !power_of_two(n) {
+        return Err(fail(22, "fft: length is not a power of two"));
+    }
+    if n == 1 {
+        return Ok(());
+    }
+    let table = twiddles(n, inverse);
+    reverse_order(re, im);
+    let mut len: usize = 2;
+    while len <= n {
+        let half = len / 2;
+        let stride = n / len;
+        let mut start: usize = 0;
+        while start < n {
+            let mut k: usize = 0;
+            while k < half {
+                let a = start + k;
+                let b = a + half;
+                let (wr, wi) = table[k * stride];
+                let tr = wr * re[b] - wi * im[b];
+                let ti = wr * im[b] + wi * re[b];
+                re[b] = re[a] - tr;
+                im[b] = im[a] - ti;
+                re[a] = re[a] + tr;
+                im[a] = im[a] + ti;
+                k += 1;
+            }
+            start += len;
+        }
+        len *= 2;
+    }
+    if inverse {
+        let scale = 1.0 / (n as f32);
+        let mut i: usize = 0;
+        while i < n {
+            re[i] = re[i] * scale;
+            im[i] = im[i] * scale;
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Magnitudes `|X[k]|`, `k = 0..=N/2`, of mono `p` under the periodic Hann window
+/// `0.5 - 0.5*cos(2*pi*i/N)`. The magnitudes are raw: not divided by `N` or by the window's sum,
+/// so a sine of amplitude `A` centred on a bin `0 < k < N/2` reads `A*N/4` there.
+/// `N = p.len()` must be a power of two, at least 2; otherwise returns code 22.
+pub fn spectrum(p: &[f32]) -> Result<Vec<f32>, Fail> {
+    let n = p.len();
+    if n < 2 || !power_of_two(n) {
+        return Err(fail(22, "spectrum: length is not a power of two of at least 2"));
+    }
+    let step = std::f64::consts::TAU / (n as f64);
+    let mut re: Vec<f32> = Vec::with_capacity(n);
+    let mut im: Vec<f32> = Vec::with_capacity(n);
+    let mut i: usize = 0;
+    while i < n {
+        let angle = step * (i as f64);
+        let window = 0.5 - 0.5 * angle.cos();
+        re.push(((p[i] as f64) * window) as f32);
+        im.push(0.0);
+        i += 1;
+    }
+    fft(&mut re, &mut im, false)?;
+    let bins = n / 2 + 1;
+    let mut out: Vec<f32> = Vec::with_capacity(bins);
+    let mut k: usize = 0;
+    while k < bins {
+        let x = re[k] as f64;
+        let y = im[k] as f64;
+        out.push((x * x + y * y).sqrt() as f32);
+        k += 1;
+    }
+    Ok(out)
+}
+
+/// Whether `n` is 1, 2, 4, 8 and so on.
+fn power_of_two(n: usize) -> bool {
+    let mut m = n;
+    while m > 1 && m % 2 == 0 {
+        m /= 2;
+    }
+    m == 1
+}
+
+/// `exp(-2*pi*i*k/n)` for `k < n/2`, or its conjugate. Each entry is computed on its own in
+/// `f64`, so errors don't build up along the table.
+fn twiddles(n: usize, inverse: bool) -> Vec<(f32, f32)> {
+    let sign: f64 = if inverse { 1.0 } else { -1.0 };
+    let step = sign * std::f64::consts::TAU / (n as f64);
+    let half = n / 2;
+    let mut table: Vec<(f32, f32)> = Vec::with_capacity(half);
+    let mut k: usize = 0;
+    while k < half {
+        let (sine, cosine) = (step * (k as f64)).sin_cos();
+        table.push((cosine as f32, sine as f32));
+        k += 1;
+    }
+    table
+}
+
+/// Moves the element at each index to the index with its bits reversed. Both slices have the
+/// same length, a power of two.
+fn reverse_order(re: &mut [f32], im: &mut [f32]) {
+    let n = re.len();
+    // `j` counts in reversed binary: the carry runs from the top bit down.
+    let mut j: usize = 0;
+    let mut i: usize = 1;
+    while i < n {
+        let mut bit = n / 2;
+        while bit > 0 && j >= bit {
+            j -= bit;
+            bit /= 2;
+        }
+        j += bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+        i += 1;
+    }
+}

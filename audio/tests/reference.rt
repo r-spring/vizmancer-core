@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Known-answer data for audio::wav_read, fft and spectrum.
+// Values are independent of the implementation (see INTERFACES.md ##audio).
+// Known-answer checks. Prints FAIL <name> per failing check; exit 1 if any failed.
+
+#![dialect(Rust)]
+
+use audio::{fft, spectrum, wav_read};
+
+// True when |a - b| <= tol. NaN fails.
+fn close(a: f32, b: f32, tol: f32) -> bool {
+    let d = a - b;
+    let d = if d < 0.0 { -d } else { d };
+    d <= tol
+}
+
+fn all_close(a: &[f32], b: &[f32], tol: f32) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if !close(a[i], b[i], tol) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn report(name: &str, ok: bool) -> u8 {
+    if ok {
+        0
+    } else {
+        println!("FAIL {}", name);
+        1
+    }
+}
+
+fn check_wav(bytes: &[u8], rate: u32, ch: u32, want: &[f32]) -> bool {
+    match wav_read(bytes) {
+        Ok(w) => {
+            if w.rate != rate || w.ch != ch {
+                return false;
+            }
+            all_close(&w.pcm, want, 1e-7)
+        }
+        Err(_) => false,
+    }
+}
+
+fn check_fft8() -> bool {
+    let mut re = FFT8_IN_RE;
+    let mut im = FFT8_IN_IM;
+    match fft(&mut re, &mut im, false) {
+        Ok(_) => all_close(&re, &FFT8_OUT_RE, 1e-5) && all_close(&im, &FFT8_OUT_IM, 1e-5),
+        Err(_) => false,
+    }
+}
+
+fn check_fft16() -> bool {
+    let mut re = FFT16_IN_RE;
+    let mut im = FFT16_IN_IM;
+    match fft(&mut re, &mut im, false) {
+        Ok(_) => all_close(&re, &FFT16_OUT_RE, 1e-5) && all_close(&im, &FFT16_OUT_IM, 1e-5),
+        Err(_) => false,
+    }
+}
+
+fn check_spectrum16() -> bool {
+    match spectrum(&SPEC16_IN) {
+        Ok(mags) => all_close(&mags, &SPEC16_MAG, 1e-5),
+        Err(_) => false,
+    }
+}
+
+fn main() -> u8 {
+    let mut fails: u8 = 0;
+    fails += report("wav_pcm8_mono",
+        check_wav(&WAV_PCM8, WAV_PCM8_RATE, WAV_PCM8_CH, &WAV_PCM8_PCM));
+    fails += report("wav_pcm16_stereo",
+        check_wav(&WAV_PCM16_STEREO, WAV_PCM16_STEREO_RATE, WAV_PCM16_STEREO_CH,
+                  &WAV_PCM16_STEREO_PCM));
+    fails += report("wav_pcm24_mono",
+        check_wav(&WAV_PCM24, WAV_PCM24_RATE, WAV_PCM24_CH, &WAV_PCM24_PCM));
+    fails += report("wav_pcm32_mono",
+        check_wav(&WAV_PCM32, WAV_PCM32_RATE, WAV_PCM32_CH, &WAV_PCM32_PCM));
+    fails += report("wav_f32_stereo",
+        check_wav(&WAV_F32_STEREO, WAV_F32_STEREO_RATE, WAV_F32_STEREO_CH, &WAV_F32_STEREO_PCM));
+    fails += report("wav_extensible16_stereo",
+        check_wav(&WAV_EXT16_STEREO, WAV_EXT16_STEREO_RATE, WAV_EXT16_STEREO_CH,
+                  &WAV_EXT16_STEREO_PCM));
+    fails += report("fft_n8", check_fft8());
+    fails += report("fft_n16", check_fft16());
+    fails += report("spectrum_n16", check_spectrum16());
+    if fails == 0 { 0 } else { 1 }
+}
+// WAV_PCM8: tag 0x1, 1 ch, 8000 Hz, 8 bit
+const WAV_PCM8: [u8; 48] = [
+    0x52, 0x49, 0x46, 0x46, 0x28, 0x00, 0x00, 0x00, 0x57, 0x41, 0x56, 0x45, 0x66, 0x6D, 0x74, 0x20,
+    0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x40, 0x1F, 0x00, 0x00, 0x40, 0x1F, 0x00, 0x00,
+    0x01, 0x00, 0x08, 0x00, 0x64, 0x61, 0x74, 0x61, 0x04, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x80, 0x40,
+];
+
+const WAV_PCM8_RATE: u32 = 8000;
+
+const WAV_PCM8_CH: u32 = 1;
+
+const WAV_PCM8_PCM: [f32; 4] = [
+    -1.0, 0.9921875, 0.0, -0.5,
+];
+
+// WAV_PCM16_STEREO: tag 0x1, 2 ch, 44100 Hz, 16 bit
+const WAV_PCM16_STEREO: [u8; 60] = [
+    0x52, 0x49, 0x46, 0x46, 0x34, 0x00, 0x00, 0x00, 0x57, 0x41, 0x56, 0x45, 0x66, 0x6D, 0x74, 0x20,
+    0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x44, 0xAC, 0x00, 0x00, 0x10, 0xB1, 0x02, 0x00,
+    0x04, 0x00, 0x10, 0x00, 0x64, 0x61, 0x74, 0x61, 0x10, 0x00, 0x00, 0x00, 0x00, 0x80, 0xFF, 0x7F,
+    0xFF, 0x7F, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x01, 0x00,
+];
+
+const WAV_PCM16_STEREO_RATE: u32 = 44100;
+
+const WAV_PCM16_STEREO_CH: u32 = 2;
+
+const WAV_PCM16_STEREO_PCM: [f32; 8] = [
+    -1.0, 0.9999695, 0.9999695, -1.0, 0.0, 0.0, -3.0517578e-05, 3.0517578e-05,
+];
+
+// WAV_PCM24: tag 0x1, 1 ch, 22050 Hz, 24 bit
+const WAV_PCM24: [u8; 56] = [
+    0x52, 0x49, 0x46, 0x46, 0x30, 0x00, 0x00, 0x00, 0x57, 0x41, 0x56, 0x45, 0x66, 0x6D, 0x74, 0x20,
+    0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x22, 0x56, 0x00, 0x00, 0x66, 0x02, 0x01, 0x00,
+    0x03, 0x00, 0x18, 0x00, 0x64, 0x61, 0x74, 0x61, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xFF,
+    0xFF, 0x7F, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+];
+
+const WAV_PCM24_RATE: u32 = 22050;
+
+const WAV_PCM24_CH: u32 = 1;
+
+const WAV_PCM24_PCM: [f32; 4] = [
+    -1.0, 0.9999999, 0.0, 1.1920929e-07,
+];
+
+// WAV_PCM32: tag 0x1, 1 ch, 48000 Hz, 32 bit
+const WAV_PCM32: [u8; 60] = [
+    0x52, 0x49, 0x46, 0x46, 0x34, 0x00, 0x00, 0x00, 0x57, 0x41, 0x56, 0x45, 0x66, 0x6D, 0x74, 0x20,
+    0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x80, 0xBB, 0x00, 0x00, 0x00, 0xEE, 0x02, 0x00,
+    0x04, 0x00, 0x20, 0x00, 0x64, 0x61, 0x74, 0x61, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+    0xFF, 0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+];
+
+const WAV_PCM32_RATE: u32 = 48000;
+
+const WAV_PCM32_CH: u32 = 1;
+
+const WAV_PCM32_PCM: [f32; 4] = [
+    -1.0, 1.0, 0.0, 4.656613e-10,
+];
+
+// WAV_F32_STEREO: tag 0x3, 2 ch, 96000 Hz, 32 bit
+const WAV_F32_STEREO: [u8; 76] = [
+    0x52, 0x49, 0x46, 0x46, 0x44, 0x00, 0x00, 0x00, 0x57, 0x41, 0x56, 0x45, 0x66, 0x6D, 0x74, 0x20,
+    0x10, 0x00, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x77, 0x01, 0x00, 0x00, 0xB8, 0x0B, 0x00,
+    0x08, 0x00, 0x20, 0x00, 0x64, 0x61, 0x74, 0x61, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xBF,
+    0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3F,
+    0x00, 0x00, 0x00, 0xBF, 0x00, 0x00, 0x80, 0xBE, 0x00, 0x00, 0x40, 0x3F,
+];
+
+const WAV_F32_STEREO_RATE: u32 = 96000;
+
+const WAV_F32_STEREO_CH: u32 = 2;
+
+const WAV_F32_STEREO_PCM: [f32; 8] = [
+    -1.0, 1.0, 0.0, 0.0, 0.5, -0.5, -0.25, 0.75,
+];
+
+// WAV_EXT16_STEREO: tag 0xfffe, 2 ch, 48000 Hz, 16 bit
+const WAV_EXT16_STEREO: [u8; 80] = [
+    0x52, 0x49, 0x46, 0x46, 0x48, 0x00, 0x00, 0x00, 0x57, 0x41, 0x56, 0x45, 0x66, 0x6D, 0x74, 0x20,
+    0x28, 0x00, 0x00, 0x00, 0xFE, 0xFF, 0x02, 0x00, 0x80, 0xBB, 0x00, 0x00, 0x00, 0xEE, 0x02, 0x00,
+    0x04, 0x00, 0x10, 0x00, 0x16, 0x00, 0x10, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71, 0x64, 0x61, 0x74, 0x61,
+    0x0C, 0x00, 0x00, 0x00, 0x00, 0x80, 0xFF, 0x7F, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0xFF, 0xFF,
+];
+
+const WAV_EXT16_STEREO_RATE: u32 = 48000;
+
+const WAV_EXT16_STEREO_CH: u32 = 2;
+
+const WAV_EXT16_STEREO_PCM: [f32; 6] = [
+    -1.0, 0.9999695, 0.0, 0.0, 3.0517578e-05, -3.0517578e-05,
+];
+
+// FFT inputs and naive double-precision DFT outputs (unscaled, exp(-2 pi i k n / N)).
+const FFT8_IN_RE: [f32; 8] = [
+    0.343, 0.04, -0.591, 0.062, -0.201, 0.059, -0.962, 0.673,
+];
+
+const FFT8_IN_IM: [f32; 8] = [
+    -0.947, -0.213, -0.236, -0.511, 0.655, -0.942, -0.283, 0.529,
+];
+
+const FFT8_OUT_RE: [f32; 8] = [
+    -0.5770001, 0.789697, 0.522, -0.14151739, -2.2450001, 0.392303, 2.868, 1.1355174,
+];
+
+const FFT8_OUT_IM: [f32; 8] = [
+    -1.948, -0.27665088, 0.8629999, -2.0363946, 0.32599992, -3.6693492, -0.40900004, -0.42560542,
+];
+
+const FFT16_IN_RE: [f32; 16] = [
+    0.104, -0.608, 0.02, -0.709, -0.421, 0.041, 0.912, -0.079, -0.525, -0.579, -0.469, 0.349,
+    -0.692, -0.111, 0.259, 0.846,
+];
+
+const FFT16_IN_IM: [f32; 16] = [
+    0.973, -0.557, 0.66, -0.009, -0.765, -0.868, 0.576, -0.129, -0.803, -0.503, 0.066, 0.091, 0.221,
+    -0.918, -0.909, -0.077,
+];
+
+const FFT16_OUT_RE: [f32; 16] = [
+    -1.662, 1.2751002, 2.4750774, 4.583022, -4.9779997, -3.2506852, 0.34293512, -0.42254806,
+    0.03799999, 0.7191187, 1.0269227, 1.8190589, 0.46600002, -0.17153387, -1.0769352, 0.48046702,
+];
+
+const FFT16_OUT_IM: [f32; 16] = [
+    -2.951, 1.2103165, 4.23046, 2.5420024, 0.897, 3.3394012, 0.37103483, 3.485849, 2.989,
+    -1.0754126, 0.43753967, 1.1970296, -2.431, 2.5456948, -2.183035, 0.9631187,
+];
+
+// spectrum: periodic Hann w[i]=0.5-0.5cos(2 pi i/N), |X[k]| for k=0..=N/2, unscaled.
+const SPEC16_IN: [f32; 16] = [
+    0.832, -0.553, -0.089, 0.345, 0.534, -0.007, -0.798, -0.305, -0.749, -0.604, 0.137, 0.051,
+    0.303, -0.858, 0.042, -0.314,
+];
+
+const SPEC16_MAG: [f32; 9] = [
+    1.9369059, 1.8488737, 1.9218292, 1.0205287, 0.7478822, 0.8360144, 0.9309996, 0.97846776,
+    0.13374232,
+];
