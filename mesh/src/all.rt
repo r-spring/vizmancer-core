@@ -1,0 +1,84 @@
+// mesh: OBJ, PLY, STL read+write.
+// STATUS: UNCHECKED. No Rattle compiler or proof run yet.
+#![dialect(Rust)]
+
+
+
+
+
+pub use crate::obj::{obj_read, obj_write};
+pub use crate::ply::{ply_read, ply_write};
+pub use crate::stl::{stl_read, stl_write};
+
+// Errors: INTERFACES errors rule.
+#[derive(Drop)]
+pub struct Fail {
+    pub code: i32,
+    pub msg: String,
+}
+
+// Shared mesh type (owner: mesh). Flat, tightly packed, f32.
+// pos: xyz per vertex, len = 3n.
+// nrm: empty or xyz per vertex, len = 3n.
+// uv:  empty or st per vertex, len = 2n.
+// idx: triangles, len % 3 == 0, every entry < n.
+#[derive(Drop)]
+pub struct Mesh {
+    pub pos: Vec<f32>,
+    pub nrm: Vec<f32>,
+    pub uv: Vec<f32>,
+    pub idx: Vec<u32>,
+}
+
+pub enum Format {
+    Obj,
+    Ply,
+    Stl,
+}
+
+// valid(m): pos.len()%3==0 ∧ (nrm=[]∨nrm.len()=pos.len()) ∧ (uv=[]∨uv.len()=pos.len()/3*2)
+//           ∧ idx.len()%3==0 ∧ ∀i. idx[i] < pos.len()/3
+
+pub fn valid(m: &Mesh) -> bool {
+    let n = m.pos.len() / 3;
+    if m.pos.len() % 3 != 0 {
+        return false;
+    }
+    if !(m.nrm.is_empty() || m.nrm.len() == m.pos.len()) {
+        return false;
+    }
+    if !(m.uv.is_empty() || m.uv.len() == n * 2) {
+        return false;
+    }
+    if m.idx.len() % 3 != 0 {
+        return false;
+    }
+    for &i in &m.idx {
+        if (i as usize) >= n {
+            return false;
+        }
+    }
+    true
+}
+
+// Contract (readers): never panic on bad input. Returns Err unless the
+// result satisfies valid(). Output of a well-formed file is valid().
+// Contract (writers): Err if !valid(m). Else Ok(bytes) with read(write(m)) ≈ m
+// (f32 exact for PLY-binary and STL; OBJ and PLY-ascii exact by shortest round-trip print).
+// STL drops shared vertices: read(stl_write(m)) = same triangles, vertices duplicated.
+
+pub fn read(b: &[u8], f: Format) -> Result<Mesh, Fail> {
+    match f {
+        Format::Obj => obj_read(b),
+        Format::Ply => ply_read(b),
+        Format::Stl => stl_read(b),
+    }
+}
+
+pub fn write(m: &Mesh, f: Format) -> Result<Vec<u8>, Fail> {
+    match f {
+        Format::Obj => obj_write(m),
+        Format::Ply => ply_write(m),
+        Format::Stl => stl_write(m),
+    }
+}

@@ -10,6 +10,9 @@ math/noise|hash lattice, 8 (2D) / 12 (3D) direction gradients, quintic fade, cla
 math/easing|easing curves (quad, cubic, sine, expo, circ, back, elastic, bounce)|textbook easing curve formulas (polynomial, trigonometric, exponential, back, elastic, bounce)|https://dlmf.nist.gov/4 (elementary functions); constant-restitution bouncing ball kinematics
 math/mat|column-major 4x4 f32, Laplace-expansion inverse, GL clip depth [-1,1]|textbook linear algebra|Laplace expansion by 2x2 minors; OpenGL right-handed view/projection convention (from general knowledge, no code copied)
 osc|codec layout: tag i f s b T F N I, bundle "#bundle\0"+u64 timetag+i32 size items|OSC 1.0 spec|http://opensoundcontrol.org/spec-1_0 (Data Types, Message, Bundle, Address Patterns)
+mesh|OBJ ASCII read/write, fan triangulation, index rules|Wavefront OBJ format description (public)|community OBJ format spec, sections v/vt/vn/f
+mesh|PLY ascii+binary_little_endian read, binary write|Greg Turk PLY format, 1994 (public)|PLY header and element/property description
+mesh|STL binary+ASCII read, binary write, ASCII detection by length|3D Systems StereoLithography format (public)|binary layout 84+50n; ASCII facet grammar
 dsp|biquad coefficients|W3C Note Audio EQ Cookbook|https://www.w3.org/TR/audio-eq-cookbook/
 dsp|window functions (rect, Hann, Hamming, Blackman, 4-term Blackman-Harris)|F.J. Harris, "On the use of windows for harmonic analysis with the DFT", Proc. IEEE 66(1), 1978|DOI 10.1109/PROC.1978.10837
 dsp|resampler: band-limited reconstruction by Kaiser-windowed sinc|C.E. Shannon, "Communication in the presence of noise", Proc. IRE 37(1), 1949; J.F. Kaiser window as in Harris 1978|DOI 10.1109/JRPROC.1949.232969

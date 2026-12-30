@@ -1,0 +1,132 @@
+// PLY tests. Headless, no devices. Status: UNCHECKED (not yet compiled).
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use mesh::{ply_read, ply_write, Mesh};
+
+fn tri() -> Mesh {
+    Mesh {
+        pos: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        nrm: Vec::new(),
+        uv: Vec::new(),
+        idx: vec![0, 1, 2],
+    }
+}
+
+fn check_binary_triangle_roundtrip() -> bool {
+    let mut m = tri();
+    m.nrm = vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0];
+    m.uv = vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0];
+    let b = match ply_write(&m) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let r = match ply_read(&b) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if r.pos != m.pos {
+        return false;
+    }
+    if r.nrm != m.nrm {
+        return false;
+    }
+    if r.uv != m.uv {
+        return false;
+    }
+    if r.idx != m.idx {
+        return false;
+    }
+    true
+}
+
+fn check_ascii_triangle() -> bool {
+    let r = match ply_read(
+        b"ply\r\nformat ascii 1.0\r\ncomment test\r\nelement vertex 3\r\n\
+property float x\r\nproperty float y\r\nproperty float z\r\nproperty uchar red\r\n\
+element face 1\r\nproperty list uchar int vertex_index\r\nend_header\r\n\
+0 0 0 255\r\n1.0 0 0 0\r\n0 1e0 0 7\r\n3 0 1 2\r\n",
+    ) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if r.pos != tri().pos {
+        return false;
+    }
+    if r.idx != tri().idx {
+        return false;
+    }
+    true
+}
+
+fn check_quad_is_fan_triangulated() -> bool {
+    let r = match ply_read(
+        b"ply\nformat ascii 1.0\nelement vertex 4\nproperty float x\nproperty float y\n\
+property float z\nelement face 1\nproperty list uchar uint vertex_indices\nend_header\n\
+0 0 0\n1 0 0\n1 1 0\n0 1 0\n4 0 1 2 3\n",
+    ) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if r.idx != vec![0, 1, 2, 0, 2, 3] {
+        return false;
+    }
+    true
+}
+
+fn check_bad_index_is_err() -> bool {
+    let r = ply_read(
+        b"ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\n\
+property float z\nelement face 1\nproperty list uchar uint vertex_indices\nend_header\n\
+0 0 0\n1 0 0\n0 1 0\n3 0 1 3\n",
+    );
+    if !r.is_err() {
+        return false;
+    }
+    true
+}
+
+fn check_truncated_binary_is_err() -> bool {
+    let b = match ply_write(&tri()) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if !ply_read(&b[..b.len() - 1]).is_err() {
+        return false;
+    }
+    true
+}
+
+fn check_ascii_error_names_line() -> bool {
+    // Third body line is file line 10.
+    let r = ply_read(
+        b"ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\n\
+property float z\nend_header\n0 0 0\n1 0 0\n0 oops 0\n",
+    );
+    match r {
+        Ok(_) => false,
+        Err(e) => e.msg == String::from("ply_read: line 10: bad or missing number"),
+    }
+}
+
+fn main() -> u8 {
+    if !check_binary_triangle_roundtrip() {
+        return 1;
+    }
+    if !check_ascii_triangle() {
+        return 2;
+    }
+    if !check_quad_is_fan_triangulated() {
+        return 3;
+    }
+    if !check_bad_index_is_err() {
+        return 4;
+    }
+    if !check_truncated_binary_is_err() {
+        return 5;
+    }
+    if !check_ascii_error_names_line() {
+        return 6;
+    }
+    0
+}
