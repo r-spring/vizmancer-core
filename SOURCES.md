@@ -8,3 +8,6 @@ gltf|data model, GLB container, accessors, node transforms, validity rules|Khron
 gltf|base64|RFC 4648|§4
 gltf|data URI|RFC 2397|§3
 gltf|percent-decoding|RFC 3986|§2.1
+build|proving steps, std options|rattle 3237c1496|rattle/bazel/{rules,proofs,logic}.bzl, library/*/BUILD.bazel
+build|call table, logic hashes|rattle 3237c1496|rattle/bootstrap/steps.sh, bazel/hash_library.sh
+build|cache deletion|rattle 3237c1496|rattle/docs/THREAT_MODEL.md "Stale AnTT caches"
