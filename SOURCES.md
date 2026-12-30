@@ -10,3 +10,6 @@ shade|elementary functions|Khronos GLSL.std.450|extinst.glsl.std.450.grammar.jso
 shade|uniform layout std140; undefined SRem/SMod signs|Khronos Vulkan 1.3|chapters "Shader Interfaces", "Vulkan Environment for SPIR-V"
 shade|luma weights 0.2126 0.7152 0.0722|ITU-R BT.709|sec 3 luminance
 shade|test generator xorshift 13,17,5|Marsaglia 2003, "Xorshift RNGs", J. Stat. Software 8(14)|sec 3
+build|proving steps, std options|rattle 3237c1496|rattle/bazel/{rules,proofs,logic}.bzl, library/*/BUILD.bazel
+build|call table, logic hashes|rattle 3237c1496|rattle/bootstrap/steps.sh, bazel/hash_library.sh
+build|cache deletion|rattle 3237c1496|rattle/docs/THREAT_MODEL.md "Stale AnTT caches"
