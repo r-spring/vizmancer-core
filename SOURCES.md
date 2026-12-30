@@ -6,3 +6,6 @@ build|unproved build, std crate order|rattle 3237c1496|rattle/README.md "Buildin
 build|compiler bootstrap stages|rattle 3237c1496|rattle/bootstrap/README.md
 base|crate layout, Fail and codes, Rate (last sample of a frame = floor(n*sample/frame+1/2)), Id|user-supplied task spec|TASKS2.md sec 1 + planning correction 2026-12-27
 base|greatest common divisor|plain maths|Euclid, Elements book VII prop 2
+build|proving steps, std options|rattle 3237c1496|rattle/bazel/{rules,proofs,logic}.bzl, library/*/BUILD.bazel
+build|call table, logic hashes|rattle 3237c1496|rattle/bootstrap/steps.sh, bazel/hash_library.sh
+build|cache deletion|rattle 3237c1496|rattle/docs/THREAT_MODEL.md "Stale AnTT caches"
