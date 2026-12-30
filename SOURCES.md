@@ -11,3 +11,6 @@ audio|WAVE chunks, pad byte, fmt/fact/data|IBM+Microsoft Multimedia Programming 
 audio|WAVE_FORMAT_EXTENSIBLE|Microsoft WAVEFORMATEXTENSIBLE|https://learn.microsoft.com/windows/win32/api/mmreg/ns-mmreg-waveformatextensible
 audio|radix-2 decimation-in-time FFT|DFT definition; Cooley+Tukey 1965, Math. Comp. 19(90):297-301|whole paper
 audio|spectrum: periodic Hann, unscaled magnitudes|Hann window definition|0.5-0.5cos(2*pi*i/N)
+build|proving steps, std options|rattle 3237c1496|rattle/bazel/{rules,proofs,logic}.bzl, library/*/BUILD.bazel
+build|call table, logic hashes|rattle 3237c1496|rattle/bootstrap/steps.sh, bazel/hash_library.sh
+build|cache deletion|rattle 3237c1496|rattle/docs/THREAT_MODEL.md "Stale AnTT caches"
