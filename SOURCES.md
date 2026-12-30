@@ -41,6 +41,8 @@ gfx|instance/device/memory/image setup, sync2 barriers, dynamic rendering, descr
 gfx|module checks, test shader assembler|SPIR-V specification|https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
 gfx|foreign contracts as axioms, slice as trailing addr+len, one-variant enum as null|rattle 3237c1496|rattle/compiler/backend/abi/ffi/README.md
 gfx|memcpy, bcopy|POSIX.1-2001|memcpy(3) bcopy(3)
+base|crate layout, Fail and codes, Rate (last sample of a frame = floor(n*sample/frame+1/2)), Id|user-supplied task spec|TASKS2.md sec 1 + planning correction 2026-12-27
+base|greatest common divisor|plain maths|Euclid, Elements book VII prop 2
 dsp|biquad coefficients|W3C Note Audio EQ Cookbook|https://www.w3.org/TR/audio-eq-cookbook/
 dsp|window functions (rect, Hann, Hamming, Blackman, 4-term Blackman-Harris)|F.J. Harris, "On the use of windows for harmonic analysis with the DFT", Proc. IEEE 66(1), 1978|DOI 10.1109/PROC.1978.10837
 dsp|resampler: band-limited reconstruction by Kaiser-windowed sinc|C.E. Shannon, "Communication in the presence of noise", Proc. IRE 37(1), 1949; J.F. Kaiser window as in Harris 1978|DOI 10.1109/JRPROC.1949.232969

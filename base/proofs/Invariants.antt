@@ -1,0 +1,10 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.base.crate.given use all-rate-gcd-given
+from RattleGenerated.Prelude use ℕ, ◌<◌, ◌⊎◌
+
+abbrev pub all-rate-gcd {𝓁} : all-rate-gcd-given {𝓁, _}
+all-rate-gcd = record {
+  loop-y = λ now. 0 < now.a → (0 < now.x) ⊎ (0 < now.y);
+}
