@@ -7,3 +7,6 @@ build|compiler bootstrap stages|rattle 3237c1496|rattle/bootstrap/README.md
 mesh|OBJ ASCII read/write, fan triangulation, index rules|Wavefront OBJ format description (public)|community OBJ format spec, sections v/vt/vn/f
 mesh|PLY ascii+binary_little_endian read, binary write|Greg Turk PLY format, 1994 (public)|PLY header and element/property description
 mesh|STL binary+ASCII read, binary write, ASCII detection by length|3D Systems StereoLithography format (public)|binary layout 84+50n; ASCII facet grammar
+build|proving steps, std options|rattle 3237c1496|rattle/bazel/{rules,proofs,logic}.bzl, library/*/BUILD.bazel
+build|call table, logic hashes|rattle 3237c1496|rattle/bootstrap/steps.sh, bazel/hash_library.sh
+build|cache deletion|rattle 3237c1496|rattle/docs/THREAT_MODEL.md "Stale AnTT caches"
