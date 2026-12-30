@@ -12,6 +12,12 @@ draw2d|16px tile lists, winding carried from the left per pixel row, one fullscr
 draw2d|over, multiply, screen, plus on premultiplied color|W3C Compositing and Blending Level 1|https://www.w3.org/TR/compositing-1/
 draw2d|sRGB transfer function|IEC 61966-2-1 values as restated by W3C CSS Color 4|https://www.w3.org/TR/css-color-4/
 draw2d|tiles.frag language|GLSL 4.60 specification|https://registry.khronos.org/OpenGL/specs/gl/GLSLangSpec.4.60.html
+font|sfnt directory, head, maxp, hhea, hmtx|Microsoft OpenType spec|https://learn.microsoft.com/en-us/typography/opentype/spec/otff , /head , /maxp , /hhea , /hmtx
+font|cmap subtable choice, formats 0/4/6/12, symbol F0xx|Microsoft OpenType spec|https://learn.microsoft.com/en-us/typography/opentype/spec/cmap
+font|loca, simple+composite glyf|Microsoft OpenType spec|https://learn.microsoft.com/en-us/typography/opentype/spec/loca , /glyf
+font|GPOS pair adjustment|Microsoft OpenType spec|https://learn.microsoft.com/en-us/typography/opentype/spec/gpos , /chapter2
+font|kern table|Microsoft OpenType spec; Apple TrueType RM|https://learn.microsoft.com/en-us/typography/opentype/spec/kern ; https://developer.apple.com/fonts/TrueType-Reference-Manual/RM06/Chap6kern.html
+font|coverage rasteriser (signed area accumulation), quad flattening bound|own derivation|geometry
 build|proving steps, std options|rattle 3237c1496|rattle/bazel/{rules,proofs,logic}.bzl, library/*/BUILD.bazel
 build|call table, logic hashes|rattle 3237c1496|rattle/bootstrap/steps.sh, bazel/hash_library.sh
 build|cache deletion|rattle 3237c1496|rattle/docs/THREAT_MODEL.md "Stale AnTT caches"
