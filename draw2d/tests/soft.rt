@@ -1,0 +1,415 @@
+#![dialect(Rust)]
+use draw2d::*;
+use draw2d::soft::{pixel, render};
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1.0e-5
+}
+
+fn near4(a: [f32; 4], b: [f32; 4]) -> bool {
+    near(a[0], b[0]) && near(a[1], b[1]) && near(a[2], b[2]) && near(a[3], b[3])
+}
+
+/// one 16x16 tile whose cmds sit at texel 5; segs, covers, paints are appended after them
+fn tile(n_cmd: usize) -> Enc {
+    let mut data: Vec<[f32; 4]> = Vec::new();
+    data.push([16.0, 16.0, 1.0, 1.0]);
+    data.push([0.0; 4]);
+    data.push([0.0; 4]);
+    data.push([0.0; 4]);
+    data.push([5.0, n_cmd as f32, 0.0, 0.0]);
+    for _c in 0..2 * n_cmd {
+        data.push([0.0; 4]);
+    }
+    Enc { cols: 1, rows: 1, data }
+}
+
+fn add(e: &mut Enc, t: [f32; 4]) -> f32 {
+    e.data.push(t);
+    (e.data.len() - 1) as f32
+}
+
+fn cmd(e: &mut Enc, c: usize, op: f32, seg: f32, n: f32, paint: f32) {
+    e.data[5 + 2 * c] = [op, seg, n, paint];
+}
+
+fn winding(e: &mut Enc, c: usize, cover: f32, back: f32, rule: f32) {
+    e.data[6 + 2 * c] = [cover, back, rule, 0.0];
+}
+
+/// header of a paint with identity inverse; stops follow
+fn paint(e: &mut Enc, kind: f32, blend: f32, ext: f32, n: f32, p3: [f32; 4], rgba: [f32; 4]) -> f32 {
+    let at = add(e, [kind, blend, ext, n]);
+    add(e, [1.0, 0.0, 0.0, 1.0]);
+    add(e, [0.0; 4]);
+    add(e, p3);
+    add(e, rgba);
+    at
+}
+
+fn solid(e: &mut Enc, blend: f32, rgba: [f32; 4]) -> f32 {
+    paint(e, 0.0, blend, 0.0, 0.0, [0.0; 4], rgba)
+}
+
+/// white fill of one seg
+fn one_seg(s: [f32; 4]) -> Enc {
+    let mut e = tile(1);
+    let at = add(&mut e, s);
+    let p = solid(&mut e, 0.0, [1.0; 4]);
+    cmd(&mut e, 0, 1.0, at, 1.0, p);
+    e
+}
+
+fn alpha(e: &Enc, x: u32, y: u32) -> f32 {
+    let none: [&Img; 0] = [];
+    pixel(e, x, y, [0.0; 4], &none)[3]
+}
+
+fn coverage_ok() -> bool {
+    // vertical edge at x = 2.25 running down: area right of it
+    let v = one_seg([2.25, 0.0, 2.25, 16.0]);
+    if !(near(alpha(&v, 1, 3), 0.0) && near(alpha(&v, 2, 3), 0.75) && near(alpha(&v, 3, 3), 1.0)) {
+        println!("vertical seg");
+        return false;
+    }
+    // upward edge covering y in [2.5, 5]: sign drops out under nonzero
+    let h = one_seg([4.5, 5.0, 4.5, 2.5]);
+    if !(near(alpha(&h, 4, 2), 0.25) && near(alpha(&h, 4, 4), 0.5) && near(alpha(&h, 9, 4), 1.0) && near(alpha(&h, 9, 5), 0.0)) {
+        println!("offset seg");
+        return false;
+    }
+    // diagonal (0,0)-(1,1): pixel (0,0) is half covered; (0,0)-(2,1): x in [0,2] over one row
+    let d = one_seg([0.0, 0.0, 1.0, 1.0]);
+    if !(near(alpha(&d, 0, 0), 0.5) && near(alpha(&d, 1, 0), 1.0)) {
+        println!("diagonal seg");
+        return false;
+    }
+    let s = one_seg([0.0, 0.0, 2.0, 1.0]);
+    if !(near(alpha(&s, 0, 0), 0.25) && near(alpha(&s, 1, 0), 0.75) && near(alpha(&s, 2, 0), 1.0)) {
+        println!("shallow seg");
+        return false;
+    }
+    // seg left of the tile's x range
+    let l = one_seg([-3.0, 0.0, -1.0, 16.0]);
+    if !near(alpha(&l, 0, 7), 1.0) {
+        println!("seg left of pixel");
+        return false;
+    }
+    true
+}
+
+fn rules_ok() -> bool {
+    // back 1 + cover[j] ; j = 6 reads texel 1, component 2
+    for rule in 0..2 {
+        let mut e = tile(1);
+        let at = add(&mut e, [0.0; 4]);
+        add(&mut e, [0.0, 0.0, 0.75, 0.0]);
+        add(&mut e, [0.0; 4]);
+        add(&mut e, [-2.5, 0.0, 0.0, 0.0]);
+        let p = solid(&mut e, 0.0, [1.0; 4]);
+        cmd(&mut e, 0, 1.0, 0.0, 0.0, p);
+        winding(&mut e, 0, at, 1.0, rule as f32);
+        let even = rule == 1;
+        let w6 = if even { 0.25 } else { 1.0 };
+        let w0 = 1.0;
+        let w12 = if even { 0.5 } else { 1.0 };
+        if !(near(alpha(&e, 3, 6), w6) && near(alpha(&e, 3, 0), w0) && near(alpha(&e, 3, 12), w12)) {
+            println!("backdrop/cover rule {}", rule);
+            return false;
+        }
+    }
+    true
+}
+
+fn clip_ops_ok() -> bool {
+    // white full-tile fills between clip ops; back gives the coverage
+    let mut e = tile(6);
+    let p = solid(&mut e, 1.0, [0.125, 0.0, 0.0, 0.125]);
+    cmd(&mut e, 0, 2.0, 0.0, 0.0, 0.0);
+    winding(&mut e, 0, 0.0, 0.5, 0.0);
+    cmd(&mut e, 1, 1.0, 0.0, 0.0, p);
+    winding(&mut e, 1, 0.0, 1.0, 0.0);
+    cmd(&mut e, 2, 3.0, 0.0, 0.0, 0.0);
+    winding(&mut e, 2, 0.0, 0.5, 0.0);
+    cmd(&mut e, 3, 1.0, 0.0, 0.0, p);
+    winding(&mut e, 3, 0.0, 1.0, 0.0);
+    cmd(&mut e, 4, 4.0, 0.0, 0.0, 0.0);
+    cmd(&mut e, 5, 1.0, 0.0, 0.0, p);
+    winding(&mut e, 5, 0.0, 1.0, 0.0);
+    // 0.125 * (0.5 + 0.25 + 1)
+    if !near(alpha(&e, 8, 8), 0.21875) {
+        println!("clip ops");
+        return false;
+    }
+    true
+}
+
+fn blends_ok() -> bool {
+    let d = [0.5, 0.25, 0.0, 0.8];
+    let s = [0.2, 0.4, 0.6, 0.6];
+    let none: [&Img; 0] = [];
+    let want: [[f32; 4]; 4] = [
+        [0.4, 0.5, 0.6, 0.92],
+        [0.7, 0.65, 0.6, 1.0],
+        // s*d + s*0.2 + d*0.4
+        [0.34, 0.28, 0.12, 0.92],
+        [0.6, 0.55, 0.6, 0.92],
+    ];
+    for b in 0..4 {
+        let mut e = tile(1);
+        let p = solid(&mut e, b as f32, s);
+        cmd(&mut e, 0, 1.0, 0.0, 0.0, p);
+        winding(&mut e, 0, 0.0, 1.0, 0.0);
+        if !near4(pixel(&e, 0, 0, d, &none), want[b]) {
+            println!("blend {}", b);
+            return false;
+        }
+    }
+    true
+}
+
+/// gradient along x (linear (0,0)-(8,0) or radial r=8 about (0,0.5)); stops 0.25 red-ish, 0.75 green-ish
+fn ramp(kind: f32, ext: f32) -> Enc {
+    let mut e = tile(1);
+    let p3 = if kind == 1.0 { [0.0, 0.0, 8.0, 0.0] } else { [0.0, 0.5, 8.0, 0.0] };
+    let p = paint(&mut e, kind, 0.0, ext, 2.0, p3, [1.0, 1.0, 0.5, 1.0]);
+    add(&mut e, [0.25, 0.0, 0.0, 0.0]);
+    add(&mut e, [1.0, 0.0, 1.0, 1.0]);
+    add(&mut e, [0.75, 0.0, 0.0, 0.0]);
+    add(&mut e, [0.0, 1.0, 1.0, 1.0]);
+    cmd(&mut e, 0, 1.0, 0.0, 0.0, p);
+    winding(&mut e, 0, 0.0, 1.0, 0.0);
+    e
+}
+
+/// color at ramp fraction f between the stops, tinted
+fn mixed(f: f32) -> [f32; 4] {
+    [1.0 - f, f, 0.5, 1.0]
+}
+
+fn gradients_ok() -> bool {
+    let none: [&Img; 0] = [];
+    for k in 1..3 {
+        let kind = k as f32;
+        // pixel x -> t = (x + 0.5) / 8
+        let pad = ramp(kind, 0.0);
+        let rep = ramp(kind, 1.0);
+        let refl = ramp(kind, 2.0);
+        let xs: [u32; 5] = [0, 3, 5, 9, 12];
+        let fp: [f32; 5] = [0.0, 0.375, 0.875, 1.0, 1.0];
+        // repeat: t = .0625 .4375 .6875 .1875 .5625
+        let fr: [f32; 5] = [0.0, 0.375, 0.875, 0.0, 0.625];
+        // reflect: t = .0625 .4375 .6875 .8125 .4375
+        let ff: [f32; 5] = [0.0, 0.375, 0.875, 1.0, 0.375];
+        for n in 0..5 {
+            let x = xs[n];
+            if !near4(pixel(&pad, x, 0, [0.0; 4], &none), mixed(fp[n])) {
+                println!("pad kind {} x {}", k, x);
+                return false;
+            }
+            if !near4(pixel(&rep, x, 0, [0.0; 4], &none), mixed(fr[n])) {
+                println!("repeat kind {} x {}", k, x);
+                return false;
+            }
+            if !near4(pixel(&refl, x, 0, [0.0; 4], &none), mixed(ff[n])) {
+                println!("reflect kind {} x {}", k, x);
+                return false;
+            }
+        }
+    }
+    // t exactly on each end stop: centre x 1.5 and 2.5 with a..b = 0..(2..)
+    let mut e = ramp(1.0, 0.0);
+    let at = e.data[5][3] as usize;
+    e.data[at + 3] = [0.0, 0.0, 10.0, 0.0];
+    if !(near4(pixel(&e, 2, 0, [0.0; 4], &none), mixed(0.0)) && near4(pixel(&e, 7, 0, [0.0; 4], &none), mixed(1.0))) {
+        println!("stop edges");
+        return false;
+    }
+    true
+}
+
+fn picture() -> Img {
+    let mut px: Vec<[f32; 4]> = Vec::new();
+    px.push([0.0, 0.0, 0.0, 1.0]);
+    px.push([1.0, 0.0, 0.0, 1.0]);
+    px.push([0.0, 1.0, 0.0, 1.0]);
+    px.push([1.0, 1.0, 0.0, 1.0]);
+    Img { w: 2, h: 2, px }
+}
+
+/// 2x2 image stretched over paint space 8x8
+fn image_tile(slot: f32, smooth: f32) -> Enc {
+    let mut e = tile(1);
+    let p = paint(&mut e, 3.0, 0.0, 0.0, 0.0, [slot, 8.0, 8.0, smooth], [1.0; 4]);
+    cmd(&mut e, 0, 1.0, 0.0, 0.0, p);
+    winding(&mut e, 0, 0.0, 1.0, 0.0);
+    e
+}
+
+fn images_ok() -> bool {
+    let img = picture();
+    let list: [&Img; 1] = [&img];
+    let near_e = image_tile(0.0, 0.0);
+    let lin = image_tile(0.0, 1.0);
+    if !(near4(pixel(&near_e, 3, 3, [0.0; 4], &list), [0.0, 0.0, 0.0, 1.0]) && near4(pixel(&near_e, 4, 3, [0.0; 4], &list), [1.0, 0.0, 0.0, 1.0])) {
+        println!("nearest");
+        return false;
+    }
+    // centre (3.5,4.5) -> texel space (0.875,1.125) - 0.5 -> fx .375, fy .625
+    if !near4(pixel(&lin, 3, 4, [0.0; 4], &list), [0.375, 0.625, 0.0, 1.0]) {
+        println!("bilinear");
+        return false;
+    }
+    if !(near4(pixel(&lin, 0, 0, [0.0; 4], &list), [0.0, 0.0, 0.0, 1.0]) && near4(pixel(&lin, 15, 15, [0.0; 4], &list), [1.0, 1.0, 0.0, 1.0])) {
+        println!("image clamp");
+        return false;
+    }
+    if render(&lin, None, &list).is_err() {
+        println!("render with image");
+        return false;
+    }
+    let none: [&Img; 0] = [];
+    if render(&lin, None, &none).is_ok() || render(&image_tile(1.0, 1.0), None, &list).is_ok() {
+        println!("missing slot accepted");
+        return false;
+    }
+    true
+}
+
+fn render_ok() -> bool {
+    let none: [&Img; 0] = [];
+    let mut e = tile(0);
+    e.data[2] = [0.1, 0.2, 0.3, 0.4];
+    match render(&e, None, &none) {
+        Ok(i) => {
+            if !(i.w == 16 && i.h == 16 && i.px.len() == 256 && near4(i.px[255], [0.1, 0.2, 0.3, 0.4])) {
+                println!("clear colour");
+                return false;
+            }
+        }
+        Err(_) => {
+            println!("render failed");
+            return false;
+        }
+    }
+    let mut px: Vec<[f32; 4]> = Vec::new();
+    for n in 0..256 {
+        px.push([n as f32 / 256.0, 0.0, 0.0, 1.0]);
+    }
+    let mut bg = Img { w: 16, h: 16, px };
+    match render(&e, Some(&bg), &none) {
+        Ok(i) => {
+            if !near(i.px[17][0], 17.0 / 256.0) {
+                println!("bg colour");
+                return false;
+            }
+        }
+        Err(_) => {
+            println!("render with bg failed");
+            return false;
+        }
+    }
+    bg.w = 8;
+    if render(&e, Some(&bg), &none).is_ok() {
+        println!("wrong bg size accepted");
+        return false;
+    }
+    e.cols = 2;
+    if render(&e, None, &none).is_ok() {
+        println!("wrong cols accepted");
+        return false;
+    }
+    true
+}
+
+fn img8_ok() -> bool {
+    let mut px: Vec<[f32; 4]> = Vec::new();
+    px.push([0.25, 0.0, 0.5, 0.5]);
+    px.push([0.5, 0.5, 0.5, 0.0]);
+    px.push([0.0, 1.0, 0.5, 1.0]);
+    px.push([2.0, -1.0, 0.001, 1.0]);
+    let i = Img { w: 4, h: 1, px };
+    let lin = to_img8(&i, false);
+    let enc = to_img8(&i, true);
+    let want_lin: [u8; 16] = [128, 0, 255, 128, 0, 0, 0, 0, 0, 255, 128, 255, 255, 0, 0, 255];
+    let want_enc: [u8; 16] = [188, 0, 255, 128, 0, 0, 0, 0, 0, 255, 188, 255, 255, 0, 3, 255];
+    if lin.len() != 16 || enc.len() != 16 {
+        println!("img8 length");
+        return false;
+    }
+    for n in 0..16 {
+        if lin[n] != want_lin[n] || enc[n] != want_enc[n] {
+            println!("img8 byte {}: {} {}", n, lin[n], enc[n]);
+            return false;
+        }
+    }
+    true
+}
+
+/// must return without panicking, whatever the result
+fn poke(e: &Enc) {
+    let none: [&Img; 0] = [];
+    let _r = render(e, None, &none);
+    let _p = pixel(e, 0, 0, [0.0; 4], &none);
+    let _q = pixel(e, 4000000000, 4000000000, [0.0; 4], &none);
+}
+
+fn malformed_ok() -> bool {
+    let none: [&Img; 0] = [];
+    let empty = Enc { cols: 0, rows: 0, data: Vec::new() };
+    poke(&empty);
+    if render(&empty, None, &none).is_ok() {
+        println!("empty accepted");
+        return false;
+    }
+    let bad: [f32; 6] = [f32::NAN, -1.0, 1.0e30, f32::INFINITY, 7.0, 0.5];
+    for b in 0..6 {
+        let v = bad[b];
+        // every texel of a gradient and an image stream, one component at a time
+        for kind in 0..2 {
+            let base = if kind == 0 { ramp(1.0, 2.0) } else { image_tile(0.0, 1.0) };
+            for at in 0..base.data.len() {
+                for c in 0..4 {
+                    let mut e = if kind == 0 { ramp(1.0, 2.0) } else { image_tile(0.0, 1.0) };
+                    e.data[at][c] = v;
+                    poke(&e);
+                }
+            }
+        }
+        let mut all = tile(3);
+        for at in 0..all.data.len() {
+            all.data[at] = [v; 4];
+        }
+        poke(&all);
+    }
+    let mut huge = tile(1);
+    huge.data[4] = [5.0, 1.0e9, 0.0, 0.0];
+    poke(&huge);
+    if render(&huge, None, &none).is_ok() {
+        println!("huge count accepted");
+        return false;
+    }
+    let mut big = tile(0);
+    big.data[0] = [1.0e9, 1.0e9, 1.0e9, 1.0e9];
+    poke(&big);
+    if render(&big, None, &none).is_ok() {
+        println!("huge size accepted");
+        return false;
+    }
+    let short = Img { w: 100, h: 100, px: Vec::new() };
+    let list: [&Img; 1] = [&short];
+    let _p = pixel(&image_tile(0.0, 1.0), 9, 9, [0.0; 4], &list);
+    if render(&image_tile(0.0, 1.0), None, &list).is_ok() {
+        println!("short image accepted");
+        return false;
+    }
+    true
+}
+
+fn main() -> u8 {
+    if coverage_ok() && rules_ok() && clip_ops_ok() && blends_ok() && gradients_ok() && images_ok() && render_ok() && img8_ok() && malformed_ok() {
+        0
+    } else {
+        1
+    }
+}

@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! src: RFC1950. FDICT refused (PNG3 s10.1 has none)
+
+use crate::all::deflate::deflate;
+use crate::all::inflate::inflate_prefix;
+use crate::all::sums::adler32;
+use crate::all::{CHECKSUM, Fail, MALFORMED, fail};
+
+/// Bytes after the stream are ignored.
+pub fn zlib_unpack(b: &[u8], max: usize) -> Result<Vec<u8>, Fail> {
+    if b.len() < 2 {
+        return Err(fail(MALFORMED, "zlib: truncated"));
+    }
+    let cmf = b[0] as u32;
+    let flg = b[1] as u32;
+    if cmf & 15 != 8 || cmf >> 4 > 7 || (cmf * 256 + flg) % 31 != 0 {
+        return Err(fail(MALFORMED, "zlib: bad header"));
+    }
+    if flg & 0x20 != 0 {
+        return Err(fail(MALFORMED, "zlib: preset dictionary"));
+    }
+    let (out, used) = inflate_prefix(&b[2..], max)?;
+    let tail = &b[2 + used..];
+    if tail.len() < 4 {
+        return Err(fail(MALFORMED, "zlib: truncated"));
+    }
+    if u32::from_be_bytes([tail[0], tail[1], tail[2], tail[3]]) != adler32(&out) {
+        return Err(fail(CHECKSUM, "zlib: adler32 mismatch"));
+    }
+    Ok(out)
+}
+
+pub fn zlib_pack(b: &[u8]) -> Vec<u8> {
+    // Deflate, 32K window, FLEVEL 2
+    let mut out = vec![0x78u8, 0x9c];
+    out.extend_from_slice(&deflate(b));
+    out.extend_from_slice(&adler32(b).to_be_bytes());
+    out
+}

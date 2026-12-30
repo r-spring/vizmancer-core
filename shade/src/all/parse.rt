@@ -1,0 +1,860 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Tokens to syntax tree, by recursive descent. Names and types are not resolved.
+//!
+//! Later passes recurse over the tree, so its depth is bounded: every expression
+//! and block records its height, and a count of open constructs bounds the
+//! recursion of this parser itself.
+
+use super::ast::{
+    fail, Ast, BinOp, Block, BlockId, Expr, ExprId, ExprKind, Func, Input, Kind, ParamDecl, Pos, Stmt,
+    StmtKind,
+};
+use super::lex::{lex, Tok, Token};
+use super::Diag;
+
+const MAX_DEPTH: u32 = 200;
+const MAX_INPUTS: usize = 16;
+const MAX_PARAMS: usize = 256;
+const MAX_FN_PARAMS: usize = 16;
+
+struct Parser {
+    toks: Vec<Token>,
+    i: usize,
+    exprs: Vec<Expr>,
+    blocks: Vec<Block>,
+    /// Height of each expression.
+    eh: Vec<u32>,
+    /// Height of each block.
+    bh: Vec<u32>,
+    /// Open blocks, parentheses, calls, unary operators and `if`s.
+    nest: u32,
+    in_fn: bool,
+    /// Loop bodies around the current place.
+    loops: u32,
+    in_while_cond: bool,
+}
+
+/// How a token is named in a message.
+fn describe(t: &Tok) -> String {
+    match t {
+        Tok::Nl => String::from("end of line"),
+        Tok::Eof => String::from("end of source"),
+        Tok::Ident(s) => format!("name `{}`", s),
+        Tok::Int(v) => format!("number `{}`", v),
+        Tok::Float(v) => format!("number `{:?}`", v),
+        _ => format!("`{}`", spelling(t)),
+    }
+}
+
+/// The text of a keyword or operator.
+fn spelling(t: &Tok) -> &'static str {
+    match t {
+        Tok::Input => "input",
+        Tok::Param => "param",
+        Tok::Fn => "fn",
+        Tok::Out => "out",
+        Tok::Let => "let",
+        Tok::Var => "var",
+        Tok::If => "if",
+        Tok::Else => "else",
+        Tok::For => "for",
+        Tok::In => "in",
+        Tok::While => "while",
+        Tok::Break => "break",
+        Tok::Continue => "continue",
+        Tok::Return => "return",
+        Tok::And => "and",
+        Tok::Or => "or",
+        Tok::Not => "not",
+        Tok::True => "true",
+        Tok::False => "false",
+        _ => punct_spelling(t),
+    }
+}
+
+fn punct_spelling(t: &Tok) -> &'static str {
+    match t {
+        Tok::LParen => "(",
+        Tok::RParen => ")",
+        Tok::LBrack => "[",
+        Tok::RBrack => "]",
+        Tok::LBrace => "{",
+        Tok::RBrace => "}",
+        Tok::Comma => ",",
+        Tok::Colon => ":",
+        Tok::Dot => ".",
+        Tok::DotDot => "..",
+        Tok::Arrow => "->",
+        Tok::Assign => "=",
+        Tok::PlusAssign => "+=",
+        Tok::MinusAssign => "-=",
+        Tok::StarAssign => "*=",
+        Tok::SlashAssign => "/=",
+        Tok::Plus => "+",
+        Tok::Minus => "-",
+        Tok::Star => "*",
+        Tok::Slash => "/",
+        Tok::SlashSlash => "//",
+        Tok::Percent => "%",
+        Tok::EqEq => "==",
+        Tok::Ne => "!=",
+        Tok::Lt => "<",
+        Tok::Le => "<=",
+        Tok::Gt => ">",
+        Tok::Ge => ">=",
+        _ => "?",
+    }
+}
+
+fn type_name(s: &str) -> Option<Kind> {
+    match s {
+        "f1" => Some(Kind::F1),
+        "f2" => Some(Kind::F2),
+        "f3" => Some(Kind::F3),
+        "f4" => Some(Kind::F4),
+        "i1" => Some(Kind::I1),
+        "b1" => Some(Kind::B1),
+        _ => Option::None,
+    }
+}
+
+/// The operator of `=` (none) or `op=`; the outer `None` means `t` does not assign.
+fn assign_op(t: &Tok) -> Option<Option<BinOp>> {
+    match t {
+        Tok::Assign => Some(Option::None),
+        Tok::PlusAssign => Some(Some(BinOp::Add)),
+        Tok::MinusAssign => Some(Some(BinOp::Sub)),
+        Tok::StarAssign => Some(Some(BinOp::Mul)),
+        Tok::SlashAssign => Some(Some(BinOp::Div)),
+        _ => Option::None,
+    }
+}
+
+fn cmp_op(t: &Tok) -> Option<BinOp> {
+    match t {
+        Tok::EqEq => Some(BinOp::Eq),
+        Tok::Ne => Some(BinOp::Ne),
+        Tok::Lt => Some(BinOp::Lt),
+        Tok::Le => Some(BinOp::Le),
+        Tok::Gt => Some(BinOp::Gt),
+        Tok::Ge => Some(BinOp::Ge),
+        _ => Option::None,
+    }
+}
+
+/// Binding strength of the left-associative operators: `or` 0, `and` 1, then `+ -` 3 and `* / // %` 4.
+fn chain_op(t: &Tok, level: u32) -> Option<BinOp> {
+    let (l, op) = match t {
+        Tok::Or => (0, BinOp::Or),
+        Tok::And => (1, BinOp::And),
+        Tok::Plus => (3, BinOp::Add),
+        Tok::Minus => (3, BinOp::Sub),
+        Tok::Star => (4, BinOp::Mul),
+        Tok::Slash => (4, BinOp::Div),
+        Tok::SlashSlash => (4, BinOp::IntDiv),
+        Tok::Percent => (4, BinOp::Mod),
+        _ => return Option::None,
+    };
+    if l == level {
+        Some(op)
+    } else {
+        Option::None
+    }
+}
+
+/// Component indices of a swizzle such as `xy` or `bgr`.
+fn swizzle(s: &str, at: Pos) -> Result<Vec<u32>, Diag> {
+    let b = s.as_bytes();
+    if b.len() > 4 {
+        return fail(at, format!("found swizzle `{}`, expected 1 to 4 letters", s));
+    }
+    let mut out = Vec::new();
+    let mut pos_set = false;
+    let mut color_set = false;
+    for &c in b {
+        let k: u32 = match c {
+            b'x' | b'r' => 0,
+            b'y' | b'g' => 1,
+            b'z' | b'b' => 2,
+            b'w' | b'a' => 3,
+            _ => return fail(at, format!("found swizzle `{}`, expected letters from xyzw or rgba", s)),
+        };
+        if c == b'x' || c == b'y' || c == b'z' || c == b'w' {
+            pos_set = true;
+        } else {
+            color_set = true;
+        }
+        out.push(k);
+    }
+    if pos_set && color_set {
+        return fail(at, format!("found swizzle `{}` mixing xyzw and rgba, expected one set", s));
+    }
+    Ok(out)
+}
+
+fn repeats(c: &Vec<u32>) -> bool {
+    for i in 0..c.len() {
+        for j in 0..i {
+            if c[i] == c[j] {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+impl Parser {
+    fn tok(&self) -> &Tok {
+        &self.toks[self.i].tok
+    }
+
+    /// The token `n` places ahead, or the final `Eof`.
+    fn ahead(&self, n: usize) -> &Tok {
+        let last = self.toks.len() - 1;
+        let mut j = self.i.saturating_add(n);
+        if j > last {
+            j = last;
+        }
+        &self.toks[j].tok
+    }
+
+    fn at(&self) -> Pos {
+        self.toks[self.i].at
+    }
+
+    fn bump(&mut self) {
+        if self.i + 1 < self.toks.len() {
+            self.i += 1;
+        }
+    }
+
+    fn eat(&mut self, t: Tok) -> bool {
+        if *self.tok() == t {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expected<T>(&self, what: &str) -> Result<T, Diag> {
+        fail(self.at(), format!("found {}, expected {}", describe(self.tok()), what))
+    }
+
+    fn expect(&mut self, t: Tok) -> Result<(), Diag> {
+        if *self.tok() == t {
+            self.bump();
+            Ok(())
+        } else {
+            let what = describe(&t);
+            self.expected(what.as_str())
+        }
+    }
+
+    fn skip_nl(&mut self) {
+        while *self.tok() == Tok::Nl {
+            self.bump();
+        }
+    }
+
+    fn enter(&mut self) -> Result<(), Diag> {
+        self.nest += 1;
+        if self.nest > MAX_DEPTH {
+            return fail(self.at(), String::from("nesting too deep, expected at most 200 levels"));
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.nest = self.nest.saturating_sub(1);
+    }
+
+    /// Adds an expression whose tallest child has height `below`.
+    fn node(&mut self, at: Pos, kind: ExprKind, below: u32) -> Result<ExprId, Diag> {
+        let h = below + 1;
+        // Every expression sits in a block, which is one more level.
+        if h >= MAX_DEPTH {
+            return fail(at, String::from("expression too deep, expected at most 200 levels"));
+        }
+        self.exprs.push(Expr { at, kind });
+        self.eh.push(h);
+        Ok(self.exprs.len() - 1)
+    }
+
+    fn add_block(&mut self, at: Pos, stmts: Vec<Stmt>, end: Pos, below: u32) -> Result<BlockId, Diag> {
+        let h = below + 1;
+        if h > MAX_DEPTH {
+            return fail(at, String::from("block too deep, expected at most 200 levels"));
+        }
+        self.blocks.push(Block { stmts, end });
+        self.bh.push(h);
+        Ok(self.blocks.len() - 1)
+    }
+
+    /// A name being introduced or assigned.
+    fn name(&mut self) -> Result<(Pos, String), Diag> {
+        let at = self.at();
+        let s = match self.tok() {
+            Tok::Ident(s) => s.clone(),
+            _ => return self.expected("a name"),
+        };
+        if type_name(s.as_str()).is_some() {
+            return fail(at, format!("found type `{}`, expected a name", s));
+        }
+        self.bump();
+        Ok((at, s))
+    }
+
+    fn kind(&mut self) -> Result<Kind, Diag> {
+        let k = match self.tok() {
+            Tok::Ident(s) => type_name(s.as_str()),
+            _ => Option::None,
+        };
+        match k {
+            Some(k) => {
+                self.bump();
+                Ok(k)
+            }
+            Option::None => self.expected("a type (f1, f2, f3, f4, i1 or b1)"),
+        }
+    }
+
+    fn expr(&mut self) -> Result<ExprId, Diag> {
+        self.chain(0)
+    }
+
+    fn operand(&mut self, level: u32) -> Result<ExprId, Diag> {
+        match level {
+            0 => self.chain(1),
+            1 => self.compare(),
+            3 => self.chain(4),
+            _ => self.unary(),
+        }
+    }
+
+    /// A left-associative operator chain of one strength.
+    fn chain(&mut self, level: u32) -> Result<ExprId, Diag> {
+        let mut left = self.operand(level)?;
+        while let Some(op) = chain_op(self.tok(), level) {
+            let at = self.at();
+            self.bump();
+            let right = self.operand(level)?;
+            let below = self.eh[left].max(self.eh[right]);
+            left = self.node(at, ExprKind::Bin(op, left, right), below)?;
+        }
+        Ok(left)
+    }
+
+    fn compare(&mut self) -> Result<ExprId, Diag> {
+        let left = self.chain(3)?;
+        let op = match cmp_op(self.tok()) {
+            Some(op) => op,
+            Option::None => return Ok(left),
+        };
+        let at = self.at();
+        self.bump();
+        let right = self.chain(3)?;
+        if cmp_op(self.tok()).is_some() {
+            return self.expected("no second comparison (join comparisons with `and`)");
+        }
+        let below = self.eh[left].max(self.eh[right]);
+        self.node(at, ExprKind::Bin(op, left, right), below)
+    }
+
+    fn unary(&mut self) -> Result<ExprId, Diag> {
+        let neg = *self.tok() == Tok::Minus;
+        if !neg && *self.tok() != Tok::Not {
+            return self.postfix();
+        }
+        let at = self.at();
+        self.enter()?;
+        self.bump();
+        let v = self.unary()?;
+        self.leave();
+        let kind = if neg { ExprKind::Neg(v) } else { ExprKind::Not(v) };
+        let below = self.eh[v];
+        self.node(at, kind, below)
+    }
+
+    fn postfix(&mut self) -> Result<ExprId, Diag> {
+        let mut v = self.primary()?;
+        while self.eat(Tok::Dot) {
+            let at = self.at();
+            let s = match self.tok() {
+                Tok::Ident(s) => s.clone(),
+                _ => return self.expected("swizzle letters after `.`"),
+            };
+            let comps = swizzle(s.as_str(), at)?;
+            self.bump();
+            let below = self.eh[v];
+            v = self.node(at, ExprKind::Swizzle(v, comps), below)?;
+        }
+        Ok(v)
+    }
+
+    fn primary(&mut self) -> Result<ExprId, Diag> {
+        let at = self.at();
+        let kind = match self.tok() {
+            Tok::Int(v) => ExprKind::Int(*v),
+            Tok::Float(v) => ExprKind::Float(*v),
+            Tok::True => ExprKind::Bool(true),
+            Tok::False => ExprKind::Bool(false),
+            Tok::Ident(_) => return self.name_or_call(),
+            Tok::LParen => return self.parens(),
+            Tok::If => return self.if_expr(),
+            Tok::Else => return self.stray_else(),
+            _ => return self.expected("an expression"),
+        };
+        self.bump();
+        self.node(at, kind, 0)
+    }
+
+    fn stray_else<T>(&self) -> Result<T, Diag> {
+        if self.i > 0 && self.toks[self.i - 1].tok == Tok::Nl {
+            return fail(self.at(), String::from("found `else` on a new line, expected `else` on the same line as `}`"));
+        }
+        fail(self.at(), String::from("found `else` without an `if` block before it, expected an expression"))
+    }
+
+    fn parens(&mut self) -> Result<ExprId, Diag> {
+        self.enter()?;
+        self.bump();
+        let v = self.expr()?;
+        self.expect(Tok::RParen)?;
+        self.leave();
+        Ok(v)
+    }
+
+    fn name_or_call(&mut self) -> Result<ExprId, Diag> {
+        let at = self.at();
+        let s = match self.tok() {
+            Tok::Ident(s) => s.clone(),
+            _ => return self.expected("a name"),
+        };
+        self.bump();
+        if *self.tok() != Tok::LParen {
+            if type_name(s.as_str()).is_some() {
+                return fail(at, format!("found type `{}` used as a value, expected `(` after it", s));
+            }
+            return self.node(at, ExprKind::Name(s), 0);
+        }
+        self.enter()?;
+        self.bump();
+        let mut args = Vec::new();
+        let mut below = 0;
+        if !self.eat(Tok::RParen) {
+            loop {
+                let a = self.expr()?;
+                below = below.max(self.eh[a]);
+                args.push(a);
+                if self.eat(Tok::RParen) {
+                    break;
+                }
+                if !self.eat(Tok::Comma) {
+                    return self.expected("`,` or `)`");
+                }
+            }
+        }
+        self.leave();
+        self.node(at, ExprKind::Call(s, args), below)
+    }
+
+    fn if_expr(&mut self) -> Result<ExprId, Diag> {
+        let at = self.at();
+        self.enter()?;
+        self.bump();
+        let cond = self.expr()?;
+        let then = self.block()?;
+        let mut below = self.eh[cond].max(self.bh[then]);
+        let mut other = Option::None;
+        if self.eat(Tok::Else) {
+            let b = match self.tok() {
+                Tok::If => self.else_if()?,
+                Tok::LBrace => self.block()?,
+                _ => return self.expected("`{` or `if` after `else`"),
+            };
+            below = below.max(self.bh[b]);
+            other = Some(b);
+        }
+        self.leave();
+        self.node(at, ExprKind::If(cond, then, other), below)
+    }
+
+    /// The block that stands for `else if`: it holds that one `if`.
+    fn else_if(&mut self) -> Result<BlockId, Diag> {
+        let at = self.at();
+        self.enter()?;
+        let v = self.if_expr()?;
+        self.leave();
+        let mut end = at;
+        if self.i > 0 {
+            end = self.toks[self.i - 1].at;
+        }
+        let mut stmts = Vec::new();
+        stmts.push(Stmt { at, kind: StmtKind::Expr(v) });
+        let below = self.eh[v];
+        self.add_block(at, stmts, end, below)
+    }
+
+    fn block(&mut self) -> Result<BlockId, Diag> {
+        let at = self.at();
+        if *self.tok() != Tok::LBrace {
+            return self.expected("`{`");
+        }
+        self.enter()?;
+        self.bump();
+        self.skip_nl();
+        let mut stmts: Vec<Stmt> = Vec::new();
+        let mut below = 0;
+        let mut ended: &'static str = "";
+        while *self.tok() != Tok::RBrace {
+            if *self.tok() == Tok::Eof {
+                return self.expected("`}`");
+            }
+            if !ended.is_empty() {
+                return fail(self.at(), format!("found a statement after `{}`, expected `}}`", ended));
+            }
+            let s = self.stmt()?;
+            below = below.max(self.stmt_height(&s.kind));
+            ended = match s.kind {
+                StmtKind::Break => "break",
+                StmtKind::Continue => "continue",
+                StmtKind::Return(_) => "return",
+                _ => "",
+            };
+            stmts.push(s);
+            if *self.tok() == Tok::Nl {
+                self.skip_nl();
+            } else if *self.tok() != Tok::RBrace {
+                return self.expected("end of line or `}`");
+            }
+        }
+        let end = self.at();
+        self.bump();
+        self.leave();
+        self.add_block(at, stmts, end, below)
+    }
+
+    /// Height of the tallest expression or block of a statement.
+    fn stmt_height(&self, k: &StmtKind) -> u32 {
+        match k {
+            StmtKind::Bind(_, _, _, v) => self.eh[*v],
+            StmtKind::Assign(_, _, _, v) => self.eh[*v],
+            StmtKind::For(_, a, b, body) => self.eh[*a].max(self.eh[*b]).max(self.bh[*body]),
+            StmtKind::While(c, body) => self.eh[*c].max(self.bh[*body]),
+            StmtKind::Return(v) => self.eh[*v],
+            StmtKind::Expr(v) => self.eh[*v],
+            StmtKind::Break | StmtKind::Continue => 0,
+        }
+    }
+
+    fn stmt(&mut self) -> Result<Stmt, Diag> {
+        let at = self.at();
+        let kind = match self.tok() {
+            Tok::Let => self.bind(false)?,
+            Tok::Var => self.bind(true)?,
+            Tok::For => self.for_stmt()?,
+            Tok::While => self.while_stmt()?,
+            Tok::Break => self.jump(StmtKind::Break, "break")?,
+            Tok::Continue => self.jump(StmtKind::Continue, "continue")?,
+            Tok::Return => self.return_stmt()?,
+            _ => {
+                if self.starts_assign() {
+                    self.assign()?
+                } else {
+                    self.expr_stmt()?
+                }
+            }
+        };
+        Ok(Stmt { at, kind })
+    }
+
+    fn starts_assign(&self) -> bool {
+        match self.tok() {
+            Tok::Ident(_) => {}
+            _ => return false,
+        }
+        if assign_op(self.ahead(1)).is_some() {
+            return true;
+        }
+        if *self.ahead(1) != Tok::Dot {
+            return false;
+        }
+        match self.ahead(2) {
+            Tok::Ident(_) => assign_op(self.ahead(3)).is_some(),
+            _ => false,
+        }
+    }
+
+    fn assign(&mut self) -> Result<StmtKind, Diag> {
+        let (_, name) = self.name()?;
+        let mut comps = Vec::new();
+        if self.eat(Tok::Dot) {
+            let at = self.at();
+            let s = match self.tok() {
+                Tok::Ident(s) => s.clone(),
+                _ => return self.expected("swizzle letters after `.`"),
+            };
+            comps = swizzle(s.as_str(), at)?;
+            if repeats(&comps) {
+                return fail(at, format!("found repeated component in `{}`, expected distinct components to assign", s));
+            }
+            self.bump();
+        }
+        let op = match assign_op(self.tok()) {
+            Some(op) => op,
+            Option::None => return self.expected("`=`"),
+        };
+        self.bump();
+        let v = self.expr()?;
+        Ok(StmtKind::Assign(name, comps, op, v))
+    }
+
+    fn expr_stmt(&mut self) -> Result<StmtKind, Diag> {
+        let v = self.expr()?;
+        if assign_op(self.tok()).is_some() {
+            return self.expected("end of line (only a name or `name.swizzle` can be assigned)");
+        }
+        Ok(StmtKind::Expr(v))
+    }
+
+    fn bind(&mut self, is_var: bool) -> Result<StmtKind, Diag> {
+        self.bump();
+        let (_, name) = self.name()?;
+        let mut ty = Option::None;
+        if self.eat(Tok::Colon) {
+            ty = Some(self.kind()?);
+        }
+        self.expect(Tok::Assign)?;
+        let v = self.expr()?;
+        Ok(StmtKind::Bind(is_var, name, ty, v))
+    }
+
+    fn loop_body(&mut self) -> Result<BlockId, Diag> {
+        self.loops += 1;
+        let body = self.block()?;
+        self.loops = self.loops.saturating_sub(1);
+        Ok(body)
+    }
+
+    fn for_stmt(&mut self) -> Result<StmtKind, Diag> {
+        self.bump();
+        let (_, name) = self.name()?;
+        self.expect(Tok::In)?;
+        let first = self.expr()?;
+        self.expect(Tok::DotDot)?;
+        let end = self.expr()?;
+        let body = self.loop_body()?;
+        Ok(StmtKind::For(name, first, end, body))
+    }
+
+    fn while_stmt(&mut self) -> Result<StmtKind, Diag> {
+        self.bump();
+        // A jump in the condition would leave from the loop's own header.
+        let loops = self.loops;
+        let was = self.in_while_cond;
+        self.loops = 0;
+        self.in_while_cond = true;
+        let cond = self.expr()?;
+        self.loops = loops;
+        self.in_while_cond = was;
+        let body = self.loop_body()?;
+        Ok(StmtKind::While(cond, body))
+    }
+
+    fn jump(&mut self, kind: StmtKind, word: &str) -> Result<StmtKind, Diag> {
+        if self.loops == 0 {
+            if self.in_while_cond {
+                return fail(self.at(), format!("found `{}` in a `while` condition, expected it in a loop body", word));
+            }
+            return fail(self.at(), format!("found `{}` outside a loop, expected it in `for` or `while`", word));
+        }
+        self.bump();
+        Ok(kind)
+    }
+
+    fn return_stmt(&mut self) -> Result<StmtKind, Diag> {
+        if !self.in_fn {
+            return fail(self.at(), String::from("found `return` in `out`, expected it only in `fn`"));
+        }
+        self.bump();
+        let v = self.expr()?;
+        Ok(StmtKind::Return(v))
+    }
+
+    /// An optionally negated number; also says whether it was an `int`.
+    fn number(&mut self) -> Result<(f32, bool), Diag> {
+        let neg = self.eat(Tok::Minus);
+        let (v, int) = match self.tok() {
+            Tok::Int(v) => (*v as f32, true),
+            Tok::Float(v) => (*v, false),
+            _ => return self.expected("a number"),
+        };
+        self.bump();
+        if neg {
+            Ok((-v, int))
+        } else {
+            Ok((v, int))
+        }
+    }
+
+    /// The default of a parameter, after `=`.
+    fn constant(&mut self, p: &mut ParamDecl) -> Result<(), Diag> {
+        if *self.tok() == Tok::True || *self.tok() == Tok::False {
+            p.def.push(if *self.tok() == Tok::True { 1.0 } else { 0.0 });
+            p.def_is_bool = true;
+            self.bump();
+            return Ok(());
+        }
+        if !self.eat(Tok::LParen) {
+            let (v, int) = self.number()?;
+            p.def.push(v);
+            p.all_int = p.all_int && int;
+            return Ok(());
+        }
+        loop {
+            if p.def.len() == 4 {
+                return self.expected("at most 4 numbers in a default");
+            }
+            let (v, int) = self.number()?;
+            p.def.push(v);
+            p.all_int = p.all_int && int;
+            if self.eat(Tok::RParen) {
+                return Ok(());
+            }
+            if !self.eat(Tok::Comma) {
+                return self.expected("`,` or `)`");
+            }
+        }
+    }
+
+    fn param(&mut self) -> Result<ParamDecl, Diag> {
+        self.bump();
+        let (at, name) = self.name()?;
+        self.expect(Tok::Colon)?;
+        let ty = self.kind()?;
+        let mut p = ParamDecl {
+            at,
+            name,
+            ty,
+            def: Vec::new(),
+            def_is_bool: false,
+            range: Option::None,
+            all_int: true,
+        };
+        if self.eat(Tok::Assign) {
+            self.constant(&mut p)?;
+        }
+        if self.eat(Tok::In) {
+            let (lo, a) = self.number()?;
+            self.expect(Tok::DotDot)?;
+            let (hi, b) = self.number()?;
+            p.range = Some((lo, hi));
+            p.all_int = p.all_int && a && b;
+        }
+        Ok(p)
+    }
+
+    fn func(&mut self) -> Result<Func, Diag> {
+        self.bump();
+        let (at, name) = self.name()?;
+        self.expect(Tok::LParen)?;
+        let mut params: Vec<(Pos, String, Kind)> = Vec::new();
+        if !self.eat(Tok::RParen) {
+            loop {
+                let (p_at, p_name) = self.name()?;
+                if params.len() == MAX_FN_PARAMS {
+                    return fail(p_at, format!("found parameter `{}`, expected at most 16 per fn", p_name));
+                }
+                self.expect(Tok::Colon)?;
+                let ty = self.kind()?;
+                params.push((p_at, p_name, ty));
+                if self.eat(Tok::RParen) {
+                    break;
+                }
+                if !self.eat(Tok::Comma) {
+                    return self.expected("`,` or `)`");
+                }
+            }
+        }
+        self.expect(Tok::Arrow)?;
+        let ret = self.kind()?;
+        self.in_fn = true;
+        let body = self.block()?;
+        self.in_fn = false;
+        Ok(Func { at, name, params, ret, body })
+    }
+
+    fn input(&mut self) -> Result<Input, Diag> {
+        self.bump();
+        let (at, name) = self.name()?;
+        Ok(Input { at, name })
+    }
+
+    fn file(&mut self) -> Result<Ast, Diag> {
+        let mut inputs: Vec<Input> = Vec::new();
+        let mut params: Vec<ParamDecl> = Vec::new();
+        let mut funcs: Vec<Func> = Vec::new();
+        let mut out: Option<BlockId> = Option::None;
+        self.skip_nl();
+        while *self.tok() != Tok::Eof {
+            let at = self.at();
+            match self.tok() {
+                Tok::Input => {
+                    let v = self.input()?;
+                    if inputs.len() == MAX_INPUTS {
+                        return fail(v.at, format!("found input `{}`, expected at most 16 inputs", v.name));
+                    }
+                    inputs.push(v);
+                }
+                Tok::Param => {
+                    let v = self.param()?;
+                    if params.len() == MAX_PARAMS {
+                        return fail(v.at, format!("found param `{}`, expected at most 256 params", v.name));
+                    }
+                    params.push(v);
+                }
+                Tok::Fn => funcs.push(self.func()?),
+                Tok::Out => {
+                    if out.is_some() {
+                        return fail(at, String::from("found a second `out`, expected exactly one"));
+                    }
+                    self.bump();
+                    out = Some(self.block()?);
+                }
+                Tok::Else => return self.stray_else(),
+                _ => return self.expected("`input`, `param`, `fn` or `out`"),
+            }
+            if *self.tok() == Tok::Nl {
+                self.skip_nl();
+            } else if *self.tok() != Tok::Eof {
+                return self.expected("end of line");
+            }
+        }
+        let out = match out {
+            Some(b) => b,
+            Option::None => return self.expected("an `out` block"),
+        };
+        let exprs = std::mem::take(&mut self.exprs);
+        let blocks = std::mem::take(&mut self.blocks);
+        Ok(Ast { exprs, blocks, inputs, params, funcs, out })
+    }
+}
+
+/// Reads a source into a tree.
+pub fn parse(src: &str) -> Result<Ast, Diag> {
+    let toks = lex(src)?;
+    let mut p = Parser {
+        toks,
+        i: 0,
+        exprs: Vec::new(),
+        blocks: Vec::new(),
+        eh: Vec::new(),
+        bh: Vec::new(),
+        nest: 0,
+        in_fn: false,
+        loops: 0,
+        in_while_cond: false,
+    };
+    p.file()
+}

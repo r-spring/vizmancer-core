@@ -1,0 +1,514 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! codec tests. src: RFC1950, RFC1951; fixtures = python zlib 1.3 (wbits=-15) | hand-built bit streams
+//! code: 0 ok, 1 malformed, 2 checksum, 3 over max
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod common {
+    pub mod util;
+}
+
+use common::util::{Checks, finish, hex, random};
+use png::{Fail, adler32, crc32, deflate, inflate, zlib_pack, zlib_unpack};
+
+const HELLO: &[u8] = b"hello, hello, hello!";
+const BIG: usize = 1 << 20;
+
+// gen: skew(n)=23-symbol text by xorshift32 seed 1; MULTI = HELLO, skew(100), HELLO joined by Z_FULL_FLUSH
+const STORED: &str = "011400ebff68656c6c6f2c2068656c6c6f2c2068656c6c6f21";
+const FIXED: &str = "cb48cdc9c9d751c840a21401";
+const DYNAMIC: &str = "\
+1d4fbb0d443108ebdf14ac4661091a2c05efaf33a7a488fc0fc8059e0f12d26a537ed05740009fc0689a429bc05a2aa86d50\
+84b20a235a9c75a49d458e02ba20d201e2e7a0ab00e76f14db38c72a1efc32357000dea7a4b774bc2ddca3751bec51e1e377\
+e47bd7b442b92090cbf87884e5d8c98b2c552673bc36caf57a0baa91f735a08da0facb70a8c707c6a95fe32dd7c0740dae16\
+ba19e5bef901";
+const MULTI: &str = "\
+ca48cdc9c9d751c840a21401000000ffff148c410ac0400c02ef7d45be96c340f6b242e3ffa9450fc2a8480b6f4463afb79d\
+a0d850f018d5511027804dd5f864e02af70cd74ab9e787598e745df83f9272f0010000ffffcb48cdc9c9d751c840a21401";
+const DIST1: &str = "4b4c1c05a360140c770000";
+
+fn main() -> u8 {
+    let mut checks = Checks { run: 0, failed: 0 };
+    let c = &mut checks;
+    sums(c);
+    crc_table(c);
+    empty_blocks(c);
+    fixtures(c);
+    far_match(c);
+    truncated(c);
+    bad_blocks(c);
+    bad_codes(c);
+    limits(c);
+    zlib_frame(c);
+    roundtrips(c);
+    mutations(c);
+    finish("codec", c)
+}
+
+fn code(r: Result<Vec<u8>, Fail>) -> i32 {
+    match r {
+        Ok(_) => 0,
+        Err(f) => f.code,
+    }
+}
+
+fn gives(r: Result<Vec<u8>, Fail>, want: &[u8]) -> bool {
+    match r {
+        Ok(out) => out.len() == want.len() && &out[..] == want,
+        Err(_) => false,
+    }
+}
+
+fn expect(c: &mut Checks, name: &str, stream: &[u8], want: i32) {
+    let got = code(inflate(stream, BIG));
+    c.ok(&format!("{name}: code {got}, want {want}"), got == want);
+}
+
+fn skewed_text(n: usize) -> Vec<u8> {
+    let letters = b"eeeeeeeettttaaooinshr \n";
+    let mut s = 1u32;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(letters[(random(&mut s) % 23) as usize]);
+    }
+    out
+}
+
+fn sums(c: &mut Checks) {
+    c.ok("crc32 check value", crc32(b"123456789") == 0xcbf4_3926);
+    c.ok("crc32 empty", crc32(b"") == 0);
+    c.ok("adler32 check value", adler32(b"123456789") == 0x091e_01de);
+    c.ok("adler32 empty", adler32(b"") == 1);
+    let ff = vec![0xffu8; 6000];
+    c.ok("adler32 6000*ff", adler32(&ff) == 0xa497_59ea);
+    c.ok("crc32 6000*ff", crc32(&ff) == 0xb782_9fe5);
+}
+
+/// Recomputes each table entry bit by bit: crc32 of one byte uses exactly one entry.
+fn crc_table(c: &mut Checks) {
+    for x in 0..256u32 {
+        let mut v = x ^ 0xffff_ffff;
+        for _ in 0..8 {
+            v = if v & 1 == 1 { 0xedb8_8320 ^ (v >> 1) } else { v >> 1 };
+        }
+        c.ok("crc table", crc32(&[x as u8]) == !v);
+    }
+}
+
+/// 80000 empty fixed blocks, 10 bits each: slow if tables are rebuilt per block.
+fn empty_blocks(c: &mut Checks) {
+    let mut stream = Vec::new();
+    for _ in 0..20000 {
+        // Bit value 2 four times, LSB first
+        stream.extend_from_slice(&[0x02, 0x08, 0x20, 0x80, 0x00]);
+    }
+    stream.extend_from_slice(&[0x03, 0x00]);
+    c.ok("empty blocks", gives(inflate(&stream, 0), &[]));
+}
+
+fn fixtures(c: &mut Checks) {
+    c.ok("stored", gives(inflate(&hex(STORED), BIG), HELLO));
+    c.ok("fixed", gives(inflate(&hex(FIXED), BIG), HELLO));
+    c.ok("dynamic", gives(inflate(&hex(DYNAMIC), BIG), &skewed_text(300)));
+    let mut multi = HELLO.to_vec();
+    multi.extend_from_slice(&skewed_text(100));
+    multi.extend_from_slice(HELLO);
+    c.ok("multi block", gives(inflate(&hex(MULTI), BIG), &multi));
+    c.ok("distance 1 overlap", gives(inflate(&hex(DIST1), BIG), &vec![b'a'; 1000]));
+    let mut trail = hex(DYNAMIC);
+    trail.extend_from_slice(&[0xff, 0x07, 0x00]);
+    c.ok("trailing bytes", gives(inflate(&trail, BIG), &skewed_text(300)));
+}
+
+/// Bit writer for hand-built streams.
+struct W {
+    out: Vec<u8>,
+    n: u32,
+}
+
+impl W {
+    fn new() -> W {
+        W { out: Vec::new(), n: 0 }
+    }
+
+    /// LSB first
+    fn bits(&mut self, v: u32, k: u32) {
+        for i in 0..k {
+            if self.n % 8 == 0 {
+                self.out.push(0);
+            }
+            let at = self.out.len() - 1;
+            self.out[at] |= (((v >> i) & 1) as u8) << (self.n % 8);
+            self.n += 1;
+        }
+    }
+
+    /// Huffman code, MSB first
+    fn code(&mut self, v: u32, k: u32) {
+        for i in 0..k {
+            self.bits((v >> (k - 1 - i)) & 1, 1);
+        }
+    }
+}
+
+/// Final fixed block, opened.
+fn fixed_block() -> W {
+    let mut w = W::new();
+    w.bits(1, 1);
+    w.bits(1, 2);
+    w
+}
+
+/// Stored 32768 bytes, then a fixed block: length 258 at distance 32768.
+fn far_match(c: &mut Checks) {
+    let mut s = 7u32;
+    let mut data = Vec::with_capacity(32768 + 258);
+    for _ in 0..32768 {
+        data.push(random(&mut s) as u8);
+    }
+    let mut stream = vec![0x00u8, 0x00, 0x80, 0xff, 0x7f];
+    stream.extend_from_slice(&data);
+    let mut w = fixed_block();
+    w.code(0xc5, 8);
+    w.code(29, 5);
+    w.bits(8191, 13);
+    w.code(0, 7);
+    stream.extend_from_slice(&w.out);
+    for i in 0..258 {
+        let x = data[i];
+        data.push(x);
+    }
+    c.ok("distance 32768", gives(inflate(&stream, BIG), &data));
+}
+
+fn truncated(c: &mut Checks) {
+    let names = ["stored", "fixed", "dynamic", "multi"];
+    let streams = [hex(STORED), hex(FIXED), hex(DYNAMIC), hex(MULTI)];
+    for k in 0..4 {
+        let mut bad = 0;
+        for n in 0..streams[k].len() {
+            if code(inflate(&streams[k][..n], BIG)) != 1 {
+                bad += 1;
+            }
+        }
+        c.ok(&format!("truncated {}: {bad} prefixes not code 1", names[k]), bad == 0);
+    }
+}
+
+fn bad_blocks(c: &mut Checks) {
+    expect(c, "block type 3", &[0x07, 0, 0, 0], 1);
+    expect(c, "stored NLEN", &[0x01, 0x01, 0x00, 0x00, 0x00, b'a'], 1);
+    let mut w = fixed_block();
+    w.code(0x30 + 97, 8);
+    w.code(1, 7); // length 3
+    w.code(1, 5); // distance 2
+    w.code(0, 7);
+    expect(c, "distance before start", &w.out, 1);
+    let mut w = fixed_block();
+    w.code(1, 7);
+    w.code(0, 5);
+    w.code(0, 7);
+    expect(c, "match on empty output", &w.out, 1);
+    let mut w = fixed_block();
+    w.code(0xc6, 8);
+    w.code(0, 7);
+    expect(c, "length symbol 286", &w.out, 1);
+    let mut w = fixed_block();
+    w.code(0x30 + 97, 8);
+    w.code(1, 7);
+    w.code(30, 5);
+    w.code(0, 7);
+    expect(c, "distance symbol 30", &w.out, 1);
+}
+
+/// HLIT, HDIST, HCLEN fields of a final dynamic block.
+fn dynamic_head(hlit: u32, hdist: u32, hclen: u32) -> W {
+    let mut w = W::new();
+    w.bits(1, 1);
+    w.bits(2, 2);
+    w.bits(hlit, 5);
+    w.bits(hdist, 5);
+    w.bits(hclen, 4);
+    w
+}
+
+/// Dynamic block header for these lengths; code length code = 4 bits for each of 0..=15.
+fn dynamic(lit: &[u8], dist: &[u8]) -> W {
+    let mut w = dynamic_head(lit.len() as u32 - 257, dist.len() as u32 - 1, 15);
+    for i in 0..19 {
+        w.bits(if i < 3 { 0 } else { 4 }, 3);
+    }
+    for &l in lit {
+        w.code(l as u32, 4);
+    }
+    for &l in dist {
+        w.code(l as u32, 4);
+    }
+    w
+}
+
+fn literal_lengths(set: &[(usize, u8)]) -> Vec<u8> {
+    let mut lens = vec![0u8; 257];
+    for &(s, l) in set {
+        lens[s] = l;
+    }
+    lens
+}
+
+fn header_counts(c: &mut Checks) {
+    for &(name, hlit, hdist) in &[("HLIT 287", 30, 0), ("HLIT 288", 31, 0), ("HDIST 31", 0, 30)] {
+        let mut w = dynamic_head(hlit, hdist, 0);
+        w.bits(0, 32);
+        expect(c, name, &w.out, 1);
+    }
+}
+
+fn code_length_code(c: &mut Checks) {
+    let mut w = dynamic_head(0, 0, 0);
+    for _ in 0..4 {
+        w.bits(1, 3);
+    }
+    w.bits(0, 32);
+    expect(c, "oversubscribed length code", &w.out, 1);
+    let mut w = dynamic_head(0, 0, 0);
+    w.bits(2, 3);
+    w.bits(2, 3);
+    w.bits(0, 6);
+    w.bits(0, 32);
+    expect(c, "incomplete length code", &w.out, 1);
+    let mut w = dynamic_head(0, 0, 0);
+    w.bits(1, 3); // symbol 16
+    w.bits(0, 6);
+    w.bits(1, 3); // symbol 0
+    w.code(1, 1);
+    w.bits(0, 32);
+    expect(c, "repeat without a length", &w.out, 1);
+}
+
+fn bad_codes(c: &mut Checks) {
+    header_counts(c);
+    code_length_code(c);
+    let good = literal_lengths(&[(97, 1), (256, 1)]);
+    let mut w = dynamic(&good, &[1]);
+    w.code(0, 1);
+    w.code(1, 1);
+    c.ok("single distance code", gives(inflate(&w.out, BIG), b"a"));
+    let cases = [
+        ("oversubscribed literals", literal_lengths(&[(97, 1), (98, 1), (256, 1)]), vec![1u8]),
+        ("incomplete literals", literal_lengths(&[(97, 2), (256, 2)]), vec![1u8]),
+        ("oversubscribed distances", good.clone(), vec![1u8, 1, 1]),
+        ("incomplete distances", good.clone(), vec![2u8, 2]),
+        ("no end of block code", literal_lengths(&[(97, 1), (98, 1)]), vec![1u8]),
+    ];
+    for k in 0..cases.len() {
+        let mut w = dynamic(&cases[k].1, &cases[k].2);
+        w.bits(0xffff_ffff, 32);
+        expect(c, cases[k].0, &w.out, 1);
+    }
+    long_codes(c);
+}
+
+/// Literals 0..=14 and end of block with code lengths 1..=15, 15.
+fn long_codes(c: &mut Checks) {
+    let mut lens = literal_lengths(&[(256, 15)]);
+    for i in 0..15 {
+        lens[i] = i as u8 + 1;
+    }
+    let mut w = dynamic(&lens, &[0]);
+    let mut want = Vec::new();
+    for i in 0..14u32 {
+        w.code((2u32 << i) - 2, i + 1);
+        want.push(i as u8);
+    }
+    w.code(0x7ffe, 15);
+    want.push(14);
+    w.code(0x7fff, 15);
+    c.ok("15 bit codes", gives(inflate(&w.out, BIG), &want));
+}
+
+fn limits(c: &mut Checks) {
+    let names = ["stored", "fixed", "dynamic", "multi", "dist1"];
+    let streams = [hex(STORED), hex(FIXED), hex(DYNAMIC), hex(MULTI), hex(DIST1)];
+    let sizes = [20usize, 20, 300, 140, 1000];
+    for k in 0..5 {
+        c.ok(&format!("max=len {}", names[k]), code(inflate(&streams[k], sizes[k])) == 0);
+        c.ok(&format!("max=len-1 {}", names[k]), code(inflate(&streams[k], sizes[k] - 1)) == 3);
+        c.ok(&format!("max=0 {}", names[k]), code(inflate(&streams[k], 0)) == 3);
+    }
+    c.ok("max=0 empty stream", code(inflate(&[0x03, 0x00], 0)) == 0);
+    let z = zlib_pack(HELLO);
+    c.ok("zlib max=len", gives(zlib_unpack(&z, HELLO.len()), HELLO));
+    c.ok("zlib max=len-1", code(zlib_unpack(&z, HELLO.len() - 1)) == 3);
+}
+
+fn zlib_code(c: &mut Checks, name: &str, b: &[u8], want: i32) {
+    let got = code(zlib_unpack(b, BIG));
+    c.ok(&format!("zlib {name}: code {got}, want {want}"), got == want);
+}
+
+fn zlib_frame(c: &mut Checks) {
+    let mut good = vec![0x78u8, 0x9c];
+    good.extend_from_slice(&hex(DYNAMIC));
+    good.extend_from_slice(&adler32(&skewed_text(300)).to_be_bytes());
+    c.ok("zlib fixture", gives(zlib_unpack(&good, BIG), &skewed_text(300)));
+    let mut bad = 0;
+    for n in 0..good.len() {
+        if code(zlib_unpack(&good[..n], BIG)) != 1 {
+            bad += 1;
+        }
+    }
+    c.ok(&format!("zlib truncated: {bad} prefixes not code 1"), bad == 0);
+    let mut b = good.clone();
+    b.push(0x55);
+    zlib_code(c, "trailing byte", &b, 0);
+    let last = good.len() - 1;
+    let mut b = good.clone();
+    b[last] ^= 1;
+    zlib_code(c, "wrong adler", &b, 2);
+    // header pairs: check bits, method, window, FDICT
+    for &(name, cmf, flg) in &[("bad check", 0x78u8, 0x9du8), ("method 7", 0x77, 0x09), ("window 8", 0x88, 0x1c), ("FDICT", 0x78, 0xbb)]
+    {
+        let mut b = good.clone();
+        b[0] = cmf;
+        b[1] = flg;
+        zlib_code(c, name, &b, 1);
+    }
+}
+
+fn zeros(n: usize) -> Vec<u8> {
+    vec![0u8; n]
+}
+
+fn noise(n: usize) -> Vec<u8> {
+    let mut s = 0x1234_5678u32;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push((random(&mut s) >> 11) as u8);
+    }
+    out
+}
+
+fn words(n: usize) -> Vec<u8> {
+    let list = ["the ", "node ", "graph ", "audio ", "visual ", "shader ", "of ", "a ", "signal ", "output.\n"];
+    let mut s = 99u32;
+    let mut out = Vec::with_capacity(n + 8);
+    while out.len() < n {
+        out.extend_from_slice(list[(random(&mut s) % 10) as usize].as_bytes());
+    }
+    out.truncate(n);
+    out
+}
+
+fn two_symbols(n: usize) -> Vec<u8> {
+    let mut s = 5u32;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(if random(&mut s) % 16 == 0 { b'b' } else { b'a' });
+    }
+    out
+}
+
+/// Shuffled runs of 20 byte values with Fibonacci counts.
+fn fibonacci(n: usize) -> Vec<u8> {
+    let mut pool = Vec::new();
+    let mut a = 1usize;
+    let mut b = 1usize;
+    for v in 0..20u8 {
+        for _ in 0..a {
+            pool.push(v * 11);
+        }
+        let next = a + b;
+        a = b;
+        b = next;
+    }
+    let mut s = 3u32;
+    let mut out = Vec::with_capacity(n + pool.len());
+    while out.len() < n {
+        for i in (1..pool.len()).rev() {
+            let j = random(&mut s) as usize % (i + 1);
+            pool.swap(i, j);
+        }
+        out.extend_from_slice(&pool);
+    }
+    out.truncate(n);
+    out
+}
+
+/// Flat noise over 240 values plus 8 values with Fibonacci counts: the optimal tree is deeper than 15.
+fn deep_tree(n: usize) -> Vec<u8> {
+    let mut s = 21u32;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push((random(&mut s) % 240) as u8);
+    }
+    let counts = [1usize, 2, 3, 5, 8, 13, 21, 34];
+    let mut at = 0;
+    for v in 0..8 {
+        for _ in 0..counts[v] {
+            out[at] = 240 + v as u8;
+            at += 331;
+        }
+    }
+    out
+}
+
+fn roundtrip(c: &mut Checks, kind: &str, data: &[u8]) {
+    let n = data.len();
+    let packed = deflate(data);
+    c.ok(&format!("roundtrip {kind} {n}"), gives(inflate(&packed, n), data));
+    if kind == "noise" {
+        c.ok(&format!("noise {n} grew to {}", packed.len()), packed.len() <= n + n / 1000 + 64);
+    }
+    if kind == "zeros" && n >= 32767 {
+        c.ok(&format!("zeros {n} packed to {}", packed.len()), packed.len() < n / 100);
+    }
+}
+
+fn roundtrips(c: &mut Checks) {
+    let deep = deep_tree(30000);
+    roundtrip(c, "deep tree", &deep);
+    c.ok("deep tree uses a dynamic block", deflate(&deep).len() < deep.len());
+    let sizes = [0usize, 1, 2, 3, 4, 258, 259, 32767, 32768, 32769, 65535, 65536, 200000];
+    for &n in &sizes {
+        roundtrip(c, "zeros", &zeros(n));
+        roundtrip(c, "noise", &noise(n));
+        roundtrip(c, "words", &words(n));
+        roundtrip(c, "two symbols", &two_symbols(n));
+        roundtrip(c, "fibonacci", &fibonacci(n));
+        let z = zlib_pack(&words(n));
+        c.ok(&format!("zlib roundtrip {n}"), gives(zlib_unpack(&z, n), &words(n)));
+    }
+}
+
+/// Random byte changes and cuts: any result, no panic.
+fn mutate(c: &mut Checks, name: &str, stream: &[u8], wrapped: bool, rounds: u32, seed: u32) {
+    let mut s = seed;
+    let mut odd = 0;
+    for _ in 0..rounds {
+        let mut b = stream.to_vec();
+        let flips = 1 + random(&mut s) % 4;
+        for _ in 0..flips {
+            let at = random(&mut s) as usize % b.len();
+            // half of the changes go to the block header
+            let at = if random(&mut s) % 2 == 0 { at % 40.min(b.len()) } else { at };
+            b[at] ^= (1 + random(&mut s) % 255) as u8;
+        }
+        if random(&mut s) % 4 == 0 {
+            let keep = random(&mut s) as usize % b.len();
+            b.truncate(keep);
+        }
+        let r = if wrapped { zlib_unpack(&b, 4096) } else { inflate(&b, 4096) };
+        let got = code(r);
+        if got < 0 || got > 3 {
+            odd += 1;
+        }
+    }
+    c.ok(&format!("mutated {name}: {odd} unknown codes"), odd == 0);
+}
+
+fn mutations(c: &mut Checks) {
+    mutate(c, "fixture", &hex(MULTI), false, 2000, 11);
+    mutate(c, "dynamic", &deflate(&words(2000)), false, 2000, 12);
+    mutate(c, "zlib", &zlib_pack(&fibonacci(1500)), true, 2000, 13);
+}
