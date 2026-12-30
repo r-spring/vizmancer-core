@@ -28,6 +28,11 @@ midi|messages, running status|MIDI 1.0 Detailed Specification (MIDI Manufacturer
 midi|file read/write, tempo map|Standard MIDI Files 1.0 (RP-001)|chunks, track events, meta events
 midi|sequencer ioctls, event records, limits|Linux UAPI headers|sound/asequencer.h
 midi|SysEx event flags, constants cross-check|alsa-lib 1.2.11 public headers|seq_event.h, seq.h, seqmid.h
+png|chunks, filters, Adam7, sample scaling, tRNS/PLTE rules, CRC-32|W3C PNG 3rd ed|https://www.w3.org/TR/png-3/ s5 s7-s13 annex D
+png|zlib frame, Adler-32|RFC 1950|https://www.rfc-editor.org/rfc/rfc1950
+png|deflate format, canonical codes, hashed chains, lazy matching|RFC 1951|https://www.rfc-editor.org/rfc/rfc1951 s3 s4
+png|two-queue Huffman build, code length limit by halving frequencies, 10-bit decode table, block cost choice|own design|png/src/all/huffman.rt deflate.rt
+png|test fixtures|own scratch generator from PNG3 + zlib module of Python; pixels compared with Pillow|png/tests/common/fixtures.rt
 build|proving steps, std options|rattle 3237c1496|rattle/bazel/{rules,proofs,logic}.bzl, library/*/BUILD.bazel
 build|call table, logic hashes|rattle 3237c1496|rattle/bootstrap/steps.sh, bazel/hash_library.sh
 build|cache deletion|rattle 3237c1496|rattle/docs/THREAT_MODEL.md "Stale AnTT caches"

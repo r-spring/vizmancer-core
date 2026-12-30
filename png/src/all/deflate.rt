@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! src: RFC1951 s3 format, s4 hashed chains + lazy matching; block choice = cheapest of stored|fixed|dynamic
+
+use crate::all::huffman::{codes, lengths};
+use crate::all::tables::{
+    CODE_ORDER, DIST_BASE, DIST_EXTRA, END, LEN_BASE, LEN_EXTRA, MAX_MATCH, MIN_MATCH, WINDOW, fixed_distance_lengths,
+    fixed_literal_lengths,
+};
+
+const HASH_BITS: u32 = 15;
+const MAX_CHAIN: usize = 64;
+/// A match this long is taken with no look at the next position.
+const LONG_ENOUGH: usize = 64;
+const BLOCK_TOKENS: usize = 32768;
+const STORED_MAX: usize = 65535;
+
+struct Writer {
+    out: Vec<u8>,
+    acc: u64,
+    n: u32,
+}
+
+impl Writer {
+    /// `v` < 2^k, k <= 16
+    fn put(&mut self, v: usize, k: u32) {
+        self.acc |= (v as u64) << self.n;
+        self.n += k;
+        while self.n >= 8 {
+            self.out.push(self.acc as u8);
+            self.acc >>= 8;
+            self.n -= 8;
+        }
+    }
+
+    fn align(&mut self) {
+        if self.n > 0 {
+            self.put(0, 8 - self.n);
+        }
+    }
+}
+
+/// A literal has len 0 and its byte in `dist`.
+#[derive(Clone, Copy)]
+struct Token {
+    len: u16,
+    dist: u16,
+}
+
+struct Finder<'a> {
+    b: &'a [u8],
+    /// Newest position+1 by hash; 0 = none.
+    head: Vec<usize>,
+    /// Next older position+1 of the same hash, by position % WINDOW.
+    older: Vec<usize>,
+}
+
+impl Finder<'_> {
+    fn hash(&self, i: usize) -> usize {
+        let v = self.b[i] as u32 | (self.b[i + 1] as u32) << 8 | (self.b[i + 2] as u32) << 16;
+        (v.wrapping_mul(0x9e37_79b1) >> (32 - HASH_BITS)) as usize
+    }
+
+    fn insert(&mut self, i: usize) {
+        if self.b.len() - i >= MIN_MATCH {
+            let h = self.hash(i);
+            self.older[i % WINDOW] = self.head[h];
+            self.head[h] = i + 1;
+        }
+    }
+
+    /// Longest match at `i` as (length, distance), or (0, 0). `i` must not be inserted yet.
+    fn find(&self, i: usize) -> (usize, usize) {
+        let room = (self.b.len() - i).min(MAX_MATCH);
+        if room < MIN_MATCH {
+            return (0, 0);
+        }
+        let mut best = MIN_MATCH - 1;
+        let mut best_dist = 0;
+        let mut link = self.head[self.hash(i)];
+        for _ in 0..MAX_CHAIN {
+            if link == 0 || i - (link - 1) > WINDOW {
+                break;
+            }
+            let at = link - 1;
+            if self.b[at + best] == self.b[i + best] {
+                let mut n = 0;
+                while n < room && self.b[at + n] == self.b[i + n] {
+                    n += 1;
+                }
+                if n > best {
+                    best = n;
+                    best_dist = i - at;
+                    if n == room {
+                        break;
+                    }
+                }
+            }
+            let next = self.older[at % WINDOW];
+            // A slot that a newer position took over
+            if next >= link {
+                break;
+            }
+            link = next;
+        }
+        if best_dist == 0 { (0, 0) } else { (best, best_dist) }
+    }
+}
+
+/// Index into LEN_BASE. len 3..=258
+fn length_index(len: usize) -> usize {
+    if len == MAX_MATCH {
+        return 28;
+    }
+    let l = len - MIN_MATCH;
+    if l < 8 {
+        return l;
+    }
+    let k = l.ilog2() as usize;
+    4 * (k - 1) + ((l >> (k - 2)) & 3)
+}
+
+/// Index into DIST_BASE. dist 1..=32768
+fn distance_index(dist: usize) -> usize {
+    let d = dist - 1;
+    if d < 4 {
+        return d;
+    }
+    let k = d.ilog2() as usize;
+    2 * k + ((d >> (k - 1)) & 1)
+}
+
+pub fn deflate(b: &[u8]) -> Vec<u8> {
+    let mut w = Writer { out: Vec::new(), acc: 0, n: 0 };
+    let mut finder = Finder { b, head: vec![0usize; 1 << HASH_BITS], older: vec![0usize; WINDOW] };
+    let mut tokens: Vec<Token> = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    loop {
+        if i == b.len() || tokens.len() >= BLOCK_TOKENS {
+            let last = i == b.len();
+            block(&mut w, &b[start..i], &tokens, last);
+            if last {
+                w.align();
+                return w.out;
+            }
+            tokens.clear();
+            start = i;
+        }
+        let (mut len, mut dist) = finder.find(i);
+        finder.insert(i);
+        while len > 0 && len < LONG_ENOUGH {
+            let (next_len, next_dist) = finder.find(i + 1);
+            if next_len <= len {
+                break;
+            }
+            tokens.push(Token { len: 0, dist: b[i] as u16 });
+            i += 1;
+            finder.insert(i);
+            len = next_len;
+            dist = next_dist;
+        }
+        if len == 0 {
+            tokens.push(Token { len: 0, dist: b[i] as u16 });
+            i += 1;
+        } else {
+            tokens.push(Token { len: len as u16, dist: dist as u16 });
+            for k in i + 1..i + len {
+                finder.insert(k);
+            }
+            i += len;
+        }
+    }
+}
+
+/// Bits that symbols and their extra bits take.
+fn cost(freq: &[u32], lens: &[u8], extra: &[u8], extra_from: usize) -> usize {
+    let mut bits = 0;
+    for (i, &f) in freq.iter().enumerate() {
+        let more = if i >= extra_from { extra[i - extra_from] } else { 0 };
+        bits += f as usize * (lens[i] as usize + more as usize);
+    }
+    bits
+}
+
+fn block(w: &mut Writer, raw: &[u8], tokens: &[Token], last: bool) {
+    let mut lit_freq = vec![0u32; 286];
+    let mut dist_freq = vec![0u32; 30];
+    lit_freq[END] = 1;
+    for t in tokens {
+        if t.len == 0 {
+            lit_freq[t.dist as usize] += 1;
+        } else {
+            lit_freq[257 + length_index(t.len as usize)] += 1;
+            dist_freq[distance_index(t.dist as usize)] += 1;
+        }
+    }
+    let lit_lens = lengths(&lit_freq, 15);
+    let dist_lens = lengths(&dist_freq, 15);
+    let header = Header::new(&lit_lens, &dist_lens);
+    let fixed_lit = fixed_literal_lengths();
+    let fixed_dist = fixed_distance_lengths();
+    let dynamic_cost = header.cost()
+        + cost(&lit_freq, &lit_lens, &LEN_EXTRA, 257)
+        + cost(&dist_freq, &dist_lens, &DIST_EXTRA, 0);
+    let fixed_cost =
+        cost(&lit_freq, &fixed_lit, &LEN_EXTRA, 257) + cost(&dist_freq, &fixed_dist, &DIST_EXTRA, 0);
+    // Upper bound: 3 bits, up to 7 of padding, 32 of lengths for each piece
+    let stored_cost = raw.len() * 8 + (raw.len() / STORED_MAX + 1) * 42;
+    if stored_cost < dynamic_cost.min(fixed_cost) {
+        stored(w, raw, last);
+        return;
+    }
+    w.put(last as usize, 1);
+    if fixed_cost <= dynamic_cost {
+        w.put(1, 2);
+        write_tokens(w, tokens, &fixed_lit, &fixed_dist);
+    } else {
+        w.put(2, 2);
+        header.write(w);
+        write_tokens(w, tokens, &lit_lens, &dist_lens);
+    }
+}
+
+fn stored(w: &mut Writer, raw: &[u8], last: bool) {
+    let mut at = 0;
+    loop {
+        let len = (raw.len() - at).min(STORED_MAX);
+        let end = at + len;
+        w.put((last && end == raw.len()) as usize, 1);
+        w.put(0, 2);
+        w.align();
+        w.put(len, 16);
+        w.put(len ^ 0xffff, 16);
+        w.out.extend_from_slice(&raw[at..end]);
+        at = end;
+        if at == raw.len() {
+            return;
+        }
+    }
+}
+
+fn write_tokens(w: &mut Writer, tokens: &[Token], lit_lens: &[u8], dist_lens: &[u8]) {
+    let lit = codes(lit_lens);
+    let dist = codes(dist_lens);
+    for t in tokens {
+        if t.len == 0 {
+            let s = t.dist as usize;
+            w.put(lit[s] as usize, lit_lens[s] as u32);
+        } else {
+            let l = length_index(t.len as usize);
+            w.put(lit[257 + l] as usize, lit_lens[257 + l] as u32);
+            w.put(t.len as usize - LEN_BASE[l] as usize, LEN_EXTRA[l] as u32);
+            let d = distance_index(t.dist as usize);
+            w.put(dist[d] as usize, dist_lens[d] as u32);
+            w.put(t.dist as usize - DIST_BASE[d] as usize, DIST_EXTRA[d] as u32);
+        }
+    }
+    w.put(lit[END] as usize, lit_lens[END] as u32);
+}
+
+/// Extra bits of code length symbols 16, 17, 18.
+static REPEAT_EXTRA: [u8; 3] = [2, 3, 7];
+
+/// The code lengths of a dynamic block, run-length coded.
+struct Header {
+    literals: usize,
+    distances: usize,
+    /// (symbol, value of its extra bits)
+    runs: Vec<(u8, u8)>,
+    freq: Vec<u32>,
+    lens: Vec<u8>,
+    sent: usize,
+}
+
+/// Length without trailing zeros, at least `min`.
+fn trimmed(lens: &[u8], min: usize) -> usize {
+    let mut n = lens.len();
+    while n > min && lens[n - 1] == 0 {
+        n -= 1;
+    }
+    n
+}
+
+impl Header {
+    fn new(lit_lens: &[u8], dist_lens: &[u8]) -> Header {
+        let literals = trimmed(lit_lens, 257);
+        let distances = trimmed(dist_lens, 1);
+        let mut all = lit_lens[..literals].to_vec();
+        all.extend_from_slice(&dist_lens[..distances]);
+        let mut runs: Vec<(u8, u8)> = Vec::new();
+        let mut i = 0;
+        while i < all.len() {
+            let value = all[i];
+            let mut n = 1;
+            while i + n < all.len() && all[i + n] == value {
+                n += 1;
+            }
+            i += n;
+            if value != 0 {
+                runs.push((value, 0));
+                n -= 1;
+            }
+            while n >= 3 {
+                let (symbol, base, most) = if value != 0 {
+                    (16, 3, 6)
+                } else if n <= 10 {
+                    (17, 3, 10)
+                } else {
+                    (18, 11, 138)
+                };
+                let count = n.min(most);
+                runs.push((symbol, (count - base) as u8));
+                n -= count;
+            }
+            for _ in 0..n {
+                runs.push((value, 0));
+            }
+        }
+        let mut freq = vec![0u32; 19];
+        for &(symbol, _) in &runs {
+            freq[symbol as usize] += 1;
+        }
+        let lens = lengths(&freq, 7);
+        let mut sent = 19;
+        while sent > 4 && lens[CODE_ORDER[sent - 1] as usize] == 0 {
+            sent -= 1;
+        }
+        Header { literals, distances, runs, freq, lens, sent }
+    }
+
+    fn cost(&self) -> usize {
+        14 + 3 * self.sent + cost(&self.freq, &self.lens, &REPEAT_EXTRA, 16)
+    }
+
+    fn write(&self, w: &mut Writer) {
+        w.put(self.literals - 257, 5);
+        w.put(self.distances - 1, 5);
+        w.put(self.sent - 4, 4);
+        for i in 0..self.sent {
+            w.put(self.lens[CODE_ORDER[i] as usize] as usize, 3);
+        }
+        let code = codes(&self.lens);
+        for &(symbol, extra) in &self.runs {
+            let s = symbol as usize;
+            w.put(code[s] as usize, self.lens[s] as u32);
+            if s >= 16 {
+                w.put(extra as usize, REPEAT_EXTRA[s - 16] as u32);
+            }
+        }
+    }
+}
