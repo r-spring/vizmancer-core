@@ -1,0 +1,478 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Standard MIDI Files (RP-001).
+
+use crate::{Body, Division, Ev, Fail, Msg, Smf, Track};
+
+const MTHD: u32 = 0x4D54_6864;
+const MTRK: u32 = 0x4D54_726B;
+/// Largest variable-length quantity.
+const VLQ_MAX: u64 = 0x0FFF_FFFF;
+const END_OF_TRACK: u8 = 0x2F;
+const SET_TEMPO: u8 = 0x51;
+/// Microseconds per quarter note until a tempo event.
+const DEFAULT_TEMPO: u32 = 500_000;
+
+fn fail(code: i32, msg: &str) -> Fail {
+    Fail { code: code, msg: String::from(msg) }
+}
+
+fn byte(b: &[u8], pos: &mut usize) -> Result<u8, Fail> {
+    match b.get(*pos) {
+        Some(x) => {
+            let v: u8 = *x;
+            *pos += 1;
+            Ok(v)
+        }
+        None => Err(fail(crate::E_TRUNCATED, "file ends early")),
+    }
+}
+
+fn take<'a>(b: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8], Fail> {
+    let end = match (*pos).checked_add(n) {
+        Some(e) => e,
+        None => return Err(fail(crate::E_TRUNCATED, "length past end of file")),
+    };
+    match b.get(*pos..end) {
+        Some(s) => {
+            *pos = end;
+            Ok(s)
+        }
+        None => Err(fail(crate::E_TRUNCATED, "length past end of file")),
+    }
+}
+
+/// Big-endian number of `n` bytes, `n` at most 4.
+fn number(b: &[u8], pos: &mut usize, n: usize) -> Result<u32, Fail> {
+    let mut v: u32 = 0;
+    for _i in 0..n {
+        let x = byte(b, pos)?;
+        v = (v << 8) | (x as u32);
+    }
+    Ok(v)
+}
+
+fn vlq(b: &[u8], pos: &mut usize) -> Result<u32, Fail> {
+    let mut v: u32 = 0;
+    for _i in 0..4 {
+        let x = byte(b, pos)?;
+        v = (v << 7) | ((x & 0x7F) as u32);
+        if x < 0x80 {
+            return Ok(v);
+        }
+    }
+    Err(fail(crate::E_FORMAT, "variable-length number over 4 bytes"))
+}
+
+fn copy(b: &[u8]) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    for x in b.iter() {
+        v.push(*x);
+    }
+    v
+}
+
+/// A length followed by that many bytes.
+fn counted<'a>(b: &'a [u8], pos: &mut usize) -> Result<&'a [u8], Fail> {
+    let n = vlq(b, pos)?;
+    take(b, pos, n as usize)
+}
+
+/// F0 data that holds one whole SysEx: payload below 0x80, then F7.
+fn whole_sysex(data: &[u8]) -> Option<Vec<u8>> {
+    let n = data.len();
+    if n == 0 {
+        return None;
+    }
+    let mut payload: Vec<u8> = Vec::new();
+    for i in 0..n {
+        let x: u8 = match data.get(i) {
+            Some(x) => *x,
+            None => return None,
+        };
+        if i + 1 == n {
+            if x != 0xF7 {
+                return None;
+            }
+        } else if x >= 0x80 {
+            return None;
+        } else {
+            payload.push(x);
+        }
+    }
+    Some(payload)
+}
+
+fn data_byte(b: &[u8], pos: &mut usize) -> Result<u8, Fail> {
+    let x = byte(b, pos)?;
+    if x >= 0x80 {
+        return Err(fail(crate::E_FORMAT, "status byte inside a message"));
+    }
+    Ok(x)
+}
+
+/// The body of one MTrk chunk.
+fn read_track(b: &[u8]) -> Result<Track, Fail> {
+    let mut pos: usize = 0;
+    let mut tick: u64 = 0;
+    // Running status; 0 when there is none.
+    let mut running: u8 = 0;
+    let mut events: Vec<Ev> = Vec::new();
+    loop {
+        if pos >= b.len() {
+            return Err(fail(crate::E_FORMAT, "track without end-of-track"));
+        }
+        let delta = vlq(b, &mut pos)?;
+        tick = match tick.checked_add(delta as u64) {
+            Some(t) => t,
+            None => return Err(fail(crate::E_LIMIT, "tick overflow")),
+        };
+        let first = byte(b, &mut pos)?;
+        let status: u8 = if first >= 0x80 {
+            first
+        } else {
+            if running == 0 {
+                return Err(fail(crate::E_FORMAT, "data byte without status"));
+            }
+            // `first` is data: read it again.
+            pos -= 1;
+            running
+        };
+        let body: Body;
+        if status == 0xFF {
+            running = 0;
+            let kind = data_byte(b, &mut pos)?;
+            let data = counted(b, &mut pos)?;
+            if kind == END_OF_TRACK {
+                return Ok(Track { events: events, end: tick });
+            }
+            body = Body::Meta { kind: kind, data: copy(data) };
+        } else if status == 0xF0 || status == 0xF7 {
+            running = 0;
+            let data = counted(b, &mut pos)?;
+            let sysex: Option<Vec<u8>> = if status == 0xF0 { whole_sysex(data) } else { None };
+            body = match sysex {
+                Some(payload) => Body::Midi(Msg::SysEx(payload)),
+                None => Body::Raw { status: status, data: copy(data) },
+            };
+        } else if status < 0xF0 {
+            running = status;
+            let n = crate::data_len(status);
+            let mut bytes: Vec<u8> = Vec::new();
+            bytes.push(status);
+            for _i in 0..n {
+                let x = data_byte(b, &mut pos)?;
+                bytes.push(x);
+            }
+            body = Body::Midi(crate::decode(&bytes)?);
+        } else {
+            return Err(fail(crate::E_FORMAT, "system message in a track"));
+        }
+        events.push(Ev { tick: tick, body: body });
+    }
+}
+
+fn smpte_fps_ok(fps: u8) -> bool {
+    fps == 24 || fps == 25 || fps == 29 || fps == 30
+}
+
+fn read_division(d: u32) -> Result<Division, Fail> {
+    if d < 0x8000 {
+        if d == 0 {
+            return Err(fail(crate::E_FORMAT, "zero ticks per quarter note"));
+        }
+        return Ok(Division::Ppq(d as u16));
+    }
+    // The high byte is the frame rate, negated.
+    let fps = (256 - ((d >> 8) & 0xFF)) as u8;
+    let tpf = (d & 0xFF) as u8;
+    if !smpte_fps_ok(fps) || tpf == 0 {
+        return Err(fail(crate::E_FORMAT, "bad SMPTE division"));
+    }
+    Ok(Division::Smpte { fps: fps, tpf: tpf })
+}
+
+pub fn read(b: &[u8]) -> Result<Smf, Fail> {
+    let mut pos: usize = 0;
+    if number(b, &mut pos, 4)? != MTHD {
+        return Err(fail(crate::E_FORMAT, "not a MIDI file"));
+    }
+    let header_len = number(b, &mut pos, 4)?;
+    if header_len < 6 {
+        return Err(fail(crate::E_FORMAT, "header too short"));
+    }
+    let header = take(b, &mut pos, header_len as usize)?;
+    let mut at: usize = 0;
+    let format = number(header, &mut at, 2)?;
+    let count = number(header, &mut at, 2)?;
+    let division = read_division(number(header, &mut at, 2)?)?;
+    if format > 2 {
+        return Err(fail(crate::E_FORMAT, "unknown file format"));
+    }
+    if format == 0 && count != 1 {
+        return Err(fail(crate::E_FORMAT, "format 0 needs one track"));
+    }
+    let mut tracks: Vec<Track> = Vec::new();
+    while tracks.len() < count as usize {
+        let id = number(b, &mut pos, 4)?;
+        let len = number(b, &mut pos, 4)?;
+        let chunk = take(b, &mut pos, len as usize)?;
+        if id == MTRK {
+            tracks.push(read_track(chunk)?);
+        }
+    }
+    Ok(Smf { format: format as u16, division: division, tracks: tracks })
+}
+
+/// Big-endian, the low `n` bytes of `v`, `n` at most 4.
+fn put_number(out: &mut Vec<u8>, v: u32, n: u32) {
+    let mut left: u32 = n;
+    while left > 0 {
+        left -= 1;
+        out.push((v >> (8 * left)) as u8);
+    }
+}
+
+fn put_vlq(out: &mut Vec<u8>, v: u64) -> Result<(), Fail> {
+    if v > VLQ_MAX {
+        return Err(fail(crate::E_LIMIT, "number too large for the file"));
+    }
+    if v >= 0x20_0000 {
+        out.push(((v >> 21) & 0x7F) as u8 | 0x80);
+    }
+    if v >= 0x4000 {
+        out.push(((v >> 14) & 0x7F) as u8 | 0x80);
+    }
+    if v >= 0x80 {
+        out.push(((v >> 7) & 0x7F) as u8 | 0x80);
+    }
+    out.push((v & 0x7F) as u8);
+    Ok(())
+}
+
+fn put_all(out: &mut Vec<u8>, b: &[u8]) {
+    for x in b.iter() {
+        out.push(*x);
+    }
+}
+
+fn put_body(out: &mut Vec<u8>, body: &Body) -> Result<(), Fail> {
+    match body {
+        Body::Midi(m) => match m {
+            Msg::SysEx(payload) => {
+                for x in payload.iter() {
+                    if *x >= 0x80 {
+                        return Err(fail(crate::E_RANGE, "SysEx byte over 127"));
+                    }
+                }
+                out.push(0xF0);
+                put_vlq(out, (payload.len() as u64).saturating_add(1))?;
+                put_all(out, payload);
+                out.push(0xF7);
+            }
+            _ => {
+                let mut bytes: Vec<u8> = Vec::new();
+                crate::encode(m, &mut bytes)?;
+                let channel = match bytes.get(0) {
+                    Some(s) => *s >= 0x80 && *s < 0xF0,
+                    None => false,
+                };
+                if !channel {
+                    return Err(fail(crate::E_RANGE, "system message can't be a file event"));
+                }
+                put_all(out, &bytes);
+            }
+        },
+        Body::Meta { kind, data } => {
+            if *kind >= 0x80 || *kind == END_OF_TRACK {
+                return Err(fail(crate::E_RANGE, "bad meta kind"));
+            }
+            out.push(0xFF);
+            out.push(*kind);
+            put_vlq(out, data.len() as u64)?;
+            put_all(out, data);
+        }
+        Body::Raw { status, data } => {
+            if *status != 0xF0 && *status != 0xF7 {
+                return Err(fail(crate::E_RANGE, "raw status must be F0 or F7"));
+            }
+            out.push(*status);
+            put_vlq(out, data.len() as u64)?;
+            put_all(out, data);
+        }
+    }
+    Ok(())
+}
+
+fn write_track(t: &Track) -> Result<Vec<u8>, Fail> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut last: u64 = 0;
+    for ev in t.events.iter() {
+        if ev.tick < last {
+            return Err(fail(crate::E_RANGE, "events out of order"));
+        }
+        put_vlq(&mut out, ev.tick - last)?;
+        last = ev.tick;
+        put_body(&mut out, &ev.body)?;
+    }
+    if t.end < last {
+        return Err(fail(crate::E_RANGE, "track ends before its last event"));
+    }
+    put_vlq(&mut out, t.end - last)?;
+    out.push(0xFF);
+    out.push(END_OF_TRACK);
+    out.push(0);
+    Ok(out)
+}
+
+fn division_word(d: Division) -> Result<u32, Fail> {
+    match d {
+        Division::Ppq(ppq) => {
+            if ppq == 0 || ppq > 0x7FFF {
+                return Err(fail(crate::E_RANGE, "ticks per quarter note out of range"));
+            }
+            Ok(ppq as u32)
+        }
+        Division::Smpte { fps, tpf } => {
+            if !smpte_fps_ok(fps) || tpf == 0 {
+                return Err(fail(crate::E_RANGE, "bad SMPTE division"));
+            }
+            Ok(((256 - (fps as u32)) << 8) | (tpf as u32))
+        }
+    }
+}
+
+pub fn write(s: &Smf) -> Result<Vec<u8>, Fail> {
+    if s.format > 2 {
+        return Err(fail(crate::E_RANGE, "unknown file format"));
+    }
+    let count = s.tracks.len();
+    if s.format == 0 && count != 1 {
+        return Err(fail(crate::E_RANGE, "format 0 needs one track"));
+    }
+    if count > 0xFFFF {
+        return Err(fail(crate::E_LIMIT, "too many tracks"));
+    }
+    let division = division_word(s.division)?;
+    let mut out: Vec<u8> = Vec::new();
+    put_number(&mut out, MTHD, 4);
+    put_number(&mut out, 6, 4);
+    put_number(&mut out, s.format as u32, 2);
+    put_number(&mut out, count as u32, 2);
+    put_number(&mut out, division, 2);
+    for t in s.tracks.iter() {
+        let body = write_track(t)?;
+        if body.len() as u64 > 0xFFFF_FFFF {
+            return Err(fail(crate::E_LIMIT, "track too long"));
+        }
+        put_number(&mut out, MTRK, 4);
+        put_number(&mut out, body.len() as u32, 4);
+        put_all(&mut out, &body);
+    }
+    Ok(out)
+}
+
+/// The tempo that a set-tempo event's data names.
+fn tempo_of(data: &[u8]) -> Option<u32> {
+    if data.len() != 3 {
+        return None;
+    }
+    let mut v: u32 = 0;
+    for x in data.iter() {
+        v = (v << 8) | (*x as u32);
+    }
+    Some(v)
+}
+
+fn micros(v: u128) -> Result<u64, Fail> {
+    if v > u64::MAX as u128 {
+        return Err(fail(crate::E_LIMIT, "time overflow"));
+    }
+    Ok(v as u64)
+}
+
+pub fn timeline(s: &Smf, track: usize) -> Result<Vec<(u64, Msg)>, Fail> {
+    // Time of tick t is, for SMPTE, t * mul / div.
+    let mut mul: u128 = 0;
+    let div: u128;
+    let metrical: bool;
+    match s.division {
+        Division::Ppq(ppq) => {
+            if ppq == 0 {
+                return Err(fail(crate::E_RANGE, "zero ticks per quarter note"));
+            }
+            metrical = true;
+            div = ppq as u128;
+        }
+        Division::Smpte { fps, tpf } => {
+            if !smpte_fps_ok(fps) || tpf == 0 {
+                return Err(fail(crate::E_RANGE, "bad SMPTE division"));
+            }
+            metrical = false;
+            if fps == 29 {
+                mul = 1_001_000_000;
+                div = 30_000 * (tpf as u128);
+            } else {
+                mul = 1_000_000;
+                div = (fps as u128) * (tpf as u128);
+            }
+        }
+    }
+    let mut first: usize = 0;
+    let mut past: usize = s.tracks.len();
+    if s.format == 2 {
+        if track >= s.tracks.len() {
+            return Err(fail(crate::E_RANGE, "no such track"));
+        }
+        first = track;
+        past = track + 1;
+    }
+    // (tick, track, event): unique, so sorting gives play order.
+    let mut order: Vec<(u64, usize, usize)> = Vec::new();
+    for t in first..past {
+        if let Some(tr) = s.tracks.get(t) {
+            let mut i: usize = 0;
+            for ev in tr.events.iter() {
+                order.push((ev.tick, t, i));
+                i += 1;
+            }
+        }
+    }
+    order.sort();
+    let mut out: Vec<(u64, Msg)> = Vec::new();
+    let mut tempo: u32 = DEFAULT_TEMPO;
+    let mut last: u64 = 0;
+    // Metrical time so far, in microseconds times `div`. Below 2^96.
+    let mut sum: u128 = 0;
+    for key in order.iter() {
+        let tick: u64 = key.0;
+        let tr = match s.tracks.get(key.1) {
+            Some(tr) => tr,
+            None => continue,
+        };
+        let ev = match tr.events.get(key.2) {
+            Some(ev) => ev,
+            None => continue,
+        };
+        if metrical {
+            sum += ((tick - last) as u128) * (tempo as u128);
+            last = tick;
+        }
+        match &ev.body {
+            Body::Midi(m) => {
+                let scaled: u128 = if metrical { sum } else { (tick as u128) * mul };
+                let time = micros(scaled / div)?;
+                out.push((time, m.clone()));
+            }
+            Body::Meta { kind, data } => {
+                if *kind == SET_TEMPO {
+                    if let Some(t) = tempo_of(data) {
+                        tempo = t;
+                    }
+                }
+            }
+            Body::Raw { status: _, data: _ } => {}
+        }
+    }
+    Ok(out)
+}

@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Breaks the corpus's programs at random, always in the same way. The compiler has to refuse each result with a
+//! place inside the source, or give a module that `common/spv.rt` accepts. A panic ends the test.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod common {
+    pub mod corpus;
+    pub mod spv;
+}
+
+use common::{corpus, spv};
+use shade::compile;
+
+const TURNS: usize = 4000;
+
+/// Marsaglia's xorshift generator with shifts 13, 17 and 5.
+fn next(state: &mut u32) -> usize {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    x as usize
+}
+
+fn pieces() -> Vec<String> {
+    let text = "( ) { } [ ] , : ; . .. = += -> == < - not and if else for in while break return out fn let var \
+                f1 f2 f4 i1 b1 1 0.5 99999999999 1e99 true uv.xy .r time a c src(uv) texel(src,0,0) # é";
+    let mut list = Vec::new();
+    for word in text.split(' ') {
+        list.push(format!(" {} ", word));
+    }
+    list.push("\n".to_string());
+    list
+}
+
+/// One change to the text: a cut, a new piece or a piece of the text once more. Works on characters.
+fn change(text: &str, words: &[String], state: &mut u32) -> String {
+    let mut chars: Vec<char> = Vec::new();
+    for c in text.chars() {
+        chars.push(c);
+    }
+    let n = chars.len();
+    let at = next(state) % (n + 1);
+    let len = next(state) % 12;
+    let what = next(state) % 3;
+    let from = next(state) % (n + 1);
+    let mut result = String::new();
+    for i in 0..n + 1 {
+        if i == at && what == 1 {
+            result.push_str(words[next(state) % words.len()].as_str());
+        }
+        if i == at && what == 2 {
+            for k in from..from + len {
+                if k < n {
+                    result.push(chars[k]);
+                }
+            }
+        }
+        if i < n && !(what == 0 && i >= at && i < at + len) {
+            result.push(chars[i]);
+        }
+    }
+    result
+}
+
+fn problem(src: &str) -> Option<String> {
+    match compile(src) {
+        Ok(m) => match spv::check(&m.fs) {
+            Ok(_) => None,
+            Err(e) => Some(e),
+        },
+        Err(d) => {
+            let lines = src.split('\n').count() as u32;
+            if d.line == 0 || d.col == 0 || d.line > lines || d.msg.is_empty() || d.msg.contains("compiler error") {
+                return Some(format!("bad message {}:{}: {}", d.line, d.col, d.msg));
+            }
+            None
+        }
+    }
+}
+
+fn main() -> u8 {
+    let sources = corpus::good();
+    let words = pieces();
+    let mut state: u32 = 0x9e37_79b9;
+    let mut accepted = 0;
+    for i in 0..TURNS {
+        let mut text = sources[i % sources.len()].1.clone();
+        for _ in 0..1 + next(&mut state) % 3 {
+            text = change(text.as_str(), &words, &mut state);
+        }
+        if let Some(p) = problem(text.as_str()) {
+            println!("FAIL {}\n{}", p, text);
+            return 1;
+        }
+        if compile(text.as_str()).is_ok() {
+            accepted += 1;
+        }
+    }
+    println!("mutate: ok, {} of {} still compile", accepted, TURNS);
+    0
+}
