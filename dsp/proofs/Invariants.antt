@@ -1,0 +1,22 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.dsp.crate.given use biquad-impl-Biquad-process-given, window-apply_window-given, window-window-given
+from Prim.Native.Nat use ℕ, ◌≤◌
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub window-window {𝓁} : window-window-given {𝓁, _}
+window-window = record {
+  loop-i = λ now. (length now.out ≡ now.i) × (now.i ≤ now.n);
+}
+
+abbrev pub window-apply_window {𝓁} : window-apply_window-given {𝓁, _}
+window-apply_window = record {
+  loop-i = λ now. length now.pcm.old ≡ length now.args.pcm.old;
+}
+
+abbrev pub biquad-impl-Biquad-process {𝓁} : biquad-impl-Biquad-process-given {𝓁, _}
+biquad-impl-Biquad-process = record {
+  loop-i = λ now. length now.pcm.old ≡ length now.args.pcm.old;
+}

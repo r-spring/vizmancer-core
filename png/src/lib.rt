@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! png: crate root. Plain Rattle, so confined code can call it; contents and dialect in all.rt
+
+#![targets("x86_64-linux")]
+
+mod all;
+pub use all::*;

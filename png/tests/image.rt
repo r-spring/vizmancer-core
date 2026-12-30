@@ -1,0 +1,536 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! decode/encode tests. src: PNG3 https://www.w3.org/TR/png-3/ ; data: fixtures.rt
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod common {
+    pub mod fixtures;
+    pub mod util;
+}
+
+use common::fixtures::{FIXTURES, Fix};
+use common::util::{Checks, finish, hex, random};
+use png::{Image, Image16, crc32, decode, decode16, encode, encode16, zlib_pack, zlib_unpack};
+
+const SIG: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+const HUGE: u32 = 0x7fff_ffff;
+
+fn main() -> u8 {
+    let mut checks = Checks { run: 0, failed: 0 };
+    let c = &mut checks;
+    fixtures(c);
+    roundtrips(c);
+    row_order(c);
+    key_mask(c);
+    deep(c);
+    bad_container(c);
+    bad_header(c);
+    bad_palette(c);
+    bad_data(c);
+    huge(c);
+    bad_args(c);
+    fuzz(c);
+    finish("image", c)
+}
+
+fn fixtures(c: &mut Checks) {
+    for f in FIXTURES.iter() {
+        fixture(c, f);
+    }
+}
+
+/// Rows in the other order. Fixtures list the top row first; png's pixels start at the bottom row.
+fn flip(px: &[u8], w: u32) -> Vec<u8> {
+    let stride = w as usize * 4;
+    let mut out = Vec::with_capacity(px.len());
+    let mut at = px.len();
+    while at > 0 {
+        at -= stride;
+        out.extend_from_slice(&px[at..at + stride]);
+    }
+    out
+}
+
+fn fixture(c: &mut Checks, f: &Fix) {
+    match decode(&hex(f.png)) {
+        Ok(img) => {
+            c.ok(&format!("{} size", f.name), img.w == f.w && img.h == f.h);
+            let px = flip(&img.px, img.w);
+            c.ok(&format!("{} crc", f.name), crc32(&px) == f.crc);
+            if !f.px.is_empty() {
+                c.ok(&format!("{} px", f.name), px == hex(f.px));
+            }
+        }
+        Err(e) => c.ok(&format!("{}: {} {}", f.name, e.code, e.msg), false),
+    }
+}
+
+// ---- roundtrip
+
+fn roundtrip(c: &mut Checks, name: &str, w: u32, h: u32, px: &[u8]) {
+    let file = match encode(w, h, px) {
+        Ok(f) => f,
+        Err(e) => return c.ok(&format!("enc {name}: {}", e.msg), false),
+    };
+    let mut head = SIG.to_vec();
+    chunk(&mut head, b"IHDR", &ihdr(w, h, 8, 6, 0));
+    c.ok(&format!("enc {name} head"), file.starts_with(&head));
+    let mut tail = Vec::new();
+    chunk(&mut tail, b"IEND", &[]);
+    c.ok(&format!("enc {name} tail"), file.ends_with(&tail));
+    match decode(&file) {
+        Ok(Image { w: dw, h: dh, px: got }) => c.ok(&format!("rt {name}"), dw == w && dh == h && got == px),
+        Err(e) => c.ok(&format!("rt {name}: {}", e.msg), false),
+    }
+}
+
+fn noise(seed: u32, len: usize) -> Vec<u8> {
+    let mut s = seed;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        out.push((random(&mut s) >> 8) as u8);
+    }
+    out
+}
+
+fn gradient(w: u32, h: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            out.extend_from_slice(&[(x * 4) as u8, (y * 4) as u8, (x + y) as u8, 255 - x as u8]);
+        }
+    }
+    out
+}
+
+fn roundtrips(c: &mut Checks) {
+    roundtrip(c, "1x1", 1, 1, &[1, 2, 3, 4]);
+    roundtrip(c, "1x300", 1, 300, &noise(3, 1200));
+    roundtrip(c, "300x1", 300, 1, &noise(4, 1200));
+    roundtrip(c, "gradient", 64, 64, &gradient(64, 64));
+    roundtrip(c, "random", 64, 64, &noise(5, 64 * 64 * 4));
+    roundtrip(c, "zeros", 64, 64, &vec![0u8; 64 * 64 * 4]);
+}
+
+/// Both directions against file bytes, since a roundtrip alone can't see a missing flip.
+fn row_order(c: &mut Checks) {
+    let f = with_data(&gray_data());
+    match decode(&f) {
+        Ok(img) => {
+            let want = [30u8, 30, 30, 255, 40, 40, 40, 255, 10, 10, 10, 255, 20, 20, 20, 255];
+            c.ok("decode bottom row first", img.px == want.to_vec());
+        }
+        Err(_) => c.ok("decode bottom row first", false),
+    }
+    // 1x2, bottom pixel first in memory: the file's first row is the last pixel, unfiltered or by Sub
+    let px = [1u8, 2, 3, 4, 200, 100, 50, 25];
+    let Ok(f) = encode(1, 2, &px) else {
+        return c.ok("encode bottom row first", false);
+    };
+    let len = u32::from_be_bytes([f[33], f[34], f[35], f[36]]) as usize;
+    match zlib_unpack(&f[41..41 + len], 10) {
+        Ok(raw) => c.ok("encode bottom row first", raw.len() == 10 && raw[1..].starts_with(&px[4..])),
+        Err(_) => c.ok("encode bottom row first", false),
+    }
+}
+
+/// tRNS bits above the sample depth are ignored.
+fn key_mask(c: &mut Checks) {
+    let d = gray_data();
+    let f = file(&[(b"IHDR", &gray_head()), (b"tRNS", &[0xff, 10]), (b"IDAT", &d), (b"IEND", &[])]);
+    match decode(&f) {
+        Ok(img) => c.ok("tRNS mask", img.px[11] == 0 && img.px[15] == 255),
+        Err(_) => c.ok("tRNS mask", false),
+    }
+}
+
+/// 16-bit API: must agree with `decode` in its high bytes, and keep all bits in a roundtrip.
+fn deep(c: &mut Checks) {
+    for f in FIXTURES.iter() {
+        let file = hex(f.png);
+        match (decode(&file), decode16(&file)) {
+            (Ok(a), Ok(b)) => {
+                let mut same = a.w == b.w && a.h == b.h && a.px.len() == b.px.len();
+                for i in 0..a.px.len().min(b.px.len()) {
+                    let wide = b.px[i];
+                    // Below 16 bits the file has only 8 bits to give, both bytes equal
+                    let exact = file[24] == 16 || wide & 255 == wide >> 8;
+                    same = same && exact && (wide >> 8) as u8 == a.px[i];
+                }
+                c.ok(&format!("{} 16", f.name), same);
+            }
+            _ => c.ok(&format!("{} 16", f.name), false),
+        }
+    }
+    let mut s = 77u32;
+    let mut px: Vec<u16> = Vec::new();
+    for _ in 0..13 * 7 * 4 {
+        px.push((random(&mut s) >> 8) as u16);
+    }
+    match encode16(13, 7, &px) {
+        Ok(f) => match decode16(&f) {
+            Ok(Image16 { w, h, px: got }) => c.ok("rt 16", f[24] == 16 && w == 13 && h == 7 && got == px),
+            Err(_) => c.ok("rt 16", false),
+        },
+        Err(_) => c.ok("rt 16", false),
+    }
+    // Gray 16 file bytes, top row first: 0x1234 over 0xfffe
+    let d = zlib_pack(&[0, 0x12, 0x34, 0, 0xff, 0xfe]);
+    let f = file(&[(b"IHDR", &ihdr(1, 2, 16, 0, 0)), (b"IDAT", &d), (b"IEND", &[])]);
+    match decode16(&f) {
+        Ok(i) => {
+            let want = [0xfffeu16, 0xfffe, 0xfffe, 0xffff, 0x1234, 0x1234, 0x1234, 0xffff];
+            c.ok("16 values", i.px == want.to_vec());
+        }
+        Err(_) => c.ok("16 values", false),
+    }
+    match encode16(2, 2, &px[..15]) {
+        Ok(_) => c.ok("16 bad length", false),
+        Err(e) => c.ok("16 bad length", e.code == 4),
+    }
+}
+
+// ---- builders
+
+fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let at = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let crc = crc32(&out[at..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn ihdr(w: u32, h: u32, depth: u8, color: u8, interlace: u8) -> Vec<u8> {
+    let mut d = Vec::new();
+    d.extend_from_slice(&w.to_be_bytes());
+    d.extend_from_slice(&h.to_be_bytes());
+    d.extend_from_slice(&[depth, color, 0, 0, interlace]);
+    d
+}
+
+/// Signature and the listed chunks.
+fn file(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let mut out = SIG.to_vec();
+    for &(kind, data) in chunks {
+        chunk(&mut out, kind, data);
+    }
+    out
+}
+
+fn expect(c: &mut Checks, name: &str, bytes: &[u8], code: i32) {
+    match decode(bytes) {
+        Ok(_) => c.ok(&format!("{name}: accepted"), false),
+        Err(e) => c.ok(&format!("{name}: code {} want {code} ({})", e.code, e.msg), e.code == code),
+    }
+}
+
+fn accept(c: &mut Checks, name: &str, bytes: &[u8]) {
+    match decode(bytes) {
+        Ok(_) => c.ok(name, true),
+        Err(e) => c.ok(&format!("{name}: {} {}", e.code, e.msg), false),
+    }
+}
+
+/// 2x2 gray 8 filtered rows, zlib packed.
+fn gray_data() -> Vec<u8> {
+    zlib_pack(&[0, 10, 20, 0, 30, 40])
+}
+
+fn gray_head() -> Vec<u8> {
+    ihdr(2, 2, 8, 0, 0)
+}
+
+// ---- errors
+
+fn bad_container(c: &mut Checks) {
+    let (h, d) = (gray_head(), gray_data());
+    let good = file(&[(b"IHDR", &h), (b"IDAT", &d), (b"IEND", &[])]);
+    accept(c, "base gray", &good);
+    for i in 0..8 {
+        let mut b = good.clone();
+        b[i] ^= 1;
+        expect(c, "signature", &b, 1);
+    }
+    for n in 0..good.len() {
+        expect(c, &format!("prefix {n}"), &good[..n], 1);
+    }
+    // last CRC byte of IHDR, IDAT, IEND
+    let ihdr_end = 8 + 25;
+    let idat_end = ihdr_end + 12 + d.len();
+    for (name, at) in [("IHDR", ihdr_end - 1), ("IDAT", idat_end - 1), ("IEND", good.len() - 1)] {
+        let mut b = good.clone();
+        b[at] ^= 1;
+        expect(c, &format!("crc {name}"), &b, 2);
+    }
+    let mut b = good.clone();
+    b[8..12].copy_from_slice(&0x8000_0000u32.to_be_bytes());
+    expect(c, "chunk length 2^31", &b, 1);
+    expect(c, "IHDR not first", &file(&[(b"tEXt", b"a"), (b"IHDR", &h), (b"IDAT", &d), (b"IEND", &[])]), 1);
+    expect(c, "IHDR twice", &file(&[(b"IHDR", &h), (b"IHDR", &h), (b"IDAT", &d), (b"IEND", &[])]), 1);
+    expect(c, "no IDAT", &file(&[(b"IHDR", &h), (b"IEND", &[])]), 1);
+    expect(c, "no IEND", &file(&[(b"IHDR", &h), (b"IDAT", &d)]), 1);
+    let (a, z) = d.split_at(3);
+    let split = file(&[(b"IHDR", &h), (b"IDAT", a), (b"tEXt", b"x"), (b"IDAT", z), (b"IEND", &[])]);
+    expect(c, "IDAT not consecutive", &split, 1);
+    let crit = file(&[(b"IHDR", &h), (b"ABCD", b"x"), (b"IDAT", &d), (b"IEND", &[])]);
+    expect(c, "unknown critical", &crit, 1);
+}
+
+fn legal(color: u8, depth: u8) -> bool {
+    match color {
+        0 => depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16,
+        3 => depth == 1 || depth == 2 || depth == 4 || depth == 8,
+        2 | 4 | 6 => depth == 8 || depth == 16,
+        _ => false,
+    }
+}
+
+fn with_head(h: &[u8]) -> Vec<u8> {
+    file(&[(b"IHDR", h), (b"IDAT", &gray_data()), (b"IEND", &[])])
+}
+
+fn bad_header(c: &mut Checks) {
+    for (w, h) in [(0, 2), (2, 0), (0, 0), (0x8000_0000, 2), (2, 0x8000_0000), (u32::MAX, u32::MAX)] {
+        expect(c, &format!("dims {w}x{h}"), &with_head(&ihdr(w, h, 8, 0, 0)), 1);
+    }
+    for color in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 255] {
+        for depth in [0u8, 1, 2, 3, 4, 5, 7, 8, 12, 16, 32, 255] {
+            if !legal(color, depth) {
+                expect(c, &format!("color {color} depth {depth}"), &with_head(&ihdr(2, 2, depth, color, 0)), 1);
+            }
+        }
+    }
+    for (name, at, v) in [("compression", 10, 1u8), ("filter method", 11, 1), ("interlace", 12, 2)] {
+        let mut h = gray_head();
+        h[at] = v;
+        expect(c, name, &with_head(&h), 1);
+    }
+    let h = gray_head();
+    expect(c, "IHDR short", &with_head(&h[..12]), 1);
+    let mut long = h.clone();
+    long.push(0);
+    expect(c, "IHDR long", &with_head(&long), 1);
+}
+
+/// 2x1 palette image at `depth` 8 with the given chunks before IDAT and indices.
+fn indexed(before: &[(&[u8; 4], &[u8])], depth: u8, row: &[u8]) -> Vec<u8> {
+    let mut out = SIG.to_vec();
+    chunk(&mut out, b"IHDR", &ihdr(2, 1, depth, 3, 0));
+    for &(kind, data) in before {
+        chunk(&mut out, kind, data);
+    }
+    chunk(&mut out, b"IDAT", &zlib_pack(row));
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn bad_palette(c: &mut Checks) {
+    let pal = [1u8, 2, 3, 4, 5, 6];
+    let row = [0u8, 0, 1];
+    accept(c, "base indexed", &indexed(&[(b"PLTE", &pal)], 8, &row));
+    expect(c, "no PLTE", &indexed(&[], 8, &row), 1);
+    expect(c, "PLTE empty", &indexed(&[(b"PLTE", &[])], 8, &row), 1);
+    expect(c, "PLTE not 3n", &indexed(&[(b"PLTE", &pal[..5])], 8, &row), 1);
+    expect(c, "PLTE 257", &indexed(&[(b"PLTE", &[0u8; 771])], 8, &row), 1);
+    expect(c, "PLTE over depth", &indexed(&[(b"PLTE", &[0u8; 9])], 1, &[0, 0]), 1);
+    expect(c, "PLTE twice", &indexed(&[(b"PLTE", &pal), (b"PLTE", &pal)], 8, &row), 1);
+    expect(c, "tRNS long", &indexed(&[(b"PLTE", &pal), (b"tRNS", &[0, 0, 0])], 8, &row), 1);
+    expect(c, "tRNS before PLTE", &indexed(&[(b"tRNS", &[0]), (b"PLTE", &pal)], 8, &row), 1);
+    expect(c, "index 2 of 2", &indexed(&[(b"PLTE", &pal)], 8, &[0, 0, 2]), 1);
+    expect(c, "index 255", &indexed(&[(b"PLTE", &pal)], 8, &[0, 255, 0]), 1);
+    expect(c, "index packed", &indexed(&[(b"PLTE", &pal)], 4, &[0, 0x0f]), 1);
+    for color in [0u8, 4] {
+        let h = ihdr(1, 1, 8, color, 0);
+        let row = zlib_pack(&vec![0u8; if color == 0 { 2 } else { 3 }]);
+        let f = file(&[(b"IHDR", &h), (b"PLTE", &pal), (b"IDAT", &row), (b"IEND", &[])]);
+        expect(c, &format!("PLTE in color {color}"), &f, 1);
+    }
+    for (color, n) in [(4u8, 2usize), (6, 4)] {
+        let h = ihdr(1, 1, 8, color, 0);
+        let row = zlib_pack(&vec![0u8; n + 1]);
+        let f = file(&[(b"IHDR", &h), (b"tRNS", &[0, 0]), (b"IDAT", &row), (b"IEND", &[])]);
+        expect(c, &format!("tRNS in color {color}"), &f, 1);
+    }
+    let h = gray_head();
+    let d = gray_data();
+    let f = file(&[(b"IHDR", &h), (b"tRNS", &[0]), (b"IDAT", &d), (b"IEND", &[])]);
+    expect(c, "tRNS gray short", &f, 1);
+    let mut f = file(&[(b"IHDR", &h), (b"tRNS", &[0, 0])]);
+    let at = f.len() - 1;
+    f[at] ^= 1;
+    chunk(&mut f, b"IDAT", &d);
+    chunk(&mut f, b"IEND", &[]);
+    expect(c, "crc tRNS", &f, 2);
+    let mut f = indexed(&[(b"PLTE", &pal)], 8, &row);
+    f[8 + 25 + 12 + 5] ^= 1;
+    expect(c, "crc PLTE", &f, 2);
+}
+
+fn with_data(d: &[u8]) -> Vec<u8> {
+    file(&[(b"IHDR", &gray_head()), (b"IDAT", d), (b"IEND", &[])])
+}
+
+fn bad_data(c: &mut Checks) {
+    for row in 0..2 {
+        for kind in [5u8, 255] {
+            let mut raw = [0u8, 10, 20, 0, 30, 40];
+            raw[row * 3] = kind;
+            expect(c, &format!("filter {kind} row {row}"), &with_data(&zlib_pack(&raw)), 1);
+        }
+    }
+    expect(c, "data short 1", &with_data(&zlib_pack(&[0, 10, 20, 0, 30])), 1);
+    expect(c, "data empty", &with_data(&zlib_pack(&[])), 1);
+    expect(c, "IDAT empty", &with_data(&[]), 1);
+    // over the expected size: size limit
+    expect(c, "data long 1", &with_data(&zlib_pack(&[0, 10, 20, 0, 30, 40, 0])), 3);
+    expect(c, "data long", &with_data(&zlib_pack(&[0u8; 5000])), 3);
+    let mut d = gray_data();
+    let at = d.len() - 1;
+    d[at] ^= 1;
+    expect(c, "adler32", &with_data(&d), 2);
+    expect(c, "zlib cut", &with_data(&gray_data()[..5]), 1);
+}
+
+fn huge(c: &mut Checks) {
+    // Over the pixel cap by the header alone; at the cap, only the data is too short
+    for (w, h, code) in [(16385u32, 16384u32, 3), (268_435_457, 1, 3), (1, 268_435_457, 3), (16384, 16384, 1)] {
+        let f = file(&[(b"IHDR", &ihdr(w, h, 8, 6, 0)), (b"IDAT", &gray_data()), (b"IEND", &[])]);
+        expect(c, &format!("cap {w}x{h}"), &f, code);
+    }
+    for (w, h) in [(HUGE, HUGE), (HUGE, 1), (1, HUGE), (65535, 65535)] {
+        for (depth, color) in [(1u8, 0u8), (8, 0), (16, 6)] {
+            for interlace in [0u8, 1] {
+                let f = file(&[(b"IHDR", &ihdr(w, h, depth, color, interlace)), (b"IDAT", &gray_data()), (b"IEND", &[])]);
+                let name = format!("huge {w}x{h} d{depth} c{color} i{interlace}");
+                match decode(&f) {
+                    Ok(_) => c.ok(&name, false),
+                    Err(e) => c.ok(&format!("{name}: code {}", e.code), e.code == 1 || e.code == 3),
+                }
+            }
+        }
+    }
+}
+
+fn bad_args(c: &mut Checks) {
+    let px = [0u8; 16];
+    let cases: [(u32, u32, usize); 9] = [
+        (0, 1, 0),
+        (1, 0, 0),
+        (0, 0, 0),
+        (2, 2, 15),
+        (2, 2, 12),
+        (1, 1, 5),
+        (HUGE, HUGE, 16),
+        (0x8000_0000, 1, 16),
+        (65536, 65536, 0),
+    ];
+    for (w, h, n) in cases {
+        match encode(w, h, &px[..n]) {
+            Ok(_) => c.ok(&format!("enc arg {w}x{h} len {n}: accepted"), false),
+            Err(e) => c.ok(&format!("enc arg {w}x{h} len {n}: code {}", e.code), e.code == 4),
+        }
+    }
+}
+
+// ---- fuzz: must return
+
+/// Recomputes CRCs as far as chunk lengths stay in range.
+fn repair(b: &mut [u8]) {
+    let mut at = 8;
+    while at + 12 <= b.len() {
+        let len = u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize;
+        if len > b.len() - at - 12 {
+            return;
+        }
+        let end = at + 8 + len;
+        let crc = crc32(&b[at + 4..end]);
+        b[end..end + 4].copy_from_slice(&crc.to_be_bytes());
+        at = end + 4;
+    }
+}
+
+fn mutate(b: &mut [u8], from: usize, s: &mut u32) {
+    if b.len() <= from {
+        return;
+    }
+    for _ in 0..1 + random(s) % 4 {
+        let at = from + random(s) as usize % (b.len() - from);
+        let v = random(s);
+        match v % 4 {
+            0 => b[at] ^= 1 << ((v >> 8) % 8),
+            1 => b[at] = 0,
+            2 => b[at] = 255,
+            _ => b[at] = (v >> 8) as u8,
+        }
+    }
+}
+
+/// Mutated filtered bytes, repacked into one IDAT, so that the zlib stream stays valid.
+fn mutate_rows(b: &[u8], s: &mut u32) -> Vec<u8> {
+    let mut out = SIG.to_vec();
+    let mut data = Vec::new();
+    let mut at = 8;
+    while at + 12 <= b.len() {
+        let len = u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize;
+        if len > b.len() - at - 12 {
+            break;
+        }
+        let kind = [b[at + 4], b[at + 5], b[at + 6], b[at + 7]];
+        let body = &b[at + 8..at + 8 + len];
+        if kind == *b"IDAT" {
+            data.extend_from_slice(body);
+        } else {
+            if kind == *b"IEND" {
+                let mut raw = match zlib_unpack(&data, 1 << 20) {
+                    Ok(r) => r,
+                    Err(_) => return out,
+                };
+                mutate(&mut raw, 0, s);
+                chunk(&mut out, b"IDAT", &zlib_pack(&raw));
+            }
+            chunk(&mut out, &kind, body);
+        }
+        at += 12 + len;
+    }
+    out
+}
+
+fn fuzz(c: &mut Checks) {
+    let mut bases: Vec<Vec<u8>> = Vec::new();
+    for f in FIXTURES.iter() {
+        bases.push(hex(f.png));
+    }
+    match encode(16, 9, &gradient(16, 9)) {
+        Ok(f) => bases.push(f),
+        Err(_) => c.ok("fuzz base", false),
+    }
+    let mut s = 0x1234_5678u32;
+    let mut done = 0u32;
+    for i in 0..6000usize {
+        let base = &bases[i % bases.len()];
+        let b = match i % 3 {
+            0 => {
+                let mut b = base.clone();
+                mutate(&mut b, 8, &mut s);
+                repair(&mut b);
+                b
+            }
+            1 => {
+                // IHDR fields only
+                let mut b = base.clone();
+                mutate(&mut b[..29], 16, &mut s);
+                repair(&mut b);
+                b
+            }
+            _ => mutate_rows(base, &mut s),
+        };
+        match decode(&b) {
+            Ok(img) => c.ok("fuzz size", img.px.len() as u64 == img.w as u64 * img.h as u64 * 4),
+            Err(e) => c.ok("fuzz code", e.code >= 1 && e.code <= 3),
+        }
+        done += 1;
+    }
+    c.ok("fuzz done", done == 6000);
+}

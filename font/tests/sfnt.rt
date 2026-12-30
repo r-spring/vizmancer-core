@@ -1,0 +1,222 @@
+//! sfnt directory + hmtx, via the public API
+#![dialect(Rust)]
+
+use font::{Font, ERR_FORMAT, ERR_UNSUPPORTED};
+
+#[derive(Clone, Copy)]
+struct Cfg {
+    version: u32,
+    upem: u16,
+    loc: u16,
+    glyphs: u16,
+    hmetrics: u16,
+    omit: u32, // tag left out; 0 = none
+}
+
+fn good() -> Cfg {
+    Cfg { version: 0x0001_0000, upem: 1000, loc: 0, glyphs: 4, hmetrics: 2, omit: 0 }
+}
+
+fn put16(v: &mut Vec<u8>, x: u16) {
+    v.push((x >> 8) as u8);
+    v.push(x as u8);
+}
+
+fn put32(v: &mut Vec<u8>, x: u32) {
+    put16(v, (x >> 16) as u16);
+    put16(v, x as u16);
+}
+
+fn zeros(n: usize) -> Vec<u8> {
+    let mut v = Vec::new();
+    for _ in 0..n {
+        v.push(0u8);
+    }
+    v
+}
+
+fn set16(v: &mut Vec<u8>, at: usize, x: u16) {
+    v[at] = (x >> 8) as u8;
+    v[at + 1] = x as u8;
+}
+
+fn table(c: Cfg, tag: u32) -> Vec<u8> {
+    // head
+    if tag == 0x6865_6164 {
+        let mut t = zeros(54);
+        set16(&mut t, 18, c.upem);
+        set16(&mut t, 50, c.loc);
+        return t;
+    }
+    // maxp
+    if tag == 0x6D61_7870 {
+        let mut t = zeros(32);
+        set16(&mut t, 4, c.glyphs);
+        return t;
+    }
+    // hhea
+    if tag == 0x6868_6561 {
+        let mut t = zeros(36);
+        set16(&mut t, 4, 800);
+        set16(&mut t, 6, 0xFF38); // -200
+        set16(&mut t, 8, 90);
+        set16(&mut t, 34, c.hmetrics);
+        return t;
+    }
+    // hmtx: (500,10) (600,-20) then lsb 30, -40
+    if tag == 0x686D_7478 {
+        let mut t = Vec::new();
+        put16(&mut t, 500);
+        put16(&mut t, 10);
+        put16(&mut t, 600);
+        put16(&mut t, 0xFFEC);
+        put16(&mut t, 30);
+        put16(&mut t, 0xFFD8);
+        return t;
+    }
+    zeros(4)
+}
+
+fn font_bytes(c: Cfg) -> Vec<u8> {
+    // cmap glyf head hhea hmtx loca maxp
+    let tags: [u32; 7] = [
+        0x636D_6170,
+        0x676C_7966,
+        0x6865_6164,
+        0x6868_6561,
+        0x686D_7478,
+        0x6C6F_6361,
+        0x6D61_7870,
+    ];
+    let mut count: u16 = 0;
+    for i in 0..7 {
+        if tags[i] != c.omit {
+            count += 1;
+        }
+    }
+    let mut out = Vec::new();
+    put32(&mut out, c.version);
+    put16(&mut out, count);
+    put16(&mut out, 0);
+    put16(&mut out, 0);
+    put16(&mut out, 0);
+    let mut data = Vec::new();
+    let base = 12 + 16 * count as usize;
+    for i in 0..7 {
+        let tag = tags[i];
+        if tag == c.omit {
+            continue;
+        }
+        let t = table(c, tag);
+        put32(&mut out, tag);
+        put32(&mut out, 0);
+        put32(&mut out, (base + data.len()) as u32);
+        put32(&mut out, t.len() as u32);
+        for j in 0..t.len() {
+            data.push(t[j]);
+        }
+    }
+    for j in 0..data.len() {
+        out.push(data[j]);
+    }
+    out
+}
+
+fn code(b: &[u8]) -> i32 {
+    match Font::parse(b) {
+        Ok(_) => 0,
+        Err(e) => e.code,
+    }
+}
+
+fn parses_metrics_and_hmtx() {
+    let b = font_bytes(good());
+    match Font::parse(&b) {
+        Ok(f) => {
+            let m = f.metrics();
+            assert!(m.units_per_em == 1000);
+            assert!(m.ascent == 800);
+            assert!(m.descent == -200);
+            assert!(m.line_gap == 90);
+            assert!(f.glyph_count() == 4);
+            assert!(f.advance(0) == 500);
+            assert!(f.advance(1) == 600);
+            assert!(f.advance(3) == 600);
+            assert!(f.advance(4) == 0);
+            assert!(f.lsb(0) == 10);
+            assert!(f.lsb(1) == -20);
+            assert!(f.lsb(2) == 30);
+            assert!(f.lsb(3) == -40);
+            assert!(f.lsb(4) == 0);
+        }
+        Err(_) => assert!(false),
+    }
+}
+
+fn rejects_cff_and_collection() {
+    let mut c = good();
+    c.version = 0x4F54_544F;
+    assert!(code(&font_bytes(c)) == ERR_UNSUPPORTED);
+    c.version = 0x7474_6366;
+    assert!(code(&font_bytes(c)) == ERR_UNSUPPORTED);
+}
+
+fn rejects_missing_tables() {
+    let tags: [u32; 7] = [
+        0x636D_6170,
+        0x676C_7966,
+        0x6865_6164,
+        0x6868_6561,
+        0x686D_7478,
+        0x6C6F_6361,
+        0x6D61_7870,
+    ];
+    for i in 0..7 {
+        let mut c = good();
+        c.omit = tags[i];
+        assert!(code(&font_bytes(c)) == ERR_FORMAT);
+    }
+}
+
+fn rejects_bad_values() {
+    let mut c = good();
+    c.upem = 15;
+    assert!(code(&font_bytes(c)) == ERR_FORMAT);
+    c.upem = 16385;
+    assert!(code(&font_bytes(c)) == ERR_FORMAT);
+    c = good();
+    c.glyphs = 0;
+    assert!(code(&font_bytes(c)) == ERR_FORMAT);
+    c = good();
+    c.hmetrics = 0;
+    assert!(code(&font_bytes(c)) == ERR_FORMAT);
+    c.hmetrics = 5;
+    assert!(code(&font_bytes(c)) == ERR_FORMAT);
+}
+
+fn rejects_bad_offset() {
+    let mut b = font_bytes(good());
+    // first record's offset
+    b[20] = 0xFF;
+    assert!(code(&b) == ERR_FORMAT);
+}
+
+fn truncation_never_panics() {
+    let b = font_bytes(good());
+    let mut cut = Vec::new();
+    for i in 0..b.len() {
+        assert!(code(&cut) == ERR_FORMAT);
+        cut.push(b[i]);
+    }
+    assert!(code(&cut) == 0);
+}
+
+fn main() -> u8 {
+    parses_metrics_and_hmtx();
+    rejects_cff_and_collection();
+    rejects_missing_tables();
+    rejects_bad_values();
+    rejects_bad_offset();
+    truncation_never_panics();
+    0
+}

@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Syntax tree. Nodes live in flat vectors and refer to each other by index.
+
+use super::Diag;
+
+/// A place in the source, 1-based.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pos {
+    pub line: u32,
+    pub col: u32,
+}
+
+pub fn fail<T>(at: Pos, msg: String) -> Result<T, Diag> {
+    Err(Diag { line: at.line, col: at.col, msg })
+}
+
+/// A type of the language. `None` is "no value"; `Never` ends in return, break or continue.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    F1,
+    F2,
+    F3,
+    F4,
+    I1,
+    B1,
+    None,
+    Never,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    IntDiv,
+    Mod,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+/// `kind`'s indices point into `Ast::exprs` (`ExprId`) and `Ast::blocks` (`BlockId`).
+#[derive(Clone, Debug)]
+pub struct Expr {
+    pub at: Pos,
+    pub kind: ExprKind,
+}
+
+pub type ExprId = usize;
+pub type BlockId = usize;
+
+#[derive(Clone, Debug)]
+pub enum ExprKind {
+    Int(i32),
+    Float(f32),
+    Bool(bool),
+    Name(String),
+    Call(String, Vec<ExprId>),
+    Swizzle(ExprId, Vec<u32>),
+    Neg(ExprId),
+    Not(ExprId),
+    Bin(BinOp, ExprId, ExprId),
+    /// Condition, then, else. An `else if` is a block that holds one expression.
+    If(ExprId, BlockId, Option<BlockId>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Stmt {
+    pub at: Pos,
+    pub kind: StmtKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum StmtKind {
+    /// Is it `var`, its name, its written type, its value.
+    Bind(bool, String, Option<Kind>, ExprId),
+    /// Name, component indices (empty for the whole variable), operator of `op=`, value.
+    Assign(String, Vec<u32>, Option<BinOp>, ExprId),
+    /// Variable, first, end, body.
+    For(String, ExprId, ExprId, BlockId),
+    While(ExprId, BlockId),
+    Break,
+    Continue,
+    Return(ExprId),
+    Expr(ExprId),
+}
+
+/// `end` is the place of the closing brace.
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub end: Pos,
+}
+
+#[derive(Clone, Debug)]
+pub struct Input {
+    pub at: Pos,
+    pub name: String,
+}
+
+/// `def` is the default as written: 0 numbers if omitted, else 1 to 4. A `bool` is 0 or 1 and sets `def_is_bool`.
+#[derive(Clone, Debug)]
+pub struct ParamDecl {
+    pub at: Pos,
+    pub name: String,
+    pub ty: Kind,
+    pub def: Vec<f32>,
+    pub def_is_bool: bool,
+    pub range: Option<(f32, f32)>,
+    /// Every number written in `def` and `range` is an `int`.
+    pub all_int: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Func {
+    pub at: Pos,
+    pub name: String,
+    pub params: Vec<(Pos, String, Kind)>,
+    pub ret: Kind,
+    pub body: BlockId,
+}
+
+/// `inputs`, `params` and `funcs` keep source order. `out` is the output block.
+#[derive(Debug)]
+pub struct Ast {
+    pub exprs: Vec<Expr>,
+    pub blocks: Vec<Block>,
+    pub inputs: Vec<Input>,
+    pub params: Vec<ParamDecl>,
+    pub funcs: Vec<Func>,
+    pub out: BlockId,
+}

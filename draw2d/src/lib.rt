@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! draw2d: paths, strokes, text, clips -> display list -> tile stream -> one fullscreen pass (gfx) or CPU (soft).
+//! space: device px, origin bottom-left, y up, row 0 = bottom; pixel (i,j) covers [i,i+1)x[j,j+1)
+//! color: linear premultiplied RGBA f32 everywhere past `Paint` constructors
+//! contract(all fns): never UB; non-finite/oversize input -> Err or no-op as documented, never panic
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+pub mod affine;
+pub mod grid;
+pub mod path;
+pub mod stroke;
+pub mod scene;
+pub mod encode;
+pub mod soft;
+pub mod text;
+// proved + run in a scratch copy; off until gfx, font and the GLSL shade are on the default branch.
+// then CRATE.txt: deps=gfx,shade,font clibs=vulkan axioms=gfx::vk::* ; test = project file draw2d/gpu_test.rt
+// pub mod gpu;
+// mod font_glyphs;
+
+pub use affine::Affine;
+pub use path::{Path, Poly, Seg};
+pub use scene::{Blend, Clip, Extend, Kind, Op, Paint, Rule, Scene, Stop};
+pub use stroke::{Cap, Join, Stroke};
+pub use encode::{encode, Enc};
+pub use soft::{to_img8, Img};
+pub use text::{layout, text_path, Align, Glyphs, Metrics, TextStyle};
+
+/// code: 1 bad argument, 2 too large, 3 unbalanced clip, 4 gpu, 5 font
+#[derive(Debug)]
+pub struct Fail {
+    pub code: i32,
+    pub msg: String,
+}
+
+pub const BAD_ARG: i32 = 1;
+pub const TOO_LARGE: i32 = 2;
+pub const CLIP: i32 = 3;
+pub const GPU: i32 = 4;
+pub const FONT: i32 = 5;
+
+pub fn fail<T>(code: i32, msg: &str) -> Result<T, Fail> {
+    Err(Fail { code, msg: String::from(msg) })
+}
