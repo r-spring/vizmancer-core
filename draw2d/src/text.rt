@@ -1,0 +1,274 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! text -> Path. `Glyphs` is the only view of a font; font_glyphs.rt implements it over crate `font`
+#![dialect(Rust)]
+
+use crate::{Affine, Fail, Path, Seg, fail, BAD_ARG};
+
+/// font units, y up; descent is negative
+#[derive(Clone, Copy, Debug)]
+pub struct Metrics {
+    pub ascent: f32,
+    pub descent: f32,
+    pub gap: f32,
+    pub per_em: f32,
+}
+
+pub trait Glyphs {
+    fn metrics(&self) -> Metrics;
+    /// 0 = missing glyph
+    fn glyph(&self, c: char) -> u32;
+    fn advance(&self, g: u32) -> f32;
+    /// added to the advance of a when b follows
+    fn kern(&self, a: u32, b: u32) -> f32;
+    /// font units, y up; empty for blanks
+    fn outline(&self, g: u32) -> Result<Path, Fail>;
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TextStyle {
+    /// em size in path units
+    pub size: f32,
+    pub align: Align,
+    /// multiplies ascent - descent + gap
+    pub leading: f32,
+    /// extra advance per glyph, path units
+    pub tracking: f32,
+    /// break at spaces to fit; <=0 = no wrap; a longer word stays whole
+    pub wrap: f32,
+}
+
+impl TextStyle {
+    pub fn new(size: f32) -> TextStyle {
+        TextStyle { size, align: Align::Left, leading: 1.0, tracking: 0.0, wrap: 0.0 }
+    }
+}
+
+/// one laid-out glyph; (x,y) = baseline origin, y up
+#[derive(Clone, Copy, Debug)]
+pub struct Placed {
+    pub glyph: u32,
+    pub x: f32,
+    pub y: f32,
+}
+
+pub struct Layout {
+    pub glyphs: Vec<Placed>,
+    /// widest line; height = lines * line step
+    pub w: f32,
+    pub h: f32,
+    pub lines: u32,
+}
+
+/// y=0 is the top of the block: first baseline at y = -ascent, next lines below it; x=0 is the left edge, centre or right edge by align. '\n' breaks, '\r' ignored,
+/// '\t' = 4 spaces. Err(BAD_ARG): size not > 0 or non-finite style, per_em not > 0. no shaping, no bidi
+pub fn layout<G: Glyphs>(f: &G, t: &str, s: &TextStyle) -> Result<Layout, Fail> {
+    if !(s.size > 0.0) || !s.size.is_finite() {
+        return fail(BAD_ARG, "text: size");
+    }
+    if !s.leading.is_finite() || !s.tracking.is_finite() || !s.wrap.is_finite() {
+        return fail(BAD_ARG, "text: style is not finite");
+    }
+    let m = f.metrics();
+    if !(m.per_em > 0.0) || !m.per_em.is_finite() {
+        return fail(BAD_ARG, "text: per_em");
+    }
+    let scale = s.size / m.per_em;
+    let step = (m.ascent - m.descent + m.gap) * scale * s.leading;
+    let base = -m.ascent * scale;
+    if !scale.is_finite() || !step.is_finite() || !base.is_finite() {
+        return fail(BAD_ARG, "text: metrics");
+    }
+    let mut out = Layout { glyphs: Vec::new(), w: 0.0, h: 0.0, lines: 0 };
+    // the paragraph being read; blanks are spaces
+    let mut items: Vec<Item> = Vec::new();
+    for c in t.chars() {
+        if c == '\n' {
+            paragraph(f, &items, s, scale, base, step, &mut out)?;
+            items = Vec::new();
+        } else if c != '\r' {
+            let blank = c == ' ' || c == '\t';
+            let g = f.glyph(if blank { ' ' } else { c });
+            let adv = f.advance(g) * scale;
+            if !adv.is_finite() {
+                return fail(BAD_ARG, "text: advance");
+            }
+            let n: u32 = if c == '\t' { TAB } else { 1 };
+            for _i in 0..n {
+                items.push(Item { glyph: g, adv, blank });
+            }
+        }
+    }
+    paragraph(f, &items, s, scale, base, step, &mut out)?;
+    out.h = out.lines as f32 * step;
+    if !out.h.is_finite() {
+        return fail(BAD_ARG, "text: height");
+    }
+    Ok(out)
+}
+
+/// layout + outlines, y up; fill with Rule::NonZero
+pub fn text_path<G: Glyphs>(f: &G, t: &str, s: &TextStyle) -> Result<Path, Fail> {
+    let l = layout(f, t, s)?;
+    // `layout` has checked size and per_em
+    let scale = s.size / f.metrics().per_em;
+    // outlines[i] belongs to glyph ids[i]
+    let mut ids: Vec<u32> = Vec::new();
+    let mut outlines: Vec<Path> = Vec::new();
+    let mut out = Path::new();
+    for i in 0..l.glyphs.len() {
+        let p = l.glyphs[i];
+        let mut k: usize = 0;
+        while k < ids.len() && ids[k] != p.glyph {
+            k += 1;
+        }
+        if k == ids.len() {
+            let o = f.outline(p.glyph)?;
+            ids.push(p.glyph);
+            outlines.push(o);
+        }
+        let first = out.segs.len();
+        out.append(&outlines[k], &Affine { a: scale, b: 0.0, c: 0.0, d: scale, e: p.x, f: p.y });
+        for j in first..out.segs.len() {
+            if !seg_finite(out.segs[j]) {
+                return fail(BAD_ARG, "text: outline");
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// spaces in a tab
+const TAB: u32 = 4;
+
+/// one character of a paragraph; `adv` in path units
+#[derive(Clone, Copy)]
+struct Item {
+    glyph: u32,
+    adv: f32,
+    blank: bool,
+}
+
+/// pen position of items[k], given that items[k-1] is at `x` on the same line
+fn pen<G: Glyphs>(f: &G, items: &Vec<Item>, k: usize, x: f32, s: &TextStyle, scale: f32) -> f32 {
+    let a = items[k - 1];
+    x + a.adv + s.tracking + f.kern(a.glyph, items[k].glyph) * scale
+}
+
+/// break one '\n'-free run into lines and place them
+fn paragraph<G: Glyphs>(
+    f: &G,
+    items: &Vec<Item>,
+    s: &TextStyle,
+    scale: f32,
+    base: f32,
+    step: f32,
+    out: &mut Layout,
+) -> Result<(), Fail> {
+    let n = items.len();
+    // current line: items[start..end], `end` is just past its last word
+    let mut start: usize = 0;
+    let mut end: usize = 0;
+    // pen position of items[k - 1]
+    let mut x: f32 = 0.0;
+    let mut width: f32 = 0.0;
+    let mut has_word = false;
+    let mut k: usize = 0;
+    while k < n {
+        let at = if k == start { 0.0 } else { pen(f, items, k, x, s, scale) };
+        if items[k].blank {
+            x = at;
+            k += 1;
+        } else {
+            // measure the whole word from k
+            let mut j = k + 1;
+            let mut last = at;
+            while j < n && !items[j].blank {
+                last = pen(f, items, j, last, s, scale);
+                j += 1;
+            }
+            let right = last + items[j - 1].adv;
+            if !right.is_finite() {
+                return fail(BAD_ARG, "text: width");
+            }
+            if s.wrap > 0.0 && has_word && right > s.wrap {
+                line(f, items, start, end, width, s, scale, base, step, out)?;
+                // the blanks before this word are dropped; it is measured again from 0
+                start = k;
+                end = k;
+                x = 0.0;
+                width = 0.0;
+                has_word = false;
+            } else {
+                x = last;
+                width = right;
+                end = j;
+                has_word = true;
+                k = j;
+            }
+        }
+    }
+    line(f, items, start, end, width, s, scale, base, step, out)
+}
+
+/// place items[start..end] as the next line
+fn line<G: Glyphs>(
+    f: &G,
+    items: &Vec<Item>,
+    start: usize,
+    end: usize,
+    width: f32,
+    s: &TextStyle,
+    scale: f32,
+    base: f32,
+    step: f32,
+    out: &mut Layout,
+) -> Result<(), Fail> {
+    let left = match s.align {
+        Align::Left => 0.0,
+        Align::Center => -0.5 * width,
+        Align::Right => -width,
+    };
+    let y = base - out.lines as f32 * step;
+    if !y.is_finite() {
+        return fail(BAD_ARG, "text: height");
+    }
+    let mut x: f32 = 0.0;
+    for k in start..end {
+        if k > start {
+            x = pen(f, items, k, x, s, scale);
+        }
+        if !items[k].blank {
+            let px = left + x;
+            if !px.is_finite() {
+                return fail(BAD_ARG, "text: position");
+            }
+            out.glyphs.push(Placed { glyph: items[k].glyph, x: px, y });
+        }
+    }
+    if width > out.w {
+        out.w = width;
+    }
+    out.lines = out.lines.saturating_add(1);
+    Ok(())
+}
+
+fn finite2(p: [f32; 2]) -> bool {
+    p[0].is_finite() && p[1].is_finite()
+}
+
+fn seg_finite(s: Seg) -> bool {
+    match s {
+        Seg::Move(a) => finite2(a),
+        Seg::Line(a) => finite2(a),
+        Seg::Quad(a, b) => finite2(a) && finite2(b),
+        Seg::Cubic(a, b, c) => finite2(a) && finite2(b) && finite2(c),
+        Seg::Close => true,
+    }
+}
