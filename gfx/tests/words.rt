@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use gfx::spirv;
+
+const VERTEX: u32 = 0;
+const FRAGMENT: u32 = 4;
+
+// Indices into base(): header 0..5, capability 5, memory model 7, entry point 10,
+// types 15 and 17, function 20, label 25, return 27, function end 28.
+fn base() -> Vec<u32> {
+    vec![
+        0x07230203, 0x00010000, 0, 5, 0,
+        0x00020011, 1,
+        0x0003000e, 0, 1,
+        0x0005000f, 0, 1, 0x6e69616d, 0,
+        0x00020013, 2,
+        0x00030021, 3, 2,
+        0x00050036, 2, 1, 0, 3,
+        0x000200f8, 4,
+        0x000100fd,
+        0x00010038,
+    ]
+}
+
+fn set(i: usize, value: u32) -> Vec<u32> {
+    let mut w = base();
+    w[i] = value;
+    w
+}
+
+// base() without words from..to.
+fn cut(from: usize, to: usize) -> Vec<u32> {
+    let w = base();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < w.len() {
+        if i < from || i >= to {
+            out.push(w[i]);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn add(extra: &[u32]) -> Vec<u32> {
+    let mut w = base();
+    w.extend_from_slice(extra);
+    w
+}
+
+// base() with its entry point cut before the name's terminator.
+fn short_entry() -> Vec<u32> {
+    let mut w = cut(10, 15);
+    w.extend_from_slice(&[0x0004000f, 0, 1, 0x6e69616d]);
+    w
+}
+
+fn main() -> u8 {
+    let mut failed: u8 = 0;
+
+    let good = [
+        ("vertex", base(), VERTEX),
+        ("fragment", set(11, FRAGMENT), FRAGMENT),
+        ("version_1_6", set(1, 0x00010600), VERTEX),
+        ("bound_max", set(3, 0x3FFFFF), VERTEX),
+    ];
+    let mut i = 0;
+    while i < good.len() {
+        if spirv::check(&good[i].1, good[i].2).is_err() {
+            println!("FAIL accept {}", good[i].0);
+            failed = 1;
+        }
+        i += 1;
+    }
+
+    let bad = [
+        ("empty", Vec::<u32>::new(), VERTEX),
+        ("short_header", cut(4, 29), VERTEX),
+        ("header_only", cut(5, 29), VERTEX),
+        ("magic", set(0, 0x03022307), VERTEX),
+        ("version_major", set(1, 0x00020000), VERTEX),
+        ("version_minor", set(1, 0x00010700), VERTEX),
+        ("version_low_byte", set(1, 0x00010001), VERTEX),
+        ("version_high_byte", set(1, 0x01010000), VERTEX),
+        ("bound_zero", set(3, 0), VERTEX),
+        ("bound_large", set(3, 0x400000), VERTEX),
+        ("schema", set(4, 1), VERTEX),
+        ("count_zero", set(27, 0x000000fd), VERTEX),
+        ("count_overrun", set(28, 0x00020038), VERTEX),
+        ("trailing_overrun", add(&[0x00040000]), VERTEX),
+        ("no_entry", cut(10, 15), VERTEX),
+        ("two_entries", add(&[0x0005000f, 0, 1, 0x6e69616d, 0]), VERTEX),
+        ("entry_short", short_entry(), VERTEX),
+        ("entry_name", set(13, 0x6e69616e), VERTEX),
+        ("entry_unterminated", set(14, 0x00000078), VERTEX),
+        ("model", base(), FRAGMENT),
+        ("no_capability", cut(5, 7), VERTEX),
+        ("other_capability", set(6, 0), VERTEX),
+        ("capability_short", add(&[0x00010011]), VERTEX),
+        ("no_memory_model", cut(7, 10), VERTEX),
+        ("memory_model_short", add(&[0x0001000e]), VERTEX),
+        ("unclosed_function", cut(28, 29), VERTEX),
+        ("stray_end", add(&[0x00010038]), VERTEX),
+        ("nested_function", set(27, 0x00010036), VERTEX),
+    ];
+    let mut i = 0;
+    while i < bad.len() {
+        if spirv::check(&bad[i].1, bad[i].2).is_ok() {
+            println!("FAIL reject {}", bad[i].0);
+            failed = 1;
+        }
+        i += 1;
+    }
+    failed
+}

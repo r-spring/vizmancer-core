@@ -1,0 +1,438 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Device, mapped buffers, images. Source: public Vulkan 1.3 specification.
+use std::cell::Cell;
+use std::rc::Rc;
+
+use crate::vk::*;
+use crate::{fail, vkr, Caps, Fail, Fmt, Swz, E_ARG, E_DEVICE, E_LIMIT};
+
+const ERROR_INCOMPATIBLE_DRIVER: i32 = -9;
+const API_VARIANT: u32 = 0x2000_0000;
+const LAYER: &[u8; 28] = b"VK_LAYER_KHRONOS_validation\0";
+// Other memory types need features or usages that are never enabled here.
+const PLAIN_MEMORY: u32 = 0xf;
+
+pub(crate) struct Dev {
+    pub(crate) instance: Instance,
+    pub(crate) pd: PhysicalDevice,
+    pub(crate) device: Device,
+    pub(crate) queue: Queue,
+    pub(crate) family: u32,
+    pub(crate) max_dim: u32,
+    pub(crate) max_ubo: u32,
+    pub(crate) ubo_align: u64,
+    pub(crate) max_tex: u32,
+    pub(crate) mem: PhysicalDeviceMemoryProperties,
+    max_allocs: u32,
+    allocs: Cell<u32>,
+}
+
+impl Drop for Dev {
+    fn drop(&mut self) {
+        if !self.device.is_null() {
+            let _ = device_wait_idle(self.device);
+            destroy_device(self.device);
+        }
+        if !self.instance.is_null() {
+            destroy_instance(self.instance);
+        }
+    }
+}
+
+fn least(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+fn rank(device_type: u32) -> u32 {
+    if device_type == PHYSICAL_DEVICE_TYPE_DISCRETE_GPU {
+        5
+    } else if device_type == PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU {
+        4
+    } else if device_type == PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU {
+        3
+    } else if device_type == PHYSICAL_DEVICE_TYPE_CPU {
+        2
+    } else {
+        1
+    }
+}
+
+fn graphics_family(pd: PhysicalDevice) -> Option<u32> {
+    let mut families = [QueueFamilyProperties::new(); 16];
+    let mut count: u32 = 16;
+    get_physical_device_queue_family_properties(pd, &mut count, &mut families);
+    let mut i: u32 = 0;
+    while i < count && i < 16 {
+        let f = families[i as usize];
+        if f.queue_flags & QUEUE_GRAPHICS_BIT != 0 && f.queue_count > 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+// The first allowed type with all of `need`.
+fn memory_type(mem: &PhysicalDeviceMemoryProperties, bits: u32, need: u32) -> Option<u32> {
+    let mut i: u32 = 0;
+    while i < mem.memory_type_count && i < 32 {
+        let flags = mem.memory_types[i as usize].property_flags;
+        if (bits >> i) & 1 == 1 && flags & need == need && flags & !PLAIN_MEMORY == 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+impl Dev {
+    pub(crate) fn new(validate: bool) -> Result<Rc<Dev>, Fail> {
+        let mut dev = Dev {
+            instance: Instance::null(),
+            pd: PhysicalDevice::null(),
+            device: Device::null(),
+            queue: Queue::null(),
+            family: 0,
+            max_dim: 0,
+            max_ubo: 0,
+            ubo_align: 1,
+            max_tex: 0,
+            mem: PhysicalDeviceMemoryProperties::new(),
+            max_allocs: 0,
+            allocs: Cell::new(0),
+        };
+
+        let app = ApplicationInfo::new(API_1_3);
+        let layer: &[u8; 28] = LAYER;
+        let info = if validate {
+            InstanceCreateInfo::new(&app, 1, Some(&layer))
+        } else {
+            InstanceCreateInfo::new(&app, 0, None)
+        };
+        let mut instance = Instance::null();
+        let r = create_instance(&info, &mut instance);
+        if r == ERROR_INCOMPATIBLE_DRIVER {
+            return Err(fail(E_DEVICE, "no Vulkan driver"));
+        }
+        vkr(r, "vkCreateInstance")?;
+        dev.instance = instance;
+
+        let mut pds = [PhysicalDevice::null(); 16];
+        let mut count: u32 = 16;
+        let r = enumerate_physical_devices(instance, &mut count, &mut pds);
+        if r != INCOMPLETE {
+            vkr(r, "vkEnumeratePhysicalDevices")?;
+        }
+        let mut best: u32 = 0;
+        let mut i: u32 = 0;
+        while i < count && i < 16 {
+            let pd = pds[i as usize];
+            i += 1;
+            let mut props = PhysicalDeviceProperties::new();
+            get_physical_device_properties(pd, &mut props);
+            let score = rank(props.device_type);
+            if props.api_version < API_1_3 || props.api_version >= API_VARIANT || score <= best {
+                continue;
+            }
+            let Some(family) = graphics_family(pd) else {
+                continue;
+            };
+            best = score;
+            dev.pd = pd;
+            dev.family = family;
+            let l = &props.limits;
+            // A texture is also a render target.
+            dev.max_dim = least(
+                l.max_image_dimension_2d,
+                least(l.max_framebuffer_width, l.max_framebuffer_height),
+            );
+            dev.max_ubo = l.max_uniform_buffer_range;
+            dev.ubo_align = l.min_uniform_buffer_offset_alignment;
+            // The uniform block and the color target count as stage resources too.
+            let res = l.max_per_stage_resources;
+            let free = if res > 2 { res - 2 } else { 0 };
+            let stage = least(
+                l.max_per_stage_descriptor_samplers,
+                l.max_per_stage_descriptor_sampled_images,
+            );
+            let set = least(l.max_descriptor_set_samplers, l.max_descriptor_set_sampled_images);
+            dev.max_tex = least(free, least(stage, set));
+            dev.max_allocs = l.max_memory_allocation_count;
+        }
+        if best == 0 {
+            return Err(fail(E_DEVICE, "no Vulkan 1.3 device with a graphics queue"));
+        }
+        let mut mem = PhysicalDeviceMemoryProperties::new();
+        get_physical_device_memory_properties(dev.pd, &mut mem);
+        dev.mem = mem;
+
+        let priorities: [f32; 1] = [1.0];
+        let queue_info = DeviceQueueCreateInfo::new(dev.family, &priorities);
+        let features = PhysicalDeviceVulkan13Features::new();
+        let device_info = DeviceCreateInfo::new(&features, &queue_info);
+        let mut device = Device::null();
+        vkr(create_device(dev.pd, &device_info, &mut device), "vkCreateDevice")?;
+        dev.device = device;
+        let mut queue = Queue::null();
+        get_device_queue(device, dev.family, &mut queue);
+        dev.queue = queue;
+        Ok(Rc::new(dev))
+    }
+
+    // A type with `want` if there is one, else one with `need`.
+    fn alloc(&self, req: &MemoryRequirements, need: u32, want: u32) -> Result<DeviceMemory, Fail> {
+        let n = self.allocs.get();
+        if n >= self.max_allocs {
+            return Err(fail(E_LIMIT, "too many device allocations"));
+        }
+        let mut kind = memory_type(&self.mem, req.memory_type_bits, want);
+        if kind.is_none() {
+            kind = memory_type(&self.mem, req.memory_type_bits, need);
+        }
+        let Some(index) = kind else {
+            return Err(fail(E_LIMIT, "no suitable memory type"));
+        };
+        let info = MemoryAllocateInfo::new(req.size, index);
+        let mut mem = DeviceMemory::null();
+        vkr(allocate_memory(self.device, &info, &mut mem), "vkAllocateMemory")?;
+        self.allocs.set(n + 1);
+        Ok(mem)
+    }
+
+    fn free(&self, mem: DeviceMemory) {
+        if !mem.is_null() {
+            free_memory(self.device, mem);
+            let n = self.allocs.get();
+            if n > 0 {
+                self.allocs.set(n - 1);
+            }
+        }
+    }
+}
+
+/// A buffer in host-coherent memory, mapped for its whole life.
+pub(crate) struct HostBuf {
+    pub(crate) dev: Rc<Dev>,
+    pub(crate) buf: Buffer,
+    mem: DeviceMemory,
+    map: Option<Mapped>,
+    pub(crate) size: u64,
+}
+
+impl Drop for HostBuf {
+    fn drop(&mut self) {
+        if let Some(map) = self.map.take() {
+            unmap_memory(self.dev.device, self.mem, map);
+        }
+        destroy_buffer(self.dev.device, self.buf);
+        self.dev.free(self.mem);
+    }
+}
+
+impl HostBuf {
+    pub(crate) fn new(dev: &Rc<Dev>, size: u64, usage: u32, cached: bool) -> Result<HostBuf, Fail> {
+        if size == 0 {
+            return Err(fail(E_ARG, "empty buffer"));
+        }
+        let device = dev.device;
+        let mut h = HostBuf {
+            dev: Rc::clone(dev),
+            buf: Buffer::null(),
+            mem: DeviceMemory::null(),
+            map: None,
+            size,
+        };
+        let info = BufferCreateInfo::new(size, usage);
+        let mut buf = Buffer::null();
+        vkr(create_buffer(device, &info, &mut buf), "vkCreateBuffer")?;
+        h.buf = buf;
+
+        let mut req = MemoryRequirements::new();
+        get_buffer_memory_requirements(device, buf, &mut req);
+        let need = MEMORY_PROPERTY_HOST_VISIBLE_BIT | MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let want = if cached { need | MEMORY_PROPERTY_HOST_CACHED_BIT } else { need };
+        let mem = dev.alloc(&req, need, want)?;
+        h.mem = mem;
+        vkr(bind_buffer_memory(device, buf, mem), "vkBindBufferMemory")?;
+        match map_memory(device, mem, size) {
+            Ok(map) => h.map = Some(map),
+            Err(r) => return Err(crate::vk_fail(r, "vkMapMemory")),
+        }
+        Ok(h)
+    }
+
+    pub(crate) fn write(&self, off: u64, data: &[u8]) -> Result<(), Fail> {
+        let done = match &self.map {
+            Some(map) => poke(map, off, data),
+            None => false,
+        };
+        in_bounds(done)
+    }
+
+    pub(crate) fn read(&self, off: u64, out: &mut [u8]) -> Result<(), Fail> {
+        let done = match &self.map {
+            Some(map) => peek(map, off, out),
+            None => false,
+        };
+        in_bounds(done)
+    }
+}
+
+fn in_bounds(done: bool) -> Result<(), Fail> {
+    if done { Ok(()) } else { Err(fail(E_ARG, "buffer range out of bounds")) }
+}
+
+/// What an image was last used for.
+#[derive(Clone, Copy)]
+pub(crate) enum Use {
+    Undef,
+    CopyDst,
+    CopySrc,
+    Sampled,
+    Target,
+}
+
+impl Use {
+    // Layout, stages, accesses.
+    pub(crate) fn sync(self) -> (u32, u64, u64) {
+        match self {
+            Use::Undef => (IMAGE_LAYOUT_UNDEFINED, PIPELINE_STAGE_2_NONE, ACCESS_2_NONE),
+            Use::CopyDst => (
+                IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                ACCESS_2_TRANSFER_WRITE_BIT,
+            ),
+            Use::CopySrc => (
+                IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                ACCESS_2_TRANSFER_READ_BIT,
+            ),
+            Use::Sampled => (
+                IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            ),
+            Use::Target => (
+                IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            ),
+        }
+    }
+}
+
+pub(crate) struct Img {
+    pub(crate) dev: Rc<Dev>,
+    pub(crate) image: Image,
+    pub(crate) view: ImageView,
+    mem: DeviceMemory,
+    pub(crate) w: u32,
+    pub(crate) h: u32,
+    pub(crate) fmt: Fmt,
+    // Whether the device can filter this format.
+    pub(crate) linear: bool,
+    pub(crate) layout: Cell<Use>,
+}
+
+impl Drop for Img {
+    fn drop(&mut self) {
+        destroy_image_view(self.dev.device, self.view);
+        destroy_image(self.dev.device, self.image);
+        self.dev.free(self.mem);
+    }
+}
+
+impl Img {
+    pub(crate) fn new(dev: &Rc<Dev>, w: u32, h: u32, fmt: Fmt) -> Result<Img, Fail> {
+        if w == 0 || h == 0 {
+            return Err(fail(E_ARG, "texture: zero size"));
+        }
+        if w > dev.max_dim || h > dev.max_dim {
+            return Err(fail(E_LIMIT, "texture: too large"));
+        }
+        let format = fmt.code();
+        let have = features(dev, fmt);
+        let need = FORMAT_FEATURE_SAMPLED_IMAGE_BIT
+            | FORMAT_FEATURE_TRANSFER_SRC_BIT
+            | FORMAT_FEATURE_TRANSFER_DST_BIT;
+        if have & need != need {
+            return Err(fail(E_LIMIT, "texture: format not supported by the device"));
+        }
+
+        let device = dev.device;
+        let mut img = Img {
+            dev: Rc::clone(dev),
+            image: Image::null(),
+            view: ImageView::null(),
+            mem: DeviceMemory::null(),
+            w,
+            h,
+            fmt,
+            linear: have & FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT != 0,
+            layout: Cell::new(Use::Undef),
+        };
+        let mut usage =
+            IMAGE_USAGE_SAMPLED_BIT | IMAGE_USAGE_TRANSFER_SRC_BIT | IMAGE_USAGE_TRANSFER_DST_BIT;
+        // `pass` refuses other formats, so no such image is ever a target.
+        if have & FORMAT_FEATURE_COLOR_ATTACHMENT_BIT != 0 {
+            usage |= IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        }
+        let info = ImageCreateInfo::new(format, w, h, usage);
+        let mut image = Image::null();
+        vkr(create_image(device, &info, &mut image), "vkCreateImage")?;
+        img.image = image;
+
+        let mut req = MemoryRequirements::new();
+        get_image_memory_requirements(device, image, &mut req);
+        let mem = dev.alloc(&req, 0, MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?;
+        img.mem = mem;
+        vkr(bind_image_memory(device, image, mem), "vkBindImageMemory")?;
+
+        img.view = make_view(dev, image, format, ComponentMapping::identity())?;
+        Ok(img)
+    }
+}
+
+fn make_view(dev: &Dev, image: Image, format: u32, map: ComponentMapping) -> Result<ImageView, Fail> {
+    let info = ImageViewCreateInfo::new(image, format, map);
+    let mut view = ImageView::null();
+    vkr(create_image_view(dev.device, &info, &mut view), "vkCreateImageView")?;
+    Ok(view)
+}
+
+fn features(dev: &Dev, fmt: Fmt) -> u32 {
+    let mut props = FormatProperties::new();
+    get_physical_device_format_properties(dev.pd, fmt.code(), &mut props);
+    props.optimal_tiling_features
+}
+
+pub(crate) fn caps(dev: &Dev, fmt: Fmt) -> Caps {
+    let f = features(dev, fmt);
+    Caps {
+        sample: f & FORMAT_FEATURE_SAMPLED_IMAGE_BIT != 0,
+        filter_linear: f & FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT != 0,
+        render: f & FORMAT_FEATURE_COLOR_ATTACHMENT_BIT != 0,
+        blend: f & FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT != 0,
+    }
+}
+
+/// A view for sampling with rearranged channels. A target needs the image's own view.
+pub(crate) struct SwzView {
+    img: Rc<Img>,
+    pub(crate) view: ImageView,
+}
+
+impl Drop for SwzView {
+    fn drop(&mut self) {
+        destroy_image_view(self.img.dev.device, self.view);
+    }
+}
+
+impl SwzView {
+    pub(crate) fn new(img: &Rc<Img>, s: [Swz; 4]) -> Result<SwzView, Fail> {
+        let map = ComponentMapping { r: s[0].code(), g: s[1].code(), b: s[2].code(), a: s[3].code() };
+        let view = make_view(&img.dev, img.image, img.fmt.code(), map)?;
+        Ok(SwzView { img: Rc::clone(img), view })
+    }
+}

@@ -1,0 +1,888 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! End-to-end tests of the public gfx API. Exit 0 = all pass or SKIP.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use gfx::{E_DEVICE, Fail, Fmt, Gpu, Pass, Swz, Tex};
+
+// <spirv>
+// Tiny SPIR-V 1.3 assembler (opcodes and enums from the SPIR-V specification).
+
+fn op(words: &mut Vec<u32>, opcode: u32, args: &[u32]) {
+    words.push(((args.len() as u32 + 1) << 16) | opcode);
+    let mut i = 0;
+    while i < args.len() {
+        words.push(args[i]);
+        i += 1;
+    }
+}
+
+const MAIN0: u32 = 0x6E69_616D; // "main"
+const ONE: u32 = 0x3F80_0000; // 1.0f
+const TWO: u32 = 0x4000_0000; // 2.0f
+
+fn module_head() -> Vec<u32> {
+    let mut w = Vec::new();
+    w.push(0x0723_0203);
+    w.push(0x0001_0300);
+    w.push(0);
+    w.push(64); // id bound
+    w.push(0);
+    op(&mut w, 17, &[1]); // Capability Shader
+    op(&mut w, 14, &[0, 1]); // MemoryModel Logical GLSL450
+    w
+}
+
+/// Fullscreen triangle from VertexIndex; loc0 uv, (0,0) = first texel of row 0 (bottom-left).
+fn vertex() -> Vec<u32> {
+    let mut m = module_head();
+    let w = &mut m;
+    op(w, 15, &[0, 20, MAIN0, 0, 10, 11, 12]); // EntryPoint Vertex
+    op(w, 71, &[10, 11, 42]); // BuiltIn VertexIndex
+    op(w, 71, &[11, 11, 0]); // BuiltIn Position
+    op(w, 71, &[12, 30, 0]); // Location 0
+    op(w, 19, &[1]); // void
+    op(w, 33, &[2, 1]); // fn void()
+    op(w, 22, &[3, 32]); // float
+    op(w, 23, &[4, 3, 2]); // vec2
+    op(w, 23, &[5, 3, 4]); // vec4
+    op(w, 21, &[6, 32, 1]); // int
+    op(w, 32, &[7, 1, 6]); // ptr Input int
+    op(w, 32, &[8, 3, 5]); // ptr Output vec4
+    op(w, 32, &[9, 3, 4]); // ptr Output vec2
+    op(w, 59, &[7, 10, 1]);
+    op(w, 59, &[8, 11, 3]);
+    op(w, 59, &[9, 12, 3]);
+    op(w, 43, &[6, 13, 1]);
+    op(w, 43, &[6, 14, 2]);
+    op(w, 43, &[3, 15, ONE]);
+    op(w, 43, &[3, 16, TWO]);
+    op(w, 43, &[3, 17, 0]);
+    op(w, 54, &[1, 20, 0, 2]);
+    op(w, 248, &[21]);
+    op(w, 61, &[6, 22, 10]); // i = VertexIndex
+    op(w, 196, &[6, 23, 22, 13]); // i << 1
+    op(w, 199, &[6, 24, 23, 14]); // & 2
+    op(w, 111, &[3, 25, 24]); // u
+    op(w, 199, &[6, 26, 22, 14]); // i & 2
+    op(w, 111, &[3, 27, 26]); // v
+    op(w, 80, &[4, 28, 25, 27]); // uv
+    op(w, 62, &[12, 28]);
+    op(w, 133, &[3, 29, 25, 16]); // u*2
+    op(w, 131, &[3, 30, 29, 15]); // -1
+    op(w, 133, &[3, 31, 27, 16]);
+    op(w, 131, &[3, 32, 31, 15]);
+    op(w, 80, &[5, 33, 30, 32, 17, 15]);
+    op(w, 62, &[11, 33]);
+    op(w, 253, &[]);
+    op(w, 56, &[]);
+    m
+}
+
+const FS_GRADIENT: u32 = 0; // (u, v, 0, 1)
+const FS_COLOR: u32 = 1; // b0.c
+const FS_TIME: u32 = 2; // (push.time, 0, 0, 1)
+const FS_COPY: u32 = 3; // tex(b1)
+const FS_MIX: u32 = 4; // a=tex(b1), b=tex(b2): a + (b - a) * b0.c.x
+const FS_ADD: u32 = 5; // tex(b1) + b0.c
+
+fn fragment(kind: u32) -> Vec<u32> {
+    let ubo = kind == FS_COLOR || kind == FS_MIX || kind == FS_ADD;
+    let pc = kind == FS_TIME;
+    let tex = kind == FS_COPY || kind == FS_MIX || kind == FS_ADD;
+    let two = kind == FS_MIX;
+    let mut m = module_head();
+    let w = &mut m;
+    op(w, 15, &[4, 10, MAIN0, 0, 8, 9]); // EntryPoint Fragment
+    op(w, 16, &[10, 7]); // OriginUpperLeft
+    op(w, 71, &[8, 30, 0]);
+    op(w, 71, &[9, 30, 0]);
+    if ubo {
+        op(w, 71, &[16, 2]); // Block
+        op(w, 72, &[16, 0, 35, 0]); // member 0 Offset 0
+        op(w, 71, &[18, 34, 0]); // set 0
+        op(w, 71, &[18, 33, 0]); // binding 0
+    }
+    if pc {
+        op(w, 71, &[20, 2]);
+        op(w, 72, &[20, 0, 35, 0]);
+    }
+    if tex {
+        op(w, 71, &[27, 34, 0]);
+        op(w, 71, &[27, 33, 1]);
+    }
+    if two {
+        op(w, 71, &[28, 34, 0]);
+        op(w, 71, &[28, 33, 2]);
+    }
+    op(w, 19, &[1]);
+    op(w, 33, &[2, 1]);
+    op(w, 22, &[3, 32]);
+    op(w, 23, &[4, 3, 2]);
+    op(w, 23, &[5, 3, 4]);
+    op(w, 32, &[6, 1, 4]);
+    op(w, 32, &[7, 3, 5]);
+    op(w, 59, &[6, 8, 1]);
+    op(w, 59, &[7, 9, 3]);
+    op(w, 21, &[12, 32, 1]);
+    op(w, 43, &[12, 13, 0]);
+    op(w, 43, &[3, 14, 0]);
+    op(w, 43, &[3, 15, ONE]);
+    if ubo {
+        op(w, 30, &[16, 5]);
+        op(w, 32, &[17, 2, 16]);
+        op(w, 59, &[17, 18, 2]);
+        op(w, 32, &[19, 2, 5]);
+    }
+    if pc {
+        op(w, 30, &[20, 3]);
+        op(w, 32, &[21, 9, 20]);
+        op(w, 59, &[21, 22, 9]);
+        op(w, 32, &[23, 9, 3]);
+    }
+    if tex {
+        op(w, 25, &[24, 3, 1, 0, 0, 0, 1, 0]); // image 2D
+        op(w, 27, &[25, 24]);
+        op(w, 32, &[26, 0, 25]);
+        op(w, 59, &[26, 27, 0]);
+        if two {
+            op(w, 59, &[26, 28, 0]);
+        }
+    }
+    op(w, 54, &[1, 10, 0, 2]);
+    op(w, 248, &[11]);
+    op(w, 61, &[4, 30, 8]); // uv
+    if ubo {
+        op(w, 65, &[19, 31, 18, 13]);
+        op(w, 61, &[5, 32, 31]); // c
+    }
+    if tex {
+        op(w, 61, &[25, 33, 27]);
+        op(w, 87, &[5, 34, 33, 30]); // a
+    }
+    if kind == FS_GRADIENT {
+        op(w, 81, &[3, 35, 30, 0]);
+        op(w, 81, &[3, 36, 30, 1]);
+        op(w, 80, &[5, 40, 35, 36, 14, 15]);
+        op(w, 62, &[9, 40]);
+    } else if kind == FS_COLOR {
+        op(w, 62, &[9, 32]);
+    } else if kind == FS_TIME {
+        op(w, 65, &[23, 37, 22, 13]);
+        op(w, 61, &[3, 38, 37]);
+        op(w, 80, &[5, 40, 38, 14, 14, 15]);
+        op(w, 62, &[9, 40]);
+    } else if kind == FS_COPY {
+        op(w, 62, &[9, 34]);
+    } else if kind == FS_MIX {
+        op(w, 61, &[25, 41, 28]);
+        op(w, 87, &[5, 42, 41, 30]); // b
+        op(w, 81, &[3, 43, 32, 0]); // weight
+        op(w, 131, &[5, 44, 42, 34]);
+        op(w, 142, &[5, 45, 44, 43]);
+        op(w, 129, &[5, 46, 34, 45]);
+        op(w, 62, &[9, 46]);
+    } else {
+        op(w, 129, &[5, 47, 34, 32]);
+        op(w, 62, &[9, 47]);
+    }
+    op(w, 253, &[]);
+    op(w, 56, &[]);
+    m
+}
+// </spirv>
+
+// ---- helpers
+
+fn ck<T>(r: Result<T, Fail>, what: &str) -> Result<T, String> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(f) => Err(format!("{what}: {} {}", f.code, f.msg)),
+    }
+}
+
+fn need(cond: bool, what: &str) -> Result<(), String> {
+    if cond { Ok(()) } else { Err(format!("{what}")) }
+}
+
+fn gpu(validate: bool) -> Result<Gpu, String> {
+    ck(Gpu::new(validate), "Gpu::new")
+}
+
+fn make_pass(g: &mut Gpu, kind: u32, out: Fmt) -> Result<Pass, String> {
+    let vs = vertex();
+    let fs = fragment(kind);
+    let n_tex: u32 = if kind == FS_MIX {
+        2
+    } else if kind == FS_COPY || kind == FS_ADD {
+        1
+    } else {
+        0
+    };
+    let ubo_len: u32 = if kind == FS_COLOR || kind == FS_MIX || kind == FS_ADD { 16 } else { 0 };
+    ck(g.pass(&vs, &fs, n_tex, ubo_len, out), "pass")
+}
+
+fn bpp(fmt: Fmt) -> usize {
+    fmt.bytes() as usize
+}
+
+fn pattern(len: usize, seed: usize) -> Vec<u8> {
+    let mut v = Vec::new();
+    let mut i = 0;
+    while i < len {
+        v.push(((i * 37 + i / 7 + seed) % 251) as u8);
+        i += 1;
+    }
+    v
+}
+
+fn solid(pixels: usize, c: [u8; 4]) -> Vec<u8> {
+    let mut v = Vec::new();
+    let mut i = 0;
+    while i < pixels * 4 {
+        v.push(c[i % 4]);
+        i += 1;
+    }
+    v
+}
+
+/// std140 vec4.
+fn vec4(x: f32, y: f32, z: f32, t: f32) -> Vec<u8> {
+    let c = [x, y, z, t];
+    let mut v = Vec::new();
+    let mut i = 0;
+    while i < 16 {
+        let b = c[i / 4].to_le_bytes();
+        v.push(b[i % 4]);
+        i += 1;
+    }
+    v
+}
+
+/// 32-byte push block with `time` set.
+fn push_time(time: f32) -> Vec<u8> {
+    let b = time.to_le_bytes();
+    let mut v = Vec::new();
+    let mut i = 0;
+    while i < 32 {
+        v.push(if i < 4 { b[i] } else { 0 });
+        i += 1;
+    }
+    v
+}
+
+fn float_at(px: &[u8], i: usize) -> f32 {
+    f32::from_le_bytes([px[4 * i], px[4 * i + 1], px[4 * i + 2], px[4 * i + 3]])
+}
+
+fn same(got: &[u8], want: &[u8], what: &str) -> Result<(), String> {
+    if got.len() != want.len() {
+        return Err(format!("{what}: length {} want {}", got.len(), want.len()));
+    }
+    let mut i = 0;
+    while i < got.len() {
+        if got[i] != want[i] {
+            return Err(format!("{what}: byte {i} is {} want {}", got[i], want[i]));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Every pixel within `tol` of `c`.
+fn all_near(got: &[u8], c: [u8; 4], tol: i32, what: &str) -> Result<(), String> {
+    need(got.len() >= 4 && got.len() % 4 == 0, what)?;
+    let mut i = 0;
+    while i < got.len() {
+        let d = got[i] as i32 - c[i % 4] as i32;
+        if d > tol || d < -tol {
+            return Err(format!("{what}: byte {i} is {} want {}", got[i], c[i % 4]));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn want_err<T>(r: Result<T, Fail>, what: &str) -> Result<(), String> {
+    match r {
+        Ok(_) => Err(format!("{what}: no error")),
+        Err(_) => Ok(()),
+    }
+}
+
+/// A full upload, draw and readback still succeeds.
+fn works(g: &mut Gpu, after: &str) -> Result<(), String> {
+    let a = ck(g.texture(3, 3, Fmt::Rgba8), after)?;
+    let b = ck(g.texture(3, 3, Fmt::Rgba8), after)?;
+    let copy = make_pass(g, FS_COPY, Fmt::Rgba8)?;
+    let data = pattern(36, 5);
+    ck(g.upload(&a, &data), after)?;
+    ck(g.run(&copy, &b, &[&a], &[], &[]), after)?;
+    let got = ck(g.readback(&b), after)?;
+    same(&got, &data, after)
+}
+
+fn rejected<T>(g: &mut Gpu, r: Result<T, Fail>, what: &str) -> Result<(), String> {
+    want_err(r, what)?;
+    works(g, what)
+}
+
+// ---- cases
+
+fn fresh_is_black(v: bool) -> Result<(), String> {
+    let mut g = gpu(v)?;
+    let fmts = [
+        Fmt::R8,
+        Fmt::R16,
+        Fmt::R16f,
+        Fmt::R32f,
+        Fmt::Rg8,
+        Fmt::Rg16,
+        Fmt::Rg16f,
+        Fmt::Rg32f,
+        Fmt::Rgba8,
+        Fmt::Rgba16,
+        Fmt::Rgba16f,
+        Fmt::Rgba32f,
+        Fmt::Rgb10a2,
+        Fmt::Rg11b10f,
+        Fmt::Rgba8Srgb,
+    ];
+    let mut k = 0;
+    while k < 15 {
+        let fmt = fmts[k];
+        let t = ck(g.texture(7, 5, fmt), "texture")?;
+        let got = ck(g.readback(&t), "readback")?;
+        need(got.len() == 35 * bpp(fmt), "length")?;
+        let mut i = 0;
+        while i < got.len() {
+            need(got[i] == 0, "nonzero byte")?;
+            i += 1;
+        }
+        k += 1;
+    }
+    Ok(())
+}
+
+fn round_trip(v: bool) -> Result<(), String> {
+    let mut g = gpu(v)?;
+    let fmts = [
+        Fmt::R8,
+        Fmt::R16,
+        Fmt::R16f,
+        Fmt::R32f,
+        Fmt::Rg8,
+        Fmt::Rg16,
+        Fmt::Rg16f,
+        Fmt::Rg32f,
+        Fmt::Rgba8,
+        Fmt::Rgba16,
+        Fmt::Rgba16f,
+        Fmt::Rgba32f,
+        Fmt::Rgb10a2,
+        Fmt::Rg11b10f,
+        Fmt::Rgba8Srgb,
+    ];
+    let mut k = 0;
+    while k < 15 {
+        let fmt = fmts[k];
+        let t = ck(g.texture(7, 5, fmt), "texture")?;
+        let first = pattern(35 * bpp(fmt), 1);
+        ck(g.upload(&t, &first), "upload")?;
+        let got = ck(g.readback(&t), "readback")?;
+        same(&got, &first, "first")?;
+        // second upload after a readback replaces the content
+        let second = pattern(35 * bpp(fmt), 99);
+        ck(g.upload(&t, &second), "upload 2")?;
+        let got2 = ck(g.readback(&t), "readback 2")?;
+        same(&got2, &second, "second")?;
+        k += 1;
+    }
+    Ok(())
+}
+
+fn gradient(v: bool) -> Result<(), String> {
+    let mut g = gpu(v)?;
+    let t = ck(g.texture(8, 8, Fmt::Rgba8), "texture")?;
+    let p = make_pass(&mut g, FS_GRADIENT, Fmt::Rgba8)?;
+    ck(g.run(&p, &t, &[], &[], &[]), "run")?;
+    let px = ck(g.readback(&t), "readback")?;
+    need(px.len() == 256, "length")?;
+    // centres: 0.5/8*255 = 15.9, 7.5/8*255 = 239.1
+    all_near(&px[0..4], [16, 16, 0, 255], 1, "row 0 left")?;
+    all_near(&px[28..32], [239, 16, 0, 255], 1, "row 0 right")?;
+    all_near(&px[224..228], [16, 239, 0, 255], 1, "last row left")?;
+    all_near(&px[252..256], [239, 239, 0, 255], 1, "last row right")
+}
+
+fn ubo_color(v: bool) -> Result<(), String> {
+    let mut g = gpu(v)?;
+    let a = ck(g.texture(4, 3, Fmt::Rgba8), "texture")?;
+    let b = ck(g.texture(4, 3, Fmt::Rgba8), "texture")?;
+    let p = make_pass(&mut g, FS_COLOR, Fmt::Rgba8)?;
+    // two draws in one batch, each with its own uniform data
+    ck(g.run(&p, &a, &[], &vec4(1.0, 0.0, 0.2, 1.0), &[]), "run a")?;
+    ck(g.run(&p, &b, &[], &vec4(0.0, 0.4, 1.0, 0.0), &[]), "run b")?;
+    let pa = ck(g.readback(&a), "readback a")?;
+    let pb = ck(g.readback(&b), "readback b")?;
+    all_near(&pa, [255, 0, 51, 255], 1, "a")?;
+    all_near(&pb, [0, 102, 255, 0], 1, "b")
+}
+
+fn push_constants(v: bool) -> Result<(), String> {
+    let mut g = gpu(v)?;
+    let a = ck(g.texture(4, 4, Fmt::Rgba32f), "texture")?;
+    let b = ck(g.texture(4, 4, Fmt::Rgba32f), "texture")?;
+    let p = make_pass(&mut g, FS_TIME, Fmt::Rgba32f)?;
+    ck(g.run(&p, &a, &[], &[], &push_time(2.5)), "run a")?;
+    ck(g.run(&p, &b, &[], &[], &push_time(-7.0)), "run b")?;
+    let pa = ck(g.readback(&a), "readback a")?;
+    let pb = ck(g.readback(&b), "readback b")?;
+    need(float_at(&pa, 0) == 2.5 && float_at(&pa, 60) == 2.5, "time a")?;
+    need(float_at(&pa, 1) == 0.0 && float_at(&pa, 3) == 1.0, "other channels")?;
+    need(float_at(&pb, 0) == -7.0, "time b")?;
+    // empty push means zeros, not the previous values
+    ck(g.run(&p, &a, &[], &[], &[]), "run empty")?;
+    let pz = ck(g.readback(&a), "readback empty")?;
+    need(float_at(&pz, 0) == 0.0 && float_at(&pz, 3) == 1.0, "empty push")
+}
+
+fn copy_exact(v: bool) -> Result<(), String> {
+    let mut g = gpu(v)?;
+    let a = ck(g.texture(7, 5, Fmt::Rgba8), "texture")?;
+    let b = ck(g.texture(7, 5, Fmt::Rgba8), "texture")?;
+    let p = make_pass(&mut g, FS_COPY, Fmt::Rgba8)?;
+    let data = pattern(140, 3);
+    ck(g.upload(&a, &data), "upload")?;
+    ck(g.run(&p, &b, &[&a], &[], &[]), "run")?;
+    let got = ck(g.readback(&b), "readback dst")?;
+    same(&got, &data, "dst")?;
+    let src = ck(g.readback(&a), "readback src")?;
+    same(&src, &data, "src unchanged")
+}
+
+fn mix_two(v: bool) -> Result<(), String> {
+    let mut g = gpu(v)?;
+    let a = ck(g.texture(4, 4, Fmt::Rgba8), "texture")?;
+    let b = ck(g.texture(4, 4, Fmt::Rgba8), "texture")?;
+    let d = ck(g.texture(4, 4, Fmt::Rgba8), "texture")?;
+    let p = make_pass(&mut g, FS_MIX, Fmt::Rgba8)?;
+    ck(g.upload(&a, &solid(16, [200, 0, 100, 255])), "upload a")?;
+    ck(g.upload(&b, &solid(16, [0, 100, 200, 255])), "upload b")?;
+    ck(g.run(&p, &d, &[&a, &b], &vec4(0.25, 0.0, 0.0, 0.0), &[]), "run")?;
+    let got = ck(g.readback(&d), "readback")?;
+    all_near(&got, [150, 25, 125, 255], 1, "a,b")?;
+    ck(g.run(&p, &d, &[&b, &a], &vec4(0.25, 0.0, 0.0, 0.0), &[]), "run swapped")?;
+    let got2 = ck(g.readback(&d), "readback swapped")?;
+    all_near(&got2, [50, 75, 175, 255], 1, "b,a")?;
+    // the same texture may fill both slots
+    ck(g.run(&p, &d, &[&a, &a], &vec4(0.25, 0.0, 0.0, 0.0), &[]), "run repeated")?;
+    let got3 = ck(g.readback(&d), "readback repeated")?;
+    all_near(&got3, [200, 0, 100, 255], 1, "a,a")
+}
+
+/// More runs than one batch holds, with no readback in between.
+fn feedback(v: bool) -> Result<(), String> {
+    let mut g = gpu(v)?;
+    let a = ck(g.texture(4, 4, Fmt::Rgba32f), "texture")?;
+    let b = ck(g.texture(4, 4, Fmt::Rgba32f), "texture")?;
+    let p = make_pass(&mut g, FS_ADD, Fmt::Rgba32f)?;
+    let mut i: u32 = 0;
+    while i < 640 {
+        // green depends on i, so each run must see its own uniform data
+        let c = vec4(1.0, (i % 4) as f32, 0.0, 0.0);
+        if i % 2 == 0 {
+            ck(g.run(&p, &b, &[&a], &c, &[]), "run a->b")?;
+        } else {
+            ck(g.run(&p, &a, &[&b], &c, &[]), "run b->a")?;
+        }
+        i += 1;
+    }
+    let got = ck(g.readback(&a), "readback")?;
+    need(got.len() == 256, "length")?;
+    let mut px = 0;
+    while px < 16 {
+        let r = float_at(&got, 4 * px);
+        let gr = float_at(&got, 4 * px + 1);
+        if r != 640.0 || gr != 960.0 {
+            return Err(format!("pixel {px}: {r} {gr} want 640 960"));
+        }
+        px += 1;
+    }
+    Ok(())
+}
+
+fn drop_before_readback(v: bool) -> Result<(), String> {
+    let mut g = gpu(v)?;
+    let dst = ck(g.texture(7, 5, Fmt::Rgba8), "texture")?;
+    let a = ck(g.texture(7, 5, Fmt::Rgba8), "texture")?;
+    let mid = ck(g.texture(7, 5, Fmt::Rgba8), "texture")?;
+    let p = make_pass(&mut g, FS_COPY, Fmt::Rgba8)?;
+    let data = pattern(140, 17);
+    ck(g.upload(&a, &data), "upload")?;
+    ck(g.run(&p, &mid, &[&a], &[], &[]), "run 1")?;
+    drop(a);
+    ck(g.run(&p, &dst, &[&mid], &[], &[]), "run 2")?;
+    drop(mid);
+    drop(p);
+    // allocate again so that freed memory would be reused
+    let other = ck(g.texture(7, 5, Fmt::Rgba8), "texture after drop")?;
+    ck(g.upload(&other, &pattern(140, 200)), "upload after drop")?;
+    let got = ck(g.readback(&dst), "readback")?;
+    same(&got, &data, "dependent result")
+}
+
+fn gpu_dropped_first(v: bool) -> Result<(), String> {
+    let mut g = gpu(v)?;
+    let a = ck(g.texture(4, 4, Fmt::Rgba8), "texture")?;
+    let b = ck(g.texture(4, 4, Fmt::Rgba8), "texture")?;
+    let p = make_pass(&mut g, FS_COPY, Fmt::Rgba8)?;
+    ck(g.upload(&a, &pattern(64, 2)), "upload")?;
+    ck(g.run(&p, &b, &[&a], &[], &[]), "run")?; // left unflushed
+    drop(g);
+    drop(a);
+    drop(p);
+    drop(b);
+    let mut h = gpu(v)?;
+    works(&mut h, "new Gpu afterwards")
+}
+
+fn bad_texture_and_upload(v: bool) -> Result<(), String> {
+    let mut g = gpu(v)?;
+    let r = g.texture(0, 4, Fmt::Rgba8);
+    rejected(&mut g, r, "zero width")?;
+    let r = g.texture(4, 0, Fmt::Rgba8);
+    rejected(&mut g, r, "zero height")?;
+    let r = g.texture(1048576, 1048576, Fmt::Rgba32f);
+    rejected(&mut g, r, "huge size")?;
+    let r = g.texture(4294967295, 4294967295, Fmt::Rgba32f);
+    rejected(&mut g, r, "max size")?;
+    let r = g.texture(16, 4294967295, Fmt::Rgba8);
+    rejected(&mut g, r, "huge height")?;
+    let t = ck(g.texture(4, 4, Fmt::Rgba8), "texture")?;
+    let data = pattern(64, 8);
+    ck(g.upload(&t, &data), "upload")?;
+    let r = g.upload(&t, &pattern(63, 0));
+    rejected(&mut g, r, "short upload")?;
+    let r = g.upload(&t, &pattern(65, 0));
+    rejected(&mut g, r, "long upload")?;
+    let r = g.upload(&t, &[]);
+    rejected(&mut g, r, "empty upload")?;
+    let got = ck(g.readback(&t), "readback")?;
+    same(&got, &data, "content kept after bad uploads")
+}
+
+fn bad_run(v: bool) -> Result<(), String> {
+    let mut g = gpu(v)?;
+    let a = ck(g.texture(4, 4, Fmt::Rgba8), "texture")?;
+    let b = ck(g.texture(4, 4, Fmt::Rgba8), "texture")?;
+    let f = ck(g.texture(4, 4, Fmt::Rgba16f), "texture")?;
+    let copy = make_pass(&mut g, FS_COPY, Fmt::Rgba8)?;
+    let color = make_pass(&mut g, FS_COLOR, Fmt::Rgba8)?;
+    let mix = make_pass(&mut g, FS_MIX, Fmt::Rgba8)?;
+    let c = vec4(1.0, 1.0, 1.0, 1.0);
+
+    let r = g.run(&copy, &a, &[&a], &[], &[]);
+    rejected(&mut g, r, "dst is src")?;
+    let r = g.run(&mix, &a, &[&b, &a], &c, &[]);
+    rejected(&mut g, r, "dst is second src")?;
+    let r = g.run(&color, &a, &[], &[], &[]);
+    rejected(&mut g, r, "missing ubo")?;
+    let r = g.run(&color, &a, &[], &pattern(15, 0), &[]);
+    rejected(&mut g, r, "short ubo")?;
+    let r = g.run(&color, &a, &[], &pattern(32, 0), &[]);
+    rejected(&mut g, r, "long ubo")?;
+    let r = g.run(&copy, &b, &[&a], &c, &[]);
+    rejected(&mut g, r, "unwanted ubo")?;
+    let r = g.run(&copy, &b, &[&a], &[], &pattern(16, 0));
+    rejected(&mut g, r, "short push")?;
+    let r = g.run(&copy, &b, &[&a], &[], &pattern(33, 0));
+    rejected(&mut g, r, "long push")?;
+    let r = g.run(&copy, &b, &[], &[], &[]);
+    rejected(&mut g, r, "no src")?;
+    let r = g.run(&copy, &b, &[&a, &a], &[], &[]);
+    rejected(&mut g, r, "too many src")?;
+    let r = g.run(&mix, &b, &[&a], &c, &[]);
+    rejected(&mut g, r, "too few src")?;
+    let r = g.run(&copy, &f, &[&a], &[], &[]);
+    rejected(&mut g, r, "dst fmt differs from pass")
+}
+
+fn bad_pass(v: bool) -> Result<(), String> {
+    let mut g = gpu(v)?;
+    let vs = vertex();
+    let fs = fragment(FS_GRADIENT);
+    let junk: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    // header then the first word of a two-word instruction
+    let mut cut = Vec::new();
+    let mut i = 0;
+    while i < 6 {
+        cut.push(fs[i]);
+        i += 1;
+    }
+    let r = g.pass(&[], &fs, 0, 0, Fmt::Rgba8);
+    rejected(&mut g, r, "empty vs")?;
+    let r = g.pass(&vs, &[], 0, 0, Fmt::Rgba8);
+    rejected(&mut g, r, "empty fs")?;
+    let r = g.pass(&junk, &fs, 0, 0, Fmt::Rgba8);
+    rejected(&mut g, r, "garbage vs")?;
+    let r = g.pass(&vs, &junk, 0, 0, Fmt::Rgba8);
+    rejected(&mut g, r, "garbage fs")?;
+    let r = g.pass(&vs, &cut, 0, 0, Fmt::Rgba8);
+    rejected(&mut g, r, "truncated fs")?;
+    let r = g.pass(&fs, &vs, 0, 0, Fmt::Rgba8);
+    rejected(&mut g, r, "stages swapped")?;
+    let r = g.pass(&vs, &fs, 17, 0, Fmt::Rgba8);
+    rejected(&mut g, r, "too many textures")?;
+    let r = g.pass(&vs, &fs, 4294967295, 0, Fmt::Rgba8);
+    rejected(&mut g, r, "huge texture count")?;
+    let r = g.pass(&vs, &fs, 0, 4294967295, Fmt::Rgba8);
+    rejected(&mut g, r, "huge ubo")?;
+    let r = g.pass(&vs, &fragment(FS_COPY), 0, 0, Fmt::Rgba8);
+    rejected(&mut g, r, "binding beyond n_tex")?;
+    let r = g.pass(&vs, &fragment(FS_COLOR), 1, 0, Fmt::Rgba8);
+    rejected(&mut g, r, "uniform block without ubo_len")
+}
+
+// six textures, no uniform block; accessors. Power-of-two size: linear sampling is exact at centres
+fn six_textures(v: bool) -> Result<(), String> {
+    let mut g = gpu(v)?;
+    let a = ck(g.texture(8, 4, Fmt::Rgba32f), "source")?;
+    let e = ck(g.texture(8, 4, Fmt::Rgba8), "empty")?;
+    let t = ck(g.texture(8, 4, Fmt::Rgba32f), "target")?;
+    need(a.size() == (8, 4), "size")?;
+    need(a.fmt() == Fmt::Rgba32f && e.fmt() == Fmt::Rgba8, "fmt")?;
+    let mut data = Vec::new();
+    let mut i = 0;
+    while i < 32 {
+        data.extend_from_slice(&vec4(i as f32, 0.5, -3.0, 1.0));
+        i += 1;
+    }
+    ck(g.upload(&a, &data), "upload")?;
+    let p = ck(g.pass(&vertex(), &fragment(FS_COPY), 6, 0, Fmt::Rgba32f), "pass")?;
+    ck(g.run(&p, &t, &[&a, &e, &e, &e, &e, &e], &[], &[]), "run")?;
+    let got = ck(g.readback(&t), "readback")?;
+    same(&got, &data, "copy")
+}
+
+// channels that a target lacks are dropped; a source reads them as 0, alpha as 1
+fn narrow_formats(v: bool) -> Result<(), String> {
+    let mut g = gpu(v)?;
+    let color = vec4(1.0, 0.5, 0.25, 0.75);
+    let fmts = [Fmt::R8, Fmt::Rg8, Fmt::R16f, Fmt::Rg16f, Fmt::R32f, Fmt::Rg32f];
+    let copy = make_pass(&mut g, FS_COPY, Fmt::Rgba32f)?;
+    let out = ck(g.texture(4, 4, Fmt::Rgba32f), "out")?;
+    let mut k = 0;
+    while k < 6 {
+        let t = ck(g.texture(4, 4, fmts[k]), "texture")?;
+        let p = make_pass(&mut g, FS_COLOR, fmts[k])?;
+        ck(g.run(&p, &t, &[], &color, &[]), "color")?;
+        ck(g.run(&copy, &out, &[&t], &[], &[]), "copy")?;
+        let px = ck(g.readback(&out), "readback")?;
+        let two = k % 2 == 1;
+        let green = float_at(&px, 1);
+        need(float_at(&px, 0) == 1.0, "red")?;
+        need(if two { green > 0.49 && green < 0.51 } else { green == 0.0 }, "green")?;
+        need(float_at(&px, 2) == 0.0 && float_at(&px, 3) == 1.0, "blue, alpha")?;
+        k += 1;
+    }
+    Ok(())
+}
+
+fn numbers_and_caps(v: bool) -> Result<(), String> {
+    let mut g = gpu(v)?;
+    let fmts = [
+        Fmt::R8,
+        Fmt::R16,
+        Fmt::R16f,
+        Fmt::R32f,
+        Fmt::Rg8,
+        Fmt::Rg16,
+        Fmt::Rg16f,
+        Fmt::Rg32f,
+        Fmt::Rgba8,
+        Fmt::Rgba16,
+        Fmt::Rgba16f,
+        Fmt::Rgba32f,
+        Fmt::Rgb10a2,
+        Fmt::Rg11b10f,
+        Fmt::Rgba8Srgb,
+    ];
+    let vs = vertex();
+    let fs = fragment(FS_GRADIENT);
+    let mut k = 0;
+    while k < 15 {
+        need(fmts[k].num() == k as u32 + 1, "number")?;
+        let c = g.caps(fmts[k]);
+        need(c.sample || !c.filter_linear, "filter without sample")?;
+        need(c.render || !c.blend, "blend without render")?;
+        need(g.texture(2, 2, fmts[k]).is_ok() == c.sample, "texture against caps")?;
+        need(g.pass(&vs, &fs, 0, 0, fmts[k]).is_ok() == c.render, "pass against caps")?;
+        k += 1;
+    }
+    // Vulkan requires all of these.
+    let c = g.caps(Fmt::Rgba8);
+    need(c.sample && c.filter_linear && c.render && c.blend, "Rgba8")
+}
+
+fn le32(x: u32) -> [u8; 4] {
+    x.to_le_bytes()
+}
+
+// red is in the lowest bits
+fn packed_kinds(v: bool) -> Result<(), String> {
+    let mut g = gpu(v)?;
+    let copy = make_pass(&mut g, FS_COPY, Fmt::Rgba32f)?;
+    let out = ck(g.texture(1, 1, Fmt::Rgba32f), "out")?;
+    let a = ck(g.texture(1, 1, Fmt::Rgb10a2), "Rgb10a2")?;
+    ck(g.upload(&a, &le32(1023 | (3 << 30))), "upload")?;
+    ck(g.run(&copy, &out, &[&a], &[], &[]), "run")?;
+    let px = ck(g.readback(&out), "readback")?;
+    need(float_at(&px, 0) == 1.0 && float_at(&px, 1) == 0.0, "Rgb10a2 r g")?;
+    need(float_at(&px, 2) == 0.0 && float_at(&px, 3) == 1.0, "Rgb10a2 b a")?;
+    // 11-bit float 1.0 = exponent 15 << 6
+    let b = ck(g.texture(1, 1, Fmt::Rg11b10f), "Rg11b10f")?;
+    ck(g.upload(&b, &le32(15 << 6)), "upload")?;
+    ck(g.run(&copy, &out, &[&b], &[], &[]), "run")?;
+    let px = ck(g.readback(&out), "readback")?;
+    need(float_at(&px, 0) == 1.0 && float_at(&px, 1) == 0.0, "Rg11b10f r g")?;
+    need(float_at(&px, 2) == 0.0 && float_at(&px, 3) == 1.0, "Rg11b10f b a")
+}
+
+fn swizzled(v: bool) -> Result<(), String> {
+    let mut g = gpu(v)?;
+    let copy = make_pass(&mut g, FS_COPY, Fmt::Rgba8)?;
+    let out = ck(g.texture(1, 1, Fmt::Rgba8), "out")?;
+    let t = ck(g.texture(1, 1, Fmt::Rgba8), "texture")?;
+    ck(g.upload(&t, &[10, 20, 30, 40]), "upload")?;
+    let bgra = ck(g.swizzle(&t, [Swz::B, Swz::G, Swz::R, Swz::A]), "swizzle")?;
+    ck(g.run(&copy, &out, &[&bgra], &[], &[]), "run")?;
+    let px = ck(g.readback(&out), "readback")?;
+    same(&px, &[30, 20, 10, 40], "bgra")?;
+    // of a swizzled one: channels are those of the format
+    let s = ck(g.swizzle(&bgra, [Swz::R, Swz::R, Swz::Zero, Swz::One]), "swizzle")?;
+    ck(g.run(&copy, &out, &[&s], &[], &[]), "run")?;
+    drop(s);
+    drop(t);
+    let px = ck(g.readback(&out), "readback")?;
+    same(&px, &[10, 10, 0, 255], "rr01")?;
+    // same image, so upload is seen and it can't be both target and source
+    ck(g.upload(&bgra, &[1, 2, 3, 4]), "upload")?;
+    let px = ck(g.readback(&bgra), "readback")?;
+    same(&px, &[1, 2, 3, 4], "stored")?;
+    let again = ck(g.swizzle(&bgra, [Swz::A, Swz::B, Swz::G, Swz::R]), "swizzle")?;
+    let r = g.run(&copy, &bgra, &[&again], &[], &[]);
+    rejected(&mut g, r, "target through another view")?;
+    let mut h = gpu(v)?;
+    let r = h.swizzle(&bgra, [Swz::R, Swz::G, Swz::B, Swz::A]);
+    rejected(&mut h, r, "foreign swizzle")
+}
+
+fn foreign_handles(v: bool) -> Result<(), String> {
+    let mut g = gpu(v)?;
+    let mut h = gpu(v)?;
+    let a = ck(g.texture(4, 4, Fmt::Rgba8), "texture")?;
+    let b = ck(g.texture(4, 4, Fmt::Rgba8), "texture")?;
+    let x = ck(h.texture(4, 4, Fmt::Rgba8), "texture h")?;
+    let y = ck(h.texture(4, 4, Fmt::Rgba8), "texture h")?;
+    let pg = make_pass(&mut g, FS_COPY, Fmt::Rgba8)?;
+    let ph = make_pass(&mut h, FS_COPY, Fmt::Rgba8)?;
+
+    let r = g.run(&pg, &x, &[&a], &[], &[]);
+    rejected(&mut g, r, "foreign dst")?;
+    let r = g.run(&pg, &b, &[&x], &[], &[]);
+    rejected(&mut g, r, "foreign src")?;
+    let r = g.run(&ph, &b, &[&a], &[], &[]);
+    rejected(&mut g, r, "foreign pass")?;
+    let r = g.run(&ph, &y, &[&x], &[], &[]);
+    rejected(&mut g, r, "all foreign")?;
+    let r = g.upload(&x, &pattern(64, 0));
+    rejected(&mut g, r, "upload to foreign")?;
+    let r = g.readback(&x);
+    rejected(&mut g, r, "readback of foreign")?;
+    works(&mut h, "other Gpu")
+}
+
+fn srgb_target(v: bool) -> Result<(), String> {
+    let mut g = gpu(v)?;
+    let s = ck(g.texture(4, 4, Fmt::Rgba8Srgb), "texture srgb")?;
+    let l = ck(g.texture(4, 4, Fmt::Rgba8), "texture linear")?;
+    let ps = make_pass(&mut g, FS_COLOR, Fmt::Rgba8Srgb)?;
+    let pl = make_pass(&mut g, FS_COLOR, Fmt::Rgba8)?;
+    let c = vec4(0.5, 0.0, 1.0, 0.5);
+    ck(g.run(&ps, &s, &[], &c, &[]), "run srgb")?;
+    ck(g.run(&pl, &l, &[], &c, &[]), "run linear")?;
+    let gs = ck(g.readback(&s), "readback srgb")?;
+    let gl = ck(g.readback(&l), "readback linear")?;
+    // colour channels are encoded (0.5 -> 187.5), alpha is not
+    all_near(&gs, [188, 0, 255, 128], 1, "srgb")?;
+    all_near(&gl, [128, 0, 255, 128], 1, "linear")
+}
+
+// ---- runner
+
+fn report(name: &str, r: Result<(), String>, failed: &mut u32) {
+    match r {
+        Ok(()) => {}
+        Err(msg) => {
+            println!("FAIL {name}: {msg}");
+            *failed += 1;
+        }
+    }
+}
+
+fn main() -> u8 {
+    let mut validate = true;
+    let mut probe = Gpu::new(true);
+    let missing = match &probe {
+        Ok(_) => false,
+        Err(f) => f.code == -6,
+    };
+    if missing {
+        println!("NOTE no validation layer");
+        validate = false;
+        probe = Gpu::new(false);
+    }
+    match probe {
+        Ok(g) => drop(g),
+        Err(f) => {
+            if f.code == E_DEVICE {
+                println!("SKIP {}", f.msg);
+                return 0;
+            }
+            println!("FAIL Gpu::new: {} {}", f.code, f.msg);
+            return 1;
+        }
+    }
+    let v = validate;
+    let mut failed: u32 = 0;
+    let n = &mut failed;
+    report("fresh_is_black", fresh_is_black(v), n);
+    report("round_trip", round_trip(v), n);
+    report("gradient", gradient(v), n);
+    report("ubo_color", ubo_color(v), n);
+    report("push_constants", push_constants(v), n);
+    report("copy_exact", copy_exact(v), n);
+    report("mix_two", mix_two(v), n);
+    report("feedback", feedback(v), n);
+    report("drop_before_readback", drop_before_readback(v), n);
+    report("gpu_dropped_first", gpu_dropped_first(v), n);
+    report("bad_texture_and_upload", bad_texture_and_upload(v), n);
+    report("bad_run", bad_run(v), n);
+    report("bad_pass", bad_pass(v), n);
+    report("foreign_handles", foreign_handles(v), n);
+    report("six_textures", six_textures(v), n);
+    report("narrow_formats", narrow_formats(v), n);
+    report("numbers_and_caps", numbers_and_caps(v), n);
+    report("packed_kinds", packed_kinds(v), n);
+    report("swizzled", swizzled(v), n);
+    report("srgb_target", srgb_target(v), n);
+    if failed == 0 {
+        0
+    } else {
+        println!("{failed} case(s) failed");
+        1
+    }
+}

@@ -36,6 +36,11 @@ win|WM_NAME WM_CLASS WM_DELETE_WINDOW|ICCCM (X.Org)|secs 4.1.2,4.2.8
 win|_NET_WM_NAME _NET_WM_PING|EWMH (freedesktop.org)|specifications.freedesktop.org/wm-spec
 win|cookie file format|Xsecurity, Xau docs (X.Org)|x.org/releases/current/doc/man/man7/Xsecurity.7.xhtml
 win|fake input (tests only)|XTEST extension protocol (X.Org)|x.org/releases/current/doc/xextproto/xtest.html
+gfx|structs, constants, commands|Vulkan 1.3 registry header vulkan_core.h 1.3.275 (Apache-2.0)|https://github.com/KhronosGroup/Vulkan-Headers
+gfx|instance/device/memory/image setup, sync2 barriers, dynamic rendering, descriptors, batch+fence|Vulkan 1.3 specification|https://registry.khronos.org/vulkan/specs/1.3/html/
+gfx|module checks, test shader assembler|SPIR-V specification|https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
+gfx|foreign contracts as axioms, slice as trailing addr+len, one-variant enum as null|rattle 3237c1496|rattle/compiler/backend/abi/ffi/README.md
+gfx|memcpy, bcopy|POSIX.1-2001|memcpy(3) bcopy(3)
 dsp|biquad coefficients|W3C Note Audio EQ Cookbook|https://www.w3.org/TR/audio-eq-cookbook/
 dsp|window functions (rect, Hann, Hamming, Blackman, 4-term Blackman-Harris)|F.J. Harris, "On the use of windows for harmonic analysis with the DFT", Proc. IEEE 66(1), 1978|DOI 10.1109/PROC.1978.10837
 dsp|resampler: band-limited reconstruction by Kaiser-windowed sinc|C.E. Shannon, "Communication in the presence of noise", Proc. IRE 37(1), 1949; J.F. Kaiser window as in Harris 1978|DOI 10.1109/JRPROC.1949.232969

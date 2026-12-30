@@ -1,0 +1,2350 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Vulkan 1.3 subset from vulkan_core.h (LP64). Index of ctors/wrappers is the source of names for callers.
+//! Repr: trailing `count, ptr` pairs are `count: u32, ptr: &[T]`, so those structs are 8 bytes longer than C
+//! (C never reads the len). Never put such a struct in an array passed to C.
+//! Extern contracts are axioms; callers must pass live handles and ranges within mappings.
+
+/// Always-null C pointer.
+#[repr(usize)]
+#[derive(Clone, Copy)]
+pub enum Nil {
+    Nil = 0,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct Instance(u64);
+#[derive(Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct PhysicalDevice(u64);
+#[derive(Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct Device(u64);
+#[derive(Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct Queue(u64);
+#[derive(Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct CommandBuffer(u64);
+#[derive(Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct DeviceMemory(u64);
+#[derive(Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct Buffer(u64);
+#[derive(Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct Image(u64);
+#[derive(Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct ImageView(u64);
+#[derive(Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct Sampler(u64);
+#[derive(Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct ShaderModule(u64);
+#[derive(Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct DescriptorSetLayout(u64);
+#[derive(Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct PipelineLayout(u64);
+#[derive(Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct Pipeline(u64);
+#[derive(Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct DescriptorPool(u64);
+#[derive(Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct DescriptorSet(u64);
+#[derive(Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct CommandPool(u64);
+#[derive(Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct Fence(u64);
+
+// Outside this file a handle is null or came from Vulkan.
+macro_rules! handles {
+    ($($name:ident)*) => {$(
+        impl $name {
+            pub(crate) const fn null() -> $name {
+                $name(0)
+            }
+
+            pub(crate) fn is_null(self) -> bool {
+                self.0 == 0
+            }
+        }
+    )*};
+}
+
+handles! {
+    Instance PhysicalDevice Device Queue CommandBuffer DeviceMemory Buffer Image ImageView
+    Sampler ShaderModule DescriptorSetLayout PipelineLayout Pipeline DescriptorPool DescriptorSet CommandPool Fence
+}
+
+/// Mapped memory of `len` bytes. Only `map_memory` makes one, `unmap_memory` ends it.
+pub struct Mapped {
+    addr: usize,
+    len: u64,
+}
+
+
+pub(crate) const FORMAT_R8G8B8A8_UNORM: u32 = 37;
+pub(crate) const FORMAT_R8G8B8A8_SRGB: u32 = 43;
+pub(crate) const FORMAT_R16G16B16A16_SFLOAT: u32 = 97;
+pub(crate) const FORMAT_R32G32B32A32_SFLOAT: u32 = 109;
+pub(crate) const PHYSICAL_DEVICE_TYPE_OTHER: u32 = 0;
+pub(crate) const PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: u32 = 1;
+pub(crate) const PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
+pub(crate) const PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: u32 = 3;
+pub(crate) const PHYSICAL_DEVICE_TYPE_CPU: u32 = 4;
+pub(crate) const QUEUE_GRAPHICS_BIT: u32 = 1;
+pub(crate) const MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 1;
+pub(crate) const MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 2;
+pub(crate) const MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 4;
+pub(crate) const MEMORY_PROPERTY_HOST_CACHED_BIT: u32 = 8;
+pub(crate) const BUFFER_USAGE_TRANSFER_SRC_BIT: u32 = 1;
+pub(crate) const BUFFER_USAGE_TRANSFER_DST_BIT: u32 = 2;
+pub(crate) const BUFFER_USAGE_UNIFORM_BUFFER_BIT: u32 = 16;
+pub(crate) const IMAGE_USAGE_TRANSFER_SRC_BIT: u32 = 1;
+pub(crate) const IMAGE_USAGE_TRANSFER_DST_BIT: u32 = 2;
+pub(crate) const IMAGE_USAGE_SAMPLED_BIT: u32 = 4;
+pub(crate) const IMAGE_USAGE_COLOR_ATTACHMENT_BIT: u32 = 16;
+pub(crate) const FORMAT_FEATURE_SAMPLED_IMAGE_BIT: u32 = 1;
+pub(crate) const FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT: u32 = 4096;
+pub(crate) const FORMAT_FEATURE_COLOR_ATTACHMENT_BIT: u32 = 128;
+pub(crate) const FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT: u32 = 256;
+pub(crate) const FORMAT_FEATURE_TRANSFER_SRC_BIT: u32 = 16384;
+pub(crate) const FORMAT_FEATURE_TRANSFER_DST_BIT: u32 = 32768;
+pub(crate) const IMAGE_ASPECT_COLOR_BIT: u32 = 1;
+pub(crate) const IMAGE_LAYOUT_UNDEFINED: u32 = 0;
+pub(crate) const IMAGE_LAYOUT_GENERAL: u32 = 1;
+pub(crate) const IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: u32 = 2;
+pub(crate) const IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5;
+pub(crate) const IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: u32 = 6;
+pub(crate) const IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: u32 = 7;
+pub(crate) const SHADER_STAGE_VERTEX_BIT: u32 = 1;
+pub(crate) const SHADER_STAGE_FRAGMENT_BIT: u32 = 16;
+pub(crate) const DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: u32 = 1;
+pub(crate) const DESCRIPTOR_TYPE_UNIFORM_BUFFER: u32 = 6;
+pub(crate) const PIPELINE_BIND_POINT_GRAPHICS: u32 = 0;
+pub(crate) const DYNAMIC_STATE_VIEWPORT: u32 = 0;
+pub(crate) const DYNAMIC_STATE_SCISSOR: u32 = 1;
+pub(crate) const ATTACHMENT_LOAD_OP_CLEAR: u32 = 1;
+pub(crate) const ATTACHMENT_STORE_OP_STORE: u32 = 0;
+pub(crate) const FILTER_NEAREST: u32 = 0;
+pub(crate) const FILTER_LINEAR: u32 = 1;
+pub(crate) const SAMPLER_MIPMAP_MODE_NEAREST: u32 = 0;
+pub(crate) const SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE: u32 = 2;
+pub(crate) const IMAGE_TYPE_2D: u32 = 1;
+pub(crate) const IMAGE_VIEW_TYPE_2D: u32 = 1;
+pub(crate) const IMAGE_TILING_OPTIMAL: u32 = 0;
+pub(crate) const SAMPLE_COUNT_1_BIT: u32 = 1;
+pub(crate) const SHARING_MODE_EXCLUSIVE: u32 = 0;
+pub(crate) const COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
+pub(crate) const COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: u32 = 1;
+pub(crate) const COMMAND_POOL_CREATE_TRANSIENT_BIT: u32 = 1;
+pub(crate) const PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: u32 = 3;
+pub(crate) const POLYGON_MODE_FILL: u32 = 0;
+pub(crate) const CULL_MODE_NONE: u32 = 0;
+pub(crate) const FRONT_FACE_COUNTER_CLOCKWISE: u32 = 0;
+pub(crate) const COLOR_COMPONENT_R_BIT: u32 = 1;
+pub(crate) const COLOR_COMPONENT_G_BIT: u32 = 2;
+pub(crate) const COLOR_COMPONENT_B_BIT: u32 = 4;
+pub(crate) const COLOR_COMPONENT_A_BIT: u32 = 8;
+pub(crate) const PIPELINE_STAGE_2_NONE: u64 = 0;
+pub(crate) const PIPELINE_STAGE_2_ALL_TRANSFER_BIT: u64 = 4096;
+pub(crate) const PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT: u64 = 128;
+pub(crate) const PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT: u64 = 1024;
+pub(crate) const PIPELINE_STAGE_2_HOST_BIT: u64 = 16384;
+pub(crate) const PIPELINE_STAGE_2_ALL_COMMANDS_BIT: u64 = 65536;
+pub(crate) const PIPELINE_STAGE_2_CLEAR_BIT: u64 = 34359738368;
+pub(crate) const PIPELINE_STAGE_2_COPY_BIT: u64 = 4294967296;
+pub(crate) const ACCESS_2_NONE: u64 = 0;
+pub(crate) const ACCESS_2_TRANSFER_READ_BIT: u64 = 2048;
+pub(crate) const ACCESS_2_TRANSFER_WRITE_BIT: u64 = 4096;
+pub(crate) const ACCESS_2_SHADER_SAMPLED_READ_BIT: u64 = 4294967296;
+pub(crate) const ACCESS_2_SHADER_READ_BIT: u64 = 32;
+pub(crate) const ACCESS_2_COLOR_ATTACHMENT_READ_BIT: u64 = 128;
+pub(crate) const ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT: u64 = 256;
+pub(crate) const ACCESS_2_HOST_READ_BIT: u64 = 8192;
+pub(crate) const ACCESS_2_HOST_WRITE_BIT: u64 = 16384;
+pub(crate) const ACCESS_2_MEMORY_READ_BIT: u64 = 32768;
+pub(crate) const ACCESS_2_MEMORY_WRITE_BIT: u64 = 65536;
+pub(crate) const ACCESS_2_UNIFORM_READ_BIT: u64 = 8;
+pub(crate) const STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0;
+pub(crate) const STRUCTURE_TYPE_INSTANCE_CREATE_INFO: u32 = 1;
+pub(crate) const STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: u32 = 2;
+pub(crate) const STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: u32 = 53;
+pub(crate) const STRUCTURE_TYPE_DEVICE_CREATE_INFO: u32 = 3;
+pub(crate) const STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: u32 = 5;
+pub(crate) const STRUCTURE_TYPE_BUFFER_CREATE_INFO: u32 = 12;
+pub(crate) const STRUCTURE_TYPE_IMAGE_CREATE_INFO: u32 = 14;
+pub(crate) const STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO: u32 = 15;
+pub(crate) const STRUCTURE_TYPE_SAMPLER_CREATE_INFO: u32 = 31;
+pub(crate) const STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO: u32 = 16;
+pub(crate) const STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: u32 = 32;
+pub(crate) const STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO: u32 = 30;
+pub(crate) const STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO: u32 = 33;
+pub(crate) const STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: u32 = 34;
+pub(crate) const STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET: u32 = 35;
+pub(crate) const STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO: u32 = 18;
+pub(crate) const STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO: u32 = 19;
+pub(crate) const STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO: u32 = 20;
+pub(crate) const STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO: u32 = 22;
+pub(crate) const STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO: u32 = 23;
+pub(crate) const STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO: u32 = 24;
+pub(crate) const STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO: u32 = 26;
+pub(crate) const STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO: u32 = 27;
+pub(crate) const STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO: u32 = 1000044002;
+pub(crate) const STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO: u32 = 28;
+pub(crate) const STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
+pub(crate) const STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
+pub(crate) const STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
+pub(crate) const STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2: u32 = 1000314002;
+pub(crate) const STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2: u32 = 1000314001;
+pub(crate) const STRUCTURE_TYPE_DEPENDENCY_INFO: u32 = 1000314003;
+pub(crate) const STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO: u32 = 1000044001;
+pub(crate) const STRUCTURE_TYPE_RENDERING_INFO: u32 = 1000044000;
+pub(crate) const STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO: u32 = 1000314006;
+pub(crate) const STRUCTURE_TYPE_SUBMIT_INFO_2: u32 = 1000314004;
+pub(crate) const STRUCTURE_TYPE_FENCE_CREATE_INFO: u32 = 8;
+pub(crate) const SUCCESS: i32 = 0;
+pub(crate) const INCOMPLETE: i32 = 5;
+pub(crate) const WHOLE_SIZE: u64 = 18446744073709551615;
+pub(crate) const QUEUE_FAMILY_IGNORED: u32 = 4294967295;
+pub(crate) const API_1_3: u32 = 4206592;
+
+#[repr(C)]
+pub struct ApplicationInfo {
+    pub s_type: u32,
+    pub next: Nil,
+    pub application_name: Nil,
+    pub application_version: u32,
+    pub engine_name: Nil,
+    pub engine_version: u32,
+    pub api_version: u32,
+}
+
+#[repr(C)]
+pub struct InstanceCreateInfo<'a> {
+    pub s_type: u32,
+    pub next: Nil,
+    pub flags: u32,
+    pub application_info: &'a ApplicationInfo,
+    pub enabled_layer_count: u32,
+    pub enabled_layer_names: Option<&'a &'a [u8; 28]>,
+    pub enabled_extension_count: u32,
+    pub enabled_extension_names: Nil,
+}
+
+#[repr(C)]
+pub struct DeviceQueueCreateInfo<'a> {
+    pub s_type: u32,
+    pub next: Nil,
+    pub flags: u32,
+    pub queue_family_index: u32,
+    pub queue_count: u32,
+    pub queue_priorities: &'a [f32],
+}
+
+#[repr(C)]
+pub struct PhysicalDeviceVulkan13Features {
+    pub s_type: u32,
+    pub next: Nil,
+    pub robust_image_access: u32,
+    pub inline_uniform_block: u32,
+    pub descriptor_binding_inline_uniform_block_update_after_bind: u32,
+    pub pipeline_creation_cache_control: u32,
+    pub private_data: u32,
+    pub shader_demote_to_helper_invocation: u32,
+    pub shader_terminate_invocation: u32,
+    pub subgroup_size_control: u32,
+    pub compute_full_subgroups: u32,
+    pub synchronization2: u32,
+    pub texture_compression_astc_hdr: u32,
+    pub shader_zero_initialize_workgroup_memory: u32,
+    pub dynamic_rendering: u32,
+    pub shader_integer_dot_product: u32,
+    pub maintenance4: u32,
+}
+
+#[repr(C)]
+pub struct DeviceCreateInfo<'a> {
+    pub s_type: u32,
+    pub next: &'a PhysicalDeviceVulkan13Features,
+    pub flags: u32,
+    pub queue_create_info_count: u32,
+    pub queue_create_infos: &'a DeviceQueueCreateInfo<'a>,
+    pub enabled_layer_count: u32,
+    pub enabled_layer_names: Nil,
+    pub enabled_extension_count: u32,
+    pub enabled_extension_names: Nil,
+    pub enabled_features: Nil,
+}
+
+#[repr(C)]
+pub struct MemoryAllocateInfo {
+    pub s_type: u32,
+    pub next: Nil,
+    pub allocation_size: u64,
+    pub memory_type_index: u32,
+}
+
+#[repr(C)]
+pub struct BufferCreateInfo {
+    pub s_type: u32,
+    pub next: Nil,
+    pub flags: u32,
+    pub size: u64,
+    pub usage: u32,
+    pub sharing_mode: u32,
+    pub queue_family_index_count: u32,
+    pub queue_family_indices: Nil,
+}
+
+#[repr(C)]
+pub struct ImageCreateInfo {
+    pub s_type: u32,
+    pub next: Nil,
+    pub flags: u32,
+    pub image_type: u32,
+    pub format: u32,
+    pub extent: Extent3D,
+    pub mip_levels: u32,
+    pub array_layers: u32,
+    pub samples: u32,
+    pub tiling: u32,
+    pub usage: u32,
+    pub sharing_mode: u32,
+    pub queue_family_index_count: u32,
+    pub queue_family_indices: Nil,
+    pub initial_layout: u32,
+}
+
+#[repr(C)]
+pub struct ImageViewCreateInfo {
+    pub s_type: u32,
+    pub next: Nil,
+    pub flags: u32,
+    pub image: Image,
+    pub view_type: u32,
+    pub format: u32,
+    pub components: ComponentMapping,
+    pub subresource_range: ImageSubresourceRange,
+}
+
+#[repr(C)]
+pub struct SamplerCreateInfo {
+    pub s_type: u32,
+    pub next: Nil,
+    pub flags: u32,
+    pub mag_filter: u32,
+    pub min_filter: u32,
+    pub mipmap_mode: u32,
+    pub address_mode_u: u32,
+    pub address_mode_v: u32,
+    pub address_mode_w: u32,
+    pub mip_lod_bias: f32,
+    pub anisotropy_enable: u32,
+    pub max_anisotropy: f32,
+    pub compare_enable: u32,
+    pub compare_op: u32,
+    pub min_lod: f32,
+    pub max_lod: f32,
+    pub border_color: u32,
+    pub unnormalized_coordinates: u32,
+}
+
+#[repr(C)]
+pub struct ShaderModuleCreateInfo<'a> {
+    pub s_type: u32,
+    pub next: Nil,
+    pub flags: u32,
+    pub code_size: usize,
+    pub code: &'a [u32],
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct DescriptorSetLayoutBinding {
+    pub binding: u32,
+    pub descriptor_type: u32,
+    pub descriptor_count: u32,
+    pub stage_flags: u32,
+    pub immutable_samplers: Nil,
+}
+
+#[repr(C)]
+pub struct DescriptorSetLayoutCreateInfo<'a> {
+    pub s_type: u32,
+    pub next: Nil,
+    pub flags: u32,
+    pub binding_count: u32,
+    pub bindings: &'a [DescriptorSetLayoutBinding],
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct PushConstantRange {
+    pub stage_flags: u32,
+    pub offset: u32,
+    pub size: u32,
+}
+
+#[repr(C)]
+pub struct PipelineLayoutCreateInfo<'a> {
+    pub s_type: u32,
+    pub next: Nil,
+    pub flags: u32,
+    pub set_layout_count: u32,
+    pub set_layouts: &'a DescriptorSetLayout,
+    pub push_constant_range_count: u32,
+    pub push_constant_ranges: &'a [PushConstantRange],
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct DescriptorPoolSize {
+    pub ty: u32,
+    pub descriptor_count: u32,
+}
+
+#[repr(C)]
+pub struct DescriptorPoolCreateInfo<'a> {
+    pub s_type: u32,
+    pub next: Nil,
+    pub flags: u32,
+    pub max_sets: u32,
+    pub pool_size_count: u32,
+    pub pool_sizes: &'a [DescriptorPoolSize],
+}
+
+#[repr(C)]
+pub struct DescriptorSetAllocateInfo<'a> {
+    pub s_type: u32,
+    pub next: Nil,
+    pub descriptor_pool: DescriptorPool,
+    pub descriptor_set_count: u32,
+    pub set_layouts: &'a DescriptorSetLayout,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct DescriptorImageInfo {
+    pub sampler: Sampler,
+    pub image_view: ImageView,
+    pub image_layout: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct DescriptorBufferInfo {
+    pub buffer: Buffer,
+    pub offset: u64,
+    pub range: u64,
+}
+
+#[repr(C)]
+pub struct WriteDescriptorSet<'a> {
+    pub s_type: u32,
+    pub next: Nil,
+    pub dst_set: DescriptorSet,
+    pub dst_binding: u32,
+    pub dst_array_element: u32,
+    pub descriptor_count: u32,
+    pub descriptor_type: u32,
+    pub image_info: Option<&'a DescriptorImageInfo>,
+    pub buffer_info: Option<&'a DescriptorBufferInfo>,
+    pub texel_buffer_view: Nil,
+}
+
+#[repr(C)]
+pub struct PipelineShaderStageCreateInfo<'a> {
+    pub s_type: u32,
+    pub next: Nil,
+    pub flags: u32,
+    pub stage: u32,
+    pub module: ShaderModule,
+    pub name: &'a [u8; 5],
+    pub specialization_info: Nil,
+}
+
+#[repr(C)]
+pub struct PipelineVertexInputStateCreateInfo {
+    pub s_type: u32,
+    pub next: Nil,
+    pub flags: u32,
+    pub vertex_binding_description_count: u32,
+    pub vertex_binding_descriptions: Nil,
+    pub vertex_attribute_description_count: u32,
+    pub vertex_attribute_descriptions: Nil,
+}
+
+#[repr(C)]
+pub struct PipelineInputAssemblyStateCreateInfo {
+    pub s_type: u32,
+    pub next: Nil,
+    pub flags: u32,
+    pub topology: u32,
+    pub primitive_restart_enable: u32,
+}
+
+#[repr(C)]
+pub struct PipelineViewportStateCreateInfo {
+    pub s_type: u32,
+    pub next: Nil,
+    pub flags: u32,
+    pub viewport_count: u32,
+    pub viewports: Nil,
+    pub scissor_count: u32,
+    pub scissors: Nil,
+}
+
+#[repr(C)]
+pub struct PipelineRasterizationStateCreateInfo {
+    pub s_type: u32,
+    pub next: Nil,
+    pub flags: u32,
+    pub depth_clamp_enable: u32,
+    pub rasterizer_discard_enable: u32,
+    pub polygon_mode: u32,
+    pub cull_mode: u32,
+    pub front_face: u32,
+    pub depth_bias_enable: u32,
+    pub depth_bias_constant_factor: f32,
+    pub depth_bias_clamp: f32,
+    pub depth_bias_slope_factor: f32,
+    pub line_width: f32,
+}
+
+#[repr(C)]
+pub struct PipelineMultisampleStateCreateInfo {
+    pub s_type: u32,
+    pub next: Nil,
+    pub flags: u32,
+    pub rasterization_samples: u32,
+    pub sample_shading_enable: u32,
+    pub min_sample_shading: f32,
+    pub sample_mask: Nil,
+    pub alpha_to_coverage_enable: u32,
+    pub alpha_to_one_enable: u32,
+}
+
+#[repr(C)]
+pub struct PipelineColorBlendAttachmentState {
+    pub blend_enable: u32,
+    pub src_color_blend_factor: u32,
+    pub dst_color_blend_factor: u32,
+    pub color_blend_op: u32,
+    pub src_alpha_blend_factor: u32,
+    pub dst_alpha_blend_factor: u32,
+    pub alpha_blend_op: u32,
+    pub color_write_mask: u32,
+}
+
+#[repr(C)]
+pub struct PipelineColorBlendStateCreateInfo<'a> {
+    pub s_type: u32,
+    pub next: Nil,
+    pub flags: u32,
+    pub logic_op_enable: u32,
+    pub logic_op: u32,
+    pub attachment_count: u32,
+    pub attachments: &'a PipelineColorBlendAttachmentState,
+    pub blend_constants: [f32; 4],
+}
+
+#[repr(C)]
+pub struct PipelineDynamicStateCreateInfo<'a> {
+    pub s_type: u32,
+    pub next: Nil,
+    pub flags: u32,
+    pub dynamic_state_count: u32,
+    pub dynamic_states: &'a [u32],
+}
+
+#[repr(C)]
+pub struct PipelineRenderingCreateInfo<'a> {
+    pub s_type: u32,
+    pub next: Nil,
+    pub view_mask: u32,
+    pub color_attachment_count: u32,
+    pub color_attachment_formats: &'a u32,
+    pub depth_attachment_format: u32,
+    pub stencil_attachment_format: u32,
+}
+
+#[repr(C)]
+pub struct GraphicsPipelineCreateInfo<'a> {
+    pub s_type: u32,
+    pub next: &'a PipelineRenderingCreateInfo<'a>,
+    pub flags: u32,
+    pub stage_count: u32,
+    pub stages: &'a [PipelineShaderStageCreateInfo<'a>; 2],
+    pub vertex_input_state: &'a PipelineVertexInputStateCreateInfo,
+    pub input_assembly_state: &'a PipelineInputAssemblyStateCreateInfo,
+    pub tessellation_state: Nil,
+    pub viewport_state: &'a PipelineViewportStateCreateInfo,
+    pub rasterization_state: &'a PipelineRasterizationStateCreateInfo,
+    pub multisample_state: &'a PipelineMultisampleStateCreateInfo,
+    pub depth_stencil_state: Nil,
+    pub color_blend_state: &'a PipelineColorBlendStateCreateInfo<'a>,
+    pub dynamic_state: &'a PipelineDynamicStateCreateInfo<'a>,
+    pub layout: PipelineLayout,
+    pub render_pass: u64,
+    pub subpass: u32,
+    pub base_pipeline_handle: Pipeline,
+    pub base_pipeline_index: i32,
+}
+
+#[repr(C)]
+pub struct CommandPoolCreateInfo {
+    pub s_type: u32,
+    pub next: Nil,
+    pub flags: u32,
+    pub queue_family_index: u32,
+}
+
+#[repr(C)]
+pub struct CommandBufferAllocateInfo {
+    pub s_type: u32,
+    pub next: Nil,
+    pub command_pool: CommandPool,
+    pub level: u32,
+    pub command_buffer_count: u32,
+}
+
+#[repr(C)]
+pub struct CommandBufferBeginInfo {
+    pub s_type: u32,
+    pub next: Nil,
+    pub flags: u32,
+    pub inheritance_info: Nil,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct ComponentMapping {
+    pub r: u32,
+    pub g: u32,
+    pub b: u32,
+    pub a: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct ImageSubresourceRange {
+    pub aspect_mask: u32,
+    pub base_mip_level: u32,
+    pub level_count: u32,
+    pub base_array_layer: u32,
+    pub layer_count: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct ImageSubresourceLayers {
+    pub aspect_mask: u32,
+    pub mip_level: u32,
+    pub base_array_layer: u32,
+    pub layer_count: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Extent2D {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Extent3D {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Offset2D {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Offset3D {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Rect2D {
+    pub offset: Offset2D,
+    pub extent: Extent2D,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Viewport {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub min_depth: f32,
+    pub max_depth: f32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct BufferImageCopy {
+    pub buffer_offset: u64,
+    pub buffer_row_length: u32,
+    pub buffer_image_height: u32,
+    pub image_subresource: ImageSubresourceLayers,
+    pub image_offset: Offset3D,
+    pub image_extent: Extent3D,
+}
+
+#[repr(C)]
+pub struct ImageMemoryBarrier2 {
+    pub s_type: u32,
+    pub next: Nil,
+    pub src_stage_mask: u64,
+    pub src_access_mask: u64,
+    pub dst_stage_mask: u64,
+    pub dst_access_mask: u64,
+    pub old_layout: u32,
+    pub new_layout: u32,
+    pub src_queue_family_index: u32,
+    pub dst_queue_family_index: u32,
+    pub image: Image,
+    pub subresource_range: ImageSubresourceRange,
+}
+
+#[repr(C)]
+pub struct BufferMemoryBarrier2 {
+    pub s_type: u32,
+    pub next: Nil,
+    pub src_stage_mask: u64,
+    pub src_access_mask: u64,
+    pub dst_stage_mask: u64,
+    pub dst_access_mask: u64,
+    pub src_queue_family_index: u32,
+    pub dst_queue_family_index: u32,
+    pub buffer: Buffer,
+    pub offset: u64,
+    pub size: u64,
+}
+
+#[repr(C)]
+pub struct DependencyInfo<'a> {
+    pub s_type: u32,
+    pub next: Nil,
+    pub dependency_flags: u32,
+    pub memory_barrier_count: u32,
+    pub memory_barriers: Nil,
+    pub buffer_memory_barrier_count: u32,
+    pub buffer_memory_barriers: Option<&'a BufferMemoryBarrier2>,
+    pub image_memory_barrier_count: u32,
+    pub image_memory_barriers: Option<&'a ImageMemoryBarrier2>,
+}
+
+#[repr(C)]
+pub struct RenderingAttachmentInfo {
+    pub s_type: u32,
+    pub next: Nil,
+    pub image_view: ImageView,
+    pub image_layout: u32,
+    pub resolve_mode: u32,
+    pub resolve_image_view: ImageView,
+    pub resolve_image_layout: u32,
+    pub load_op: u32,
+    pub store_op: u32,
+    pub clear_value: [f32; 4],
+}
+
+#[repr(C)]
+pub struct RenderingInfo<'a> {
+    pub s_type: u32,
+    pub next: Nil,
+    pub flags: u32,
+    pub render_area: Rect2D,
+    pub layer_count: u32,
+    pub view_mask: u32,
+    pub color_attachment_count: u32,
+    pub color_attachments: &'a RenderingAttachmentInfo,
+    pub depth_attachment: Nil,
+    pub stencil_attachment: Nil,
+}
+
+#[repr(C)]
+pub struct CommandBufferSubmitInfo {
+    pub s_type: u32,
+    pub next: Nil,
+    pub command_buffer: CommandBuffer,
+    pub device_mask: u32,
+}
+
+#[repr(C)]
+pub struct SubmitInfo2<'a> {
+    pub s_type: u32,
+    pub next: Nil,
+    pub flags: u32,
+    pub wait_semaphore_info_count: u32,
+    pub wait_semaphore_infos: Nil,
+    pub command_buffer_info_count: u32,
+    pub command_buffer_infos: &'a CommandBufferSubmitInfo,
+    pub signal_semaphore_info_count: u32,
+    pub signal_semaphore_infos: Nil,
+}
+
+#[repr(C)]
+pub struct FenceCreateInfo {
+    pub s_type: u32,
+    pub next: Nil,
+    pub flags: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct PhysicalDeviceLimits {
+    pub max_image_dimension_1d: u32,
+    pub max_image_dimension_2d: u32,
+    pub max_image_dimension_3d: u32,
+    pub max_image_dimension_cube: u32,
+    pub max_image_array_layers: u32,
+    pub max_texel_buffer_elements: u32,
+    pub max_uniform_buffer_range: u32,
+    pub max_storage_buffer_range: u32,
+    pub max_push_constants_size: u32,
+    pub max_memory_allocation_count: u32,
+    pub max_sampler_allocation_count: u32,
+    pub buffer_image_granularity: u64,
+    pub sparse_address_space_size: u64,
+    pub max_bound_descriptor_sets: u32,
+    pub max_per_stage_descriptor_samplers: u32,
+    pub max_per_stage_descriptor_uniform_buffers: u32,
+    pub max_per_stage_descriptor_storage_buffers: u32,
+    pub max_per_stage_descriptor_sampled_images: u32,
+    pub max_per_stage_descriptor_storage_images: u32,
+    pub max_per_stage_descriptor_input_attachments: u32,
+    pub max_per_stage_resources: u32,
+    pub max_descriptor_set_samplers: u32,
+    pub max_descriptor_set_uniform_buffers: u32,
+    pub max_descriptor_set_uniform_buffers_dynamic: u32,
+    pub max_descriptor_set_storage_buffers: u32,
+    pub max_descriptor_set_storage_buffers_dynamic: u32,
+    pub max_descriptor_set_sampled_images: u32,
+    pub max_descriptor_set_storage_images: u32,
+    pub max_descriptor_set_input_attachments: u32,
+    pub max_vertex_input_attributes: u32,
+    pub max_vertex_input_bindings: u32,
+    pub max_vertex_input_attribute_offset: u32,
+    pub max_vertex_input_binding_stride: u32,
+    pub max_vertex_output_components: u32,
+    pub max_tessellation_generation_level: u32,
+    pub max_tessellation_patch_size: u32,
+    pub max_tessellation_control_per_vertex_input_components: u32,
+    pub max_tessellation_control_per_vertex_output_components: u32,
+    pub max_tessellation_control_per_patch_output_components: u32,
+    pub max_tessellation_control_total_output_components: u32,
+    pub max_tessellation_evaluation_input_components: u32,
+    pub max_tessellation_evaluation_output_components: u32,
+    pub max_geometry_shader_invocations: u32,
+    pub max_geometry_input_components: u32,
+    pub max_geometry_output_components: u32,
+    pub max_geometry_output_vertices: u32,
+    pub max_geometry_total_output_components: u32,
+    pub max_fragment_input_components: u32,
+    pub max_fragment_output_attachments: u32,
+    pub max_fragment_dual_src_attachments: u32,
+    pub max_fragment_combined_output_resources: u32,
+    pub max_compute_shared_memory_size: u32,
+    pub max_compute_work_group_count: [u32; 3],
+    pub max_compute_work_group_invocations: u32,
+    pub max_compute_work_group_size: [u32; 3],
+    pub sub_pixel_precision_bits: u32,
+    pub sub_texel_precision_bits: u32,
+    pub mipmap_precision_bits: u32,
+    pub max_draw_indexed_index_value: u32,
+    pub max_draw_indirect_count: u32,
+    pub max_sampler_lod_bias: f32,
+    pub max_sampler_anisotropy: f32,
+    pub max_viewports: u32,
+    pub max_viewport_dimensions: [u32; 2],
+    pub viewport_bounds_range: [f32; 2],
+    pub viewport_sub_pixel_bits: u32,
+    pub min_memory_map_alignment: usize,
+    pub min_texel_buffer_offset_alignment: u64,
+    pub min_uniform_buffer_offset_alignment: u64,
+    pub min_storage_buffer_offset_alignment: u64,
+    pub min_texel_offset: i32,
+    pub max_texel_offset: u32,
+    pub min_texel_gather_offset: i32,
+    pub max_texel_gather_offset: u32,
+    pub min_interpolation_offset: f32,
+    pub max_interpolation_offset: f32,
+    pub sub_pixel_interpolation_offset_bits: u32,
+    pub max_framebuffer_width: u32,
+    pub max_framebuffer_height: u32,
+    pub max_framebuffer_layers: u32,
+    pub framebuffer_color_sample_counts: u32,
+    pub framebuffer_depth_sample_counts: u32,
+    pub framebuffer_stencil_sample_counts: u32,
+    pub framebuffer_no_attachments_sample_counts: u32,
+    pub max_color_attachments: u32,
+    pub sampled_image_color_sample_counts: u32,
+    pub sampled_image_integer_sample_counts: u32,
+    pub sampled_image_depth_sample_counts: u32,
+    pub sampled_image_stencil_sample_counts: u32,
+    pub storage_image_sample_counts: u32,
+    pub max_sample_mask_words: u32,
+    pub timestamp_compute_and_graphics: u32,
+    pub timestamp_period: f32,
+    pub max_clip_distances: u32,
+    pub max_cull_distances: u32,
+    pub max_combined_clip_and_cull_distances: u32,
+    pub discrete_queue_priorities: u32,
+    pub point_size_range: [f32; 2],
+    pub line_width_range: [f32; 2],
+    pub point_size_granularity: f32,
+    pub line_width_granularity: f32,
+    pub strict_lines: u32,
+    pub standard_sample_locations: u32,
+    pub optimal_buffer_copy_offset_alignment: u64,
+    pub optimal_buffer_copy_row_pitch_alignment: u64,
+    pub non_coherent_atom_size: u64,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct PhysicalDeviceSparseProperties {
+    pub residency_standard_2d_block_shape: u32,
+    pub residency_standard_2d_multisample_block_shape: u32,
+    pub residency_standard_3d_block_shape: u32,
+    pub residency_aligned_mip_size: u32,
+    pub residency_non_resident_strict: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct PhysicalDeviceProperties {
+    pub api_version: u32,
+    pub driver_version: u32,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub device_type: u32,
+    pub device_name: [u8; 256],
+    pub pipeline_cache_uuid: [u8; 16],
+    pub limits: PhysicalDeviceLimits,
+    pub sparse_properties: PhysicalDeviceSparseProperties,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct QueueFamilyProperties {
+    pub queue_flags: u32,
+    pub queue_count: u32,
+    pub timestamp_valid_bits: u32,
+    pub min_image_transfer_granularity: Extent3D,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct FormatProperties {
+    pub linear_tiling_features: u32,
+    pub optimal_tiling_features: u32,
+    pub buffer_features: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct MemoryType {
+    pub property_flags: u32,
+    pub heap_index: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct MemoryHeap {
+    pub size: u64,
+    pub flags: u32,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct PhysicalDeviceMemoryProperties {
+    pub memory_type_count: u32,
+    pub memory_types: [MemoryType; 32],
+    pub memory_heap_count: u32,
+    pub memory_heaps: [MemoryHeap; 16],
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct MemoryRequirements {
+    pub size: u64,
+    pub alignment: u64,
+    pub memory_type_bits: u32,
+}
+
+impl Extent2D {
+    pub(crate) const fn new() -> Extent2D {
+        Extent2D {
+            width: 0,
+            height: 0,
+        }
+    }
+}
+
+impl Extent3D {
+    pub(crate) const fn new() -> Extent3D {
+        Extent3D {
+            width: 0,
+            height: 0,
+            depth: 0,
+        }
+    }
+}
+
+impl PhysicalDeviceLimits {
+    pub(crate) const fn new() -> PhysicalDeviceLimits {
+        PhysicalDeviceLimits {
+            max_image_dimension_1d: 0,
+            max_image_dimension_2d: 0,
+            max_image_dimension_3d: 0,
+            max_image_dimension_cube: 0,
+            max_image_array_layers: 0,
+            max_texel_buffer_elements: 0,
+            max_uniform_buffer_range: 0,
+            max_storage_buffer_range: 0,
+            max_push_constants_size: 0,
+            max_memory_allocation_count: 0,
+            max_sampler_allocation_count: 0,
+            buffer_image_granularity: 0,
+            sparse_address_space_size: 0,
+            max_bound_descriptor_sets: 0,
+            max_per_stage_descriptor_samplers: 0,
+            max_per_stage_descriptor_uniform_buffers: 0,
+            max_per_stage_descriptor_storage_buffers: 0,
+            max_per_stage_descriptor_sampled_images: 0,
+            max_per_stage_descriptor_storage_images: 0,
+            max_per_stage_descriptor_input_attachments: 0,
+            max_per_stage_resources: 0,
+            max_descriptor_set_samplers: 0,
+            max_descriptor_set_uniform_buffers: 0,
+            max_descriptor_set_uniform_buffers_dynamic: 0,
+            max_descriptor_set_storage_buffers: 0,
+            max_descriptor_set_storage_buffers_dynamic: 0,
+            max_descriptor_set_sampled_images: 0,
+            max_descriptor_set_storage_images: 0,
+            max_descriptor_set_input_attachments: 0,
+            max_vertex_input_attributes: 0,
+            max_vertex_input_bindings: 0,
+            max_vertex_input_attribute_offset: 0,
+            max_vertex_input_binding_stride: 0,
+            max_vertex_output_components: 0,
+            max_tessellation_generation_level: 0,
+            max_tessellation_patch_size: 0,
+            max_tessellation_control_per_vertex_input_components: 0,
+            max_tessellation_control_per_vertex_output_components: 0,
+            max_tessellation_control_per_patch_output_components: 0,
+            max_tessellation_control_total_output_components: 0,
+            max_tessellation_evaluation_input_components: 0,
+            max_tessellation_evaluation_output_components: 0,
+            max_geometry_shader_invocations: 0,
+            max_geometry_input_components: 0,
+            max_geometry_output_components: 0,
+            max_geometry_output_vertices: 0,
+            max_geometry_total_output_components: 0,
+            max_fragment_input_components: 0,
+            max_fragment_output_attachments: 0,
+            max_fragment_dual_src_attachments: 0,
+            max_fragment_combined_output_resources: 0,
+            max_compute_shared_memory_size: 0,
+            max_compute_work_group_count: [0; 3],
+            max_compute_work_group_invocations: 0,
+            max_compute_work_group_size: [0; 3],
+            sub_pixel_precision_bits: 0,
+            sub_texel_precision_bits: 0,
+            mipmap_precision_bits: 0,
+            max_draw_indexed_index_value: 0,
+            max_draw_indirect_count: 0,
+            max_sampler_lod_bias: 0.0,
+            max_sampler_anisotropy: 0.0,
+            max_viewports: 0,
+            max_viewport_dimensions: [0; 2],
+            viewport_bounds_range: [0.0; 2],
+            viewport_sub_pixel_bits: 0,
+            min_memory_map_alignment: 0,
+            min_texel_buffer_offset_alignment: 0,
+            min_uniform_buffer_offset_alignment: 0,
+            min_storage_buffer_offset_alignment: 0,
+            min_texel_offset: 0,
+            max_texel_offset: 0,
+            min_texel_gather_offset: 0,
+            max_texel_gather_offset: 0,
+            min_interpolation_offset: 0.0,
+            max_interpolation_offset: 0.0,
+            sub_pixel_interpolation_offset_bits: 0,
+            max_framebuffer_width: 0,
+            max_framebuffer_height: 0,
+            max_framebuffer_layers: 0,
+            framebuffer_color_sample_counts: 0,
+            framebuffer_depth_sample_counts: 0,
+            framebuffer_stencil_sample_counts: 0,
+            framebuffer_no_attachments_sample_counts: 0,
+            max_color_attachments: 0,
+            sampled_image_color_sample_counts: 0,
+            sampled_image_integer_sample_counts: 0,
+            sampled_image_depth_sample_counts: 0,
+            sampled_image_stencil_sample_counts: 0,
+            storage_image_sample_counts: 0,
+            max_sample_mask_words: 0,
+            timestamp_compute_and_graphics: 0,
+            timestamp_period: 0.0,
+            max_clip_distances: 0,
+            max_cull_distances: 0,
+            max_combined_clip_and_cull_distances: 0,
+            discrete_queue_priorities: 0,
+            point_size_range: [0.0; 2],
+            line_width_range: [0.0; 2],
+            point_size_granularity: 0.0,
+            line_width_granularity: 0.0,
+            strict_lines: 0,
+            standard_sample_locations: 0,
+            optimal_buffer_copy_offset_alignment: 0,
+            optimal_buffer_copy_row_pitch_alignment: 0,
+            non_coherent_atom_size: 0,
+        }
+    }
+}
+
+impl PhysicalDeviceSparseProperties {
+    pub(crate) const fn new() -> PhysicalDeviceSparseProperties {
+        PhysicalDeviceSparseProperties {
+            residency_standard_2d_block_shape: 0,
+            residency_standard_2d_multisample_block_shape: 0,
+            residency_standard_3d_block_shape: 0,
+            residency_aligned_mip_size: 0,
+            residency_non_resident_strict: 0,
+        }
+    }
+}
+
+impl PhysicalDeviceProperties {
+    pub(crate) const fn new() -> PhysicalDeviceProperties {
+        PhysicalDeviceProperties {
+            api_version: 0,
+            driver_version: 0,
+            vendor_id: 0,
+            device_id: 0,
+            device_type: 0,
+            device_name: [0; 256],
+            pipeline_cache_uuid: [0; 16],
+            limits: PhysicalDeviceLimits::new(),
+            sparse_properties: PhysicalDeviceSparseProperties::new(),
+        }
+    }
+}
+
+impl QueueFamilyProperties {
+    pub(crate) const fn new() -> QueueFamilyProperties {
+        QueueFamilyProperties {
+            queue_flags: 0,
+            queue_count: 0,
+            timestamp_valid_bits: 0,
+            min_image_transfer_granularity: Extent3D::new(),
+        }
+    }
+}
+
+impl FormatProperties {
+    pub(crate) const fn new() -> FormatProperties {
+        FormatProperties {
+            linear_tiling_features: 0,
+            optimal_tiling_features: 0,
+            buffer_features: 0,
+        }
+    }
+}
+
+impl MemoryType {
+    pub(crate) const fn new() -> MemoryType {
+        MemoryType {
+            property_flags: 0,
+            heap_index: 0,
+        }
+    }
+}
+
+impl MemoryHeap {
+    pub(crate) const fn new() -> MemoryHeap {
+        MemoryHeap {
+            size: 0,
+            flags: 0,
+        }
+    }
+}
+
+impl PhysicalDeviceMemoryProperties {
+    pub(crate) const fn new() -> PhysicalDeviceMemoryProperties {
+        PhysicalDeviceMemoryProperties {
+            memory_type_count: 0,
+            memory_types: [MemoryType::new(); 32],
+            memory_heap_count: 0,
+            memory_heaps: [MemoryHeap::new(); 16],
+        }
+    }
+}
+
+impl MemoryRequirements {
+    pub(crate) const fn new() -> MemoryRequirements {
+        MemoryRequirements {
+            size: 0,
+            alignment: 0,
+            memory_type_bits: 0,
+        }
+    }
+}
+
+impl ApplicationInfo {
+    pub(crate) fn new(api_version: u32) -> Self {
+        ApplicationInfo {
+            s_type: STRUCTURE_TYPE_APPLICATION_INFO,
+            next: Nil::Nil,
+            application_name: Nil::Nil,
+            application_version: 0,
+            engine_name: Nil::Nil,
+            engine_version: 0,
+            api_version,
+        }
+    }
+}
+
+impl<'a> InstanceCreateInfo<'a> {
+    pub(crate) fn new(application_info: &'a ApplicationInfo, enabled_layer_count: u32, enabled_layer_names: Option<&'a &'a [u8; 28]>) -> Self {
+        InstanceCreateInfo {
+            s_type: STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            next: Nil::Nil,
+            flags: 0,
+            application_info,
+            enabled_layer_count,
+            enabled_layer_names,
+            enabled_extension_count: 0,
+            enabled_extension_names: Nil::Nil,
+        }
+    }
+}
+
+impl<'a> DeviceQueueCreateInfo<'a> {
+    pub(crate) fn new(queue_family_index: u32, queue_priorities: &'a [f32]) -> Self {
+        DeviceQueueCreateInfo {
+            s_type: STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            next: Nil::Nil,
+            flags: 0,
+            queue_family_index,
+            queue_count: queue_priorities.len() as u32,
+            queue_priorities,
+        }
+    }
+}
+
+impl PhysicalDeviceVulkan13Features {
+    pub(crate) fn new() -> Self {
+        PhysicalDeviceVulkan13Features {
+            s_type: STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+            next: Nil::Nil,
+            robust_image_access: 0,
+            inline_uniform_block: 0,
+            descriptor_binding_inline_uniform_block_update_after_bind: 0,
+            pipeline_creation_cache_control: 0,
+            private_data: 0,
+            shader_demote_to_helper_invocation: 0,
+            shader_terminate_invocation: 0,
+            subgroup_size_control: 0,
+            compute_full_subgroups: 0,
+            synchronization2: 1,
+            texture_compression_astc_hdr: 0,
+            shader_zero_initialize_workgroup_memory: 0,
+            dynamic_rendering: 1,
+            shader_integer_dot_product: 0,
+            maintenance4: 0,
+        }
+    }
+}
+
+impl<'a> DeviceCreateInfo<'a> {
+    pub(crate) fn new(next: &'a PhysicalDeviceVulkan13Features, queue_create_infos: &'a DeviceQueueCreateInfo<'a>) -> Self {
+        DeviceCreateInfo {
+            s_type: STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            next,
+            flags: 0,
+            queue_create_info_count: 1,
+            queue_create_infos,
+            enabled_layer_count: 0,
+            enabled_layer_names: Nil::Nil,
+            enabled_extension_count: 0,
+            enabled_extension_names: Nil::Nil,
+            enabled_features: Nil::Nil,
+        }
+    }
+}
+
+impl MemoryAllocateInfo {
+    pub(crate) fn new(allocation_size: u64, memory_type_index: u32) -> Self {
+        MemoryAllocateInfo {
+            s_type: STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            next: Nil::Nil,
+            allocation_size,
+            memory_type_index,
+        }
+    }
+}
+
+impl BufferCreateInfo {
+    pub(crate) fn new(size: u64, usage: u32) -> Self {
+        BufferCreateInfo {
+            s_type: STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            next: Nil::Nil,
+            flags: 0,
+            size,
+            usage,
+            sharing_mode: SHARING_MODE_EXCLUSIVE,
+            queue_family_index_count: 0,
+            queue_family_indices: Nil::Nil,
+        }
+    }
+}
+
+impl ImageCreateInfo {
+    pub(crate) fn new(format: u32, width: u32, height: u32, usage: u32) -> Self {
+        ImageCreateInfo {
+            s_type: STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            next: Nil::Nil,
+            flags: 0,
+            image_type: IMAGE_TYPE_2D,
+            format,
+            extent: Extent3D { width, height, depth: 1 },
+            mip_levels: 1,
+            array_layers: 1,
+            samples: SAMPLE_COUNT_1_BIT,
+            tiling: IMAGE_TILING_OPTIMAL,
+            usage,
+            sharing_mode: SHARING_MODE_EXCLUSIVE,
+            queue_family_index_count: 0,
+            queue_family_indices: Nil::Nil,
+            initial_layout: IMAGE_LAYOUT_UNDEFINED,
+        }
+    }
+}
+
+impl ComponentMapping {
+    pub(crate) fn identity() -> Self {
+        ComponentMapping { r: 0, g: 0, b: 0, a: 0 }
+    }
+}
+
+impl ImageViewCreateInfo {
+    pub(crate) fn new(image: Image, format: u32, components: ComponentMapping) -> Self {
+        ImageViewCreateInfo {
+            s_type: STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            next: Nil::Nil,
+            flags: 0,
+            image,
+            view_type: IMAGE_VIEW_TYPE_2D,
+            format,
+            components,
+            subresource_range: ImageSubresourceRange::color(),
+        }
+    }
+}
+
+impl SamplerCreateInfo {
+    pub(crate) fn new(filter: u32) -> Self {
+        SamplerCreateInfo {
+            s_type: STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            next: Nil::Nil,
+            flags: 0,
+            mag_filter: filter,
+            min_filter: filter,
+            mipmap_mode: SAMPLER_MIPMAP_MODE_NEAREST,
+            address_mode_u: SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            address_mode_v: SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            address_mode_w: SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            mip_lod_bias: 0.0,
+            anisotropy_enable: 0,
+            max_anisotropy: 1.0,
+            compare_enable: 0,
+            compare_op: 0,
+            min_lod: 0.0,
+            max_lod: 0.0,
+            border_color: 0,
+            unnormalized_coordinates: 0,
+        }
+    }
+}
+
+impl<'a> ShaderModuleCreateInfo<'a> {
+    pub(crate) fn new(code: &'a [u32]) -> Self {
+        ShaderModuleCreateInfo {
+            s_type: STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            next: Nil::Nil,
+            flags: 0,
+            code_size: code.len().wrapping_mul(4),
+            code,
+        }
+    }
+}
+
+impl DescriptorSetLayoutBinding {
+    pub(crate) fn new(binding: u32, descriptor_type: u32, stage_flags: u32) -> Self {
+        DescriptorSetLayoutBinding {
+            binding,
+            descriptor_type,
+            descriptor_count: 1,
+            stage_flags,
+            immutable_samplers: Nil::Nil,
+        }
+    }
+}
+
+impl<'a> DescriptorSetLayoutCreateInfo<'a> {
+    pub(crate) fn new(bindings: &'a [DescriptorSetLayoutBinding]) -> Self {
+        DescriptorSetLayoutCreateInfo {
+            s_type: STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            next: Nil::Nil,
+            flags: 0,
+            binding_count: bindings.len() as u32,
+            bindings,
+        }
+    }
+}
+
+impl PushConstantRange {
+    pub(crate) fn new(stage_flags: u32, offset: u32, size: u32) -> Self {
+        PushConstantRange {
+            stage_flags,
+            offset,
+            size,
+        }
+    }
+}
+
+impl<'a> PipelineLayoutCreateInfo<'a> {
+    pub(crate) fn new(set_layout: &'a DescriptorSetLayout, push_constant_ranges: &'a [PushConstantRange]) -> Self {
+        PipelineLayoutCreateInfo {
+            s_type: STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            next: Nil::Nil,
+            flags: 0,
+            set_layout_count: 1,
+            set_layouts: set_layout,
+            push_constant_range_count: push_constant_ranges.len() as u32,
+            push_constant_ranges,
+        }
+    }
+}
+
+impl DescriptorPoolSize {
+    pub(crate) fn new(ty: u32, descriptor_count: u32) -> Self {
+        DescriptorPoolSize {
+            ty,
+            descriptor_count,
+        }
+    }
+}
+
+impl<'a> DescriptorPoolCreateInfo<'a> {
+    pub(crate) fn new(max_sets: u32, pool_sizes: &'a [DescriptorPoolSize]) -> Self {
+        DescriptorPoolCreateInfo {
+            s_type: STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            next: Nil::Nil,
+            flags: 0,
+            max_sets,
+            pool_size_count: pool_sizes.len() as u32,
+            pool_sizes,
+        }
+    }
+}
+
+impl<'a> DescriptorSetAllocateInfo<'a> {
+    pub(crate) fn new(descriptor_pool: DescriptorPool, set_layout: &'a DescriptorSetLayout) -> Self {
+        DescriptorSetAllocateInfo {
+            s_type: STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            next: Nil::Nil,
+            descriptor_pool,
+            descriptor_set_count: 1,
+            set_layouts: set_layout,
+        }
+    }
+}
+
+impl DescriptorImageInfo {
+    pub(crate) fn new(sampler: Sampler, image_view: ImageView) -> Self {
+        DescriptorImageInfo {
+            sampler,
+            image_view,
+            image_layout: IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        }
+    }
+}
+
+impl DescriptorBufferInfo {
+    pub(crate) fn new(buffer: Buffer, offset: u64, range: u64) -> Self {
+        DescriptorBufferInfo {
+            buffer,
+            offset,
+            range,
+        }
+    }
+}
+
+impl<'a> WriteDescriptorSet<'a> {
+    pub(crate) fn image(dst_set: DescriptorSet, dst_binding: u32, image_info: &'a DescriptorImageInfo) -> Self {
+        WriteDescriptorSet {
+            s_type: STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            next: Nil::Nil,
+            dst_set,
+            dst_binding,
+            dst_array_element: 0,
+            descriptor_count: 1,
+            descriptor_type: DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            image_info: Some(image_info),
+            buffer_info: None,
+            texel_buffer_view: Nil::Nil,
+        }
+    }
+}
+
+impl<'a> WriteDescriptorSet<'a> {
+    pub(crate) fn buffer(dst_set: DescriptorSet, dst_binding: u32, buffer_info: &'a DescriptorBufferInfo) -> Self {
+        WriteDescriptorSet {
+            s_type: STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            next: Nil::Nil,
+            dst_set,
+            dst_binding,
+            dst_array_element: 0,
+            descriptor_count: 1,
+            descriptor_type: DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            image_info: None,
+            buffer_info: Some(buffer_info),
+            texel_buffer_view: Nil::Nil,
+        }
+    }
+}
+
+impl<'a> PipelineShaderStageCreateInfo<'a> {
+    pub(crate) fn new(stage: u32, module: ShaderModule) -> Self {
+        PipelineShaderStageCreateInfo {
+            s_type: STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            next: Nil::Nil,
+            flags: 0,
+            stage,
+            module,
+            name: b"main\0",
+            specialization_info: Nil::Nil,
+        }
+    }
+}
+
+impl PipelineVertexInputStateCreateInfo {
+    pub(crate) fn new() -> Self {
+        PipelineVertexInputStateCreateInfo {
+            s_type: STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+            next: Nil::Nil,
+            flags: 0,
+            vertex_binding_description_count: 0,
+            vertex_binding_descriptions: Nil::Nil,
+            vertex_attribute_description_count: 0,
+            vertex_attribute_descriptions: Nil::Nil,
+        }
+    }
+}
+
+impl PipelineInputAssemblyStateCreateInfo {
+    pub(crate) fn new() -> Self {
+        PipelineInputAssemblyStateCreateInfo {
+            s_type: STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            next: Nil::Nil,
+            flags: 0,
+            topology: PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+            primitive_restart_enable: 0,
+        }
+    }
+}
+
+impl PipelineViewportStateCreateInfo {
+    pub(crate) fn new() -> Self {
+        PipelineViewportStateCreateInfo {
+            s_type: STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            next: Nil::Nil,
+            flags: 0,
+            viewport_count: 1,
+            viewports: Nil::Nil,
+            scissor_count: 1,
+            scissors: Nil::Nil,
+        }
+    }
+}
+
+impl PipelineRasterizationStateCreateInfo {
+    pub(crate) fn new() -> Self {
+        PipelineRasterizationStateCreateInfo {
+            s_type: STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            next: Nil::Nil,
+            flags: 0,
+            depth_clamp_enable: 0,
+            rasterizer_discard_enable: 0,
+            polygon_mode: POLYGON_MODE_FILL,
+            cull_mode: CULL_MODE_NONE,
+            front_face: FRONT_FACE_COUNTER_CLOCKWISE,
+            depth_bias_enable: 0,
+            depth_bias_constant_factor: 0.0,
+            depth_bias_clamp: 0.0,
+            depth_bias_slope_factor: 0.0,
+            line_width: 1.0,
+        }
+    }
+}
+
+impl PipelineMultisampleStateCreateInfo {
+    pub(crate) fn new() -> Self {
+        PipelineMultisampleStateCreateInfo {
+            s_type: STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+            next: Nil::Nil,
+            flags: 0,
+            rasterization_samples: SAMPLE_COUNT_1_BIT,
+            sample_shading_enable: 0,
+            min_sample_shading: 0.0,
+            sample_mask: Nil::Nil,
+            alpha_to_coverage_enable: 0,
+            alpha_to_one_enable: 0,
+        }
+    }
+}
+
+impl PipelineColorBlendAttachmentState {
+    pub(crate) fn new() -> Self {
+        PipelineColorBlendAttachmentState {
+            blend_enable: 0,
+            src_color_blend_factor: 0,
+            dst_color_blend_factor: 0,
+            color_blend_op: 0,
+            src_alpha_blend_factor: 0,
+            dst_alpha_blend_factor: 0,
+            alpha_blend_op: 0,
+            color_write_mask: COLOR_COMPONENT_R_BIT | COLOR_COMPONENT_G_BIT | COLOR_COMPONENT_B_BIT | COLOR_COMPONENT_A_BIT,
+        }
+    }
+}
+
+impl<'a> PipelineColorBlendStateCreateInfo<'a> {
+    pub(crate) fn new(attachments: &'a PipelineColorBlendAttachmentState) -> Self {
+        PipelineColorBlendStateCreateInfo {
+            s_type: STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            next: Nil::Nil,
+            flags: 0,
+            logic_op_enable: 0,
+            logic_op: 0,
+            attachment_count: 1,
+            attachments,
+            blend_constants: [0.0; 4],
+        }
+    }
+}
+
+impl<'a> PipelineDynamicStateCreateInfo<'a> {
+    pub(crate) fn new(dynamic_states: &'a [u32]) -> Self {
+        PipelineDynamicStateCreateInfo {
+            s_type: STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+            next: Nil::Nil,
+            flags: 0,
+            dynamic_state_count: dynamic_states.len() as u32,
+            dynamic_states,
+        }
+    }
+}
+
+impl<'a> PipelineRenderingCreateInfo<'a> {
+    pub(crate) fn new(color_attachment_formats: &'a u32) -> Self {
+        PipelineRenderingCreateInfo {
+            s_type: STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+            next: Nil::Nil,
+            view_mask: 0,
+            color_attachment_count: 1,
+            color_attachment_formats,
+            depth_attachment_format: 0,
+            stencil_attachment_format: 0,
+        }
+    }
+}
+
+impl<'a> GraphicsPipelineCreateInfo<'a> {
+    pub(crate) fn new(next: &'a PipelineRenderingCreateInfo<'a>, stages: &'a [PipelineShaderStageCreateInfo<'a>; 2], vertex_input_state: &'a PipelineVertexInputStateCreateInfo, input_assembly_state: &'a PipelineInputAssemblyStateCreateInfo, viewport_state: &'a PipelineViewportStateCreateInfo, rasterization_state: &'a PipelineRasterizationStateCreateInfo, multisample_state: &'a PipelineMultisampleStateCreateInfo, color_blend_state: &'a PipelineColorBlendStateCreateInfo<'a>, dynamic_state: &'a PipelineDynamicStateCreateInfo<'a>, layout: PipelineLayout) -> Self {
+        GraphicsPipelineCreateInfo {
+            s_type: STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            next,
+            flags: 0,
+            stage_count: 2,
+            stages,
+            vertex_input_state,
+            input_assembly_state,
+            tessellation_state: Nil::Nil,
+            viewport_state,
+            rasterization_state,
+            multisample_state,
+            depth_stencil_state: Nil::Nil,
+            color_blend_state,
+            dynamic_state,
+            layout,
+            render_pass: 0,
+            subpass: 0,
+            base_pipeline_handle: Pipeline(0),
+            base_pipeline_index: -1,
+        }
+    }
+}
+
+impl CommandPoolCreateInfo {
+    pub(crate) fn new(queue_family_index: u32) -> Self {
+        CommandPoolCreateInfo {
+            s_type: STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            next: Nil::Nil,
+            flags: COMMAND_POOL_CREATE_TRANSIENT_BIT,
+            queue_family_index,
+        }
+    }
+}
+
+impl CommandBufferAllocateInfo {
+    pub(crate) fn new(command_pool: CommandPool) -> Self {
+        CommandBufferAllocateInfo {
+            s_type: STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            next: Nil::Nil,
+            command_pool,
+            level: COMMAND_BUFFER_LEVEL_PRIMARY,
+            command_buffer_count: 1,
+        }
+    }
+}
+
+impl CommandBufferBeginInfo {
+    pub(crate) fn new() -> Self {
+        CommandBufferBeginInfo {
+            s_type: STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            next: Nil::Nil,
+            flags: COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            inheritance_info: Nil::Nil,
+        }
+    }
+}
+
+impl ImageSubresourceRange {
+    pub(crate) fn color() -> Self {
+        ImageSubresourceRange {
+            aspect_mask: IMAGE_ASPECT_COLOR_BIT,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        }
+    }
+}
+
+impl ImageSubresourceLayers {
+    pub(crate) fn color() -> Self {
+        ImageSubresourceLayers {
+            aspect_mask: IMAGE_ASPECT_COLOR_BIT,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        }
+    }
+}
+
+impl BufferImageCopy {
+    pub(crate) fn new(buffer_offset: u64, width: u32, height: u32) -> Self {
+        BufferImageCopy {
+            buffer_offset,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: ImageSubresourceLayers::color(),
+            image_offset: Offset3D { x: 0, y: 0, z: 0 },
+            image_extent: Extent3D { width, height, depth: 1 },
+        }
+    }
+}
+
+impl ImageMemoryBarrier2 {
+    pub(crate) fn new(image: Image, old_layout: u32, new_layout: u32, src_stage_mask: u64, src_access_mask: u64, dst_stage_mask: u64, dst_access_mask: u64) -> Self {
+        ImageMemoryBarrier2 {
+            s_type: STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            next: Nil::Nil,
+            src_stage_mask,
+            src_access_mask,
+            dst_stage_mask,
+            dst_access_mask,
+            old_layout,
+            new_layout,
+            src_queue_family_index: QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: QUEUE_FAMILY_IGNORED,
+            image,
+            subresource_range: ImageSubresourceRange::color(),
+        }
+    }
+}
+
+impl BufferMemoryBarrier2 {
+    pub(crate) fn new(buffer: Buffer, src_stage_mask: u64, src_access_mask: u64, dst_stage_mask: u64, dst_access_mask: u64) -> Self {
+        BufferMemoryBarrier2 {
+            s_type: STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+            next: Nil::Nil,
+            src_stage_mask,
+            src_access_mask,
+            dst_stage_mask,
+            dst_access_mask,
+            src_queue_family_index: QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: QUEUE_FAMILY_IGNORED,
+            buffer,
+            offset: 0,
+            size: WHOLE_SIZE,
+        }
+    }
+}
+
+impl<'a> DependencyInfo<'a> {
+    pub(crate) fn new(buffer_memory_barriers: Option<&'a BufferMemoryBarrier2>, image_memory_barriers: Option<&'a ImageMemoryBarrier2>) -> Self {
+        DependencyInfo {
+            s_type: STRUCTURE_TYPE_DEPENDENCY_INFO,
+            next: Nil::Nil,
+            dependency_flags: 0,
+            memory_barrier_count: 0,
+            memory_barriers: Nil::Nil,
+            buffer_memory_barrier_count: if buffer_memory_barriers.is_some() { 1 } else { 0 },
+            buffer_memory_barriers,
+            image_memory_barrier_count: if image_memory_barriers.is_some() { 1 } else { 0 },
+            image_memory_barriers,
+        }
+    }
+}
+
+impl Rect2D {
+    pub(crate) fn new(width: u32, height: u32) -> Self {
+        Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
+            extent: Extent2D { width, height },
+        }
+    }
+}
+
+impl Viewport {
+    pub(crate) fn new(width: u32, height: u32) -> Self {
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: width as f32,
+            height: height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }
+    }
+}
+
+impl RenderingAttachmentInfo {
+    pub(crate) fn new(image_view: ImageView, clear_value: [f32; 4]) -> Self {
+        RenderingAttachmentInfo {
+            s_type: STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            next: Nil::Nil,
+            image_view,
+            image_layout: IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            resolve_mode: 0,
+            resolve_image_view: ImageView(0),
+            resolve_image_layout: IMAGE_LAYOUT_UNDEFINED,
+            load_op: ATTACHMENT_LOAD_OP_CLEAR,
+            store_op: ATTACHMENT_STORE_OP_STORE,
+            clear_value,
+        }
+    }
+}
+
+impl<'a> RenderingInfo<'a> {
+    pub(crate) fn new(render_area: Rect2D, color_attachments: &'a RenderingAttachmentInfo) -> Self {
+        RenderingInfo {
+            s_type: STRUCTURE_TYPE_RENDERING_INFO,
+            next: Nil::Nil,
+            flags: 0,
+            render_area,
+            layer_count: 1,
+            view_mask: 0,
+            color_attachment_count: 1,
+            color_attachments,
+            depth_attachment: Nil::Nil,
+            stencil_attachment: Nil::Nil,
+        }
+    }
+}
+
+impl CommandBufferSubmitInfo {
+    pub(crate) fn new(command_buffer: CommandBuffer) -> Self {
+        CommandBufferSubmitInfo {
+            s_type: STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+            next: Nil::Nil,
+            command_buffer,
+            device_mask: 0,
+        }
+    }
+}
+
+impl<'a> SubmitInfo2<'a> {
+    pub(crate) fn new(command_buffer_infos: &'a CommandBufferSubmitInfo) -> Self {
+        SubmitInfo2 {
+            s_type: STRUCTURE_TYPE_SUBMIT_INFO_2,
+            next: Nil::Nil,
+            flags: 0,
+            wait_semaphore_info_count: 0,
+            wait_semaphore_infos: Nil::Nil,
+            command_buffer_info_count: 1,
+            command_buffer_infos,
+            signal_semaphore_info_count: 0,
+            signal_semaphore_infos: Nil::Nil,
+        }
+    }
+}
+
+impl FenceCreateInfo {
+    pub(crate) fn new() -> Self {
+        FenceCreateInfo {
+            s_type: STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            next: Nil::Nil,
+            flags: 0,
+        }
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "vkCreateInstance"]
+    safe fn c_create_instance(info: &InstanceCreateInfo, alloc: Nil, out: &mut Instance) -> i32;
+    #[link_name = "vkDestroyInstance"]
+    safe fn c_destroy_instance(instance: Instance, alloc: Nil);
+    #[link_name = "vkEnumeratePhysicalDevices"]
+    safe fn c_enumerate_physical_devices(instance: Instance, count: &mut u32, out: &mut [PhysicalDevice; 16]) -> i32;
+    #[link_name = "vkGetPhysicalDeviceProperties"]
+    safe fn c_get_physical_device_properties(pd: PhysicalDevice, out: &mut PhysicalDeviceProperties);
+    #[link_name = "vkGetPhysicalDeviceQueueFamilyProperties"]
+    safe fn c_get_physical_device_queue_family_properties(pd: PhysicalDevice, count: &mut u32, out: &mut [QueueFamilyProperties; 16]);
+    #[link_name = "vkGetPhysicalDeviceMemoryProperties"]
+    safe fn c_get_physical_device_memory_properties(pd: PhysicalDevice, out: &mut PhysicalDeviceMemoryProperties);
+    #[link_name = "vkGetPhysicalDeviceFormatProperties"]
+    safe fn c_get_physical_device_format_properties(pd: PhysicalDevice, format: u32, out: &mut FormatProperties);
+    #[link_name = "vkCreateDevice"]
+    safe fn c_create_device(pd: PhysicalDevice, info: &DeviceCreateInfo, alloc: Nil, out: &mut Device) -> i32;
+    #[link_name = "vkDestroyDevice"]
+    safe fn c_destroy_device(device: Device, alloc: Nil);
+    #[link_name = "vkGetDeviceQueue"]
+    safe fn c_get_device_queue(device: Device, family: u32, index: u32, out: &mut Queue);
+    #[link_name = "vkDeviceWaitIdle"]
+    safe fn c_device_wait_idle(device: Device) -> i32;
+    #[link_name = "vkAllocateMemory"]
+    safe fn c_allocate_memory(device: Device, info: &MemoryAllocateInfo, alloc: Nil, out: &mut DeviceMemory) -> i32;
+    #[link_name = "vkFreeMemory"]
+    safe fn c_free_memory(device: Device, memory: DeviceMemory, alloc: Nil);
+    #[link_name = "vkMapMemory"]
+    safe fn c_map_memory(device: Device, memory: DeviceMemory, offset: u64, size: u64, flags: u32, out: &mut usize) -> i32;
+    #[link_name = "vkUnmapMemory"]
+    safe fn c_unmap_memory(device: Device, memory: DeviceMemory);
+    #[link_name = "vkCreateBuffer"]
+    safe fn c_create_buffer(device: Device, info: &BufferCreateInfo, alloc: Nil, out: &mut Buffer) -> i32;
+    #[link_name = "vkDestroyBuffer"]
+    safe fn c_destroy_buffer(device: Device, buffer: Buffer, alloc: Nil);
+    #[link_name = "vkGetBufferMemoryRequirements"]
+    safe fn c_get_buffer_memory_requirements(device: Device, buffer: Buffer, out: &mut MemoryRequirements);
+    #[link_name = "vkBindBufferMemory"]
+    safe fn c_bind_buffer_memory(device: Device, buffer: Buffer, memory: DeviceMemory, offset: u64) -> i32;
+    #[link_name = "vkCreateImage"]
+    safe fn c_create_image(device: Device, info: &ImageCreateInfo, alloc: Nil, out: &mut Image) -> i32;
+    #[link_name = "vkDestroyImage"]
+    safe fn c_destroy_image(device: Device, image: Image, alloc: Nil);
+    #[link_name = "vkGetImageMemoryRequirements"]
+    safe fn c_get_image_memory_requirements(device: Device, image: Image, out: &mut MemoryRequirements);
+    #[link_name = "vkBindImageMemory"]
+    safe fn c_bind_image_memory(device: Device, image: Image, memory: DeviceMemory, offset: u64) -> i32;
+    #[link_name = "vkCreateImageView"]
+    safe fn c_create_image_view(device: Device, info: &ImageViewCreateInfo, alloc: Nil, out: &mut ImageView) -> i32;
+    #[link_name = "vkDestroyImageView"]
+    safe fn c_destroy_image_view(device: Device, view: ImageView, alloc: Nil);
+    #[link_name = "vkCreateSampler"]
+    safe fn c_create_sampler(device: Device, info: &SamplerCreateInfo, alloc: Nil, out: &mut Sampler) -> i32;
+    #[link_name = "vkDestroySampler"]
+    safe fn c_destroy_sampler(device: Device, sampler: Sampler, alloc: Nil);
+    #[link_name = "vkCreateShaderModule"]
+    safe fn c_create_shader_module(device: Device, info: &ShaderModuleCreateInfo, alloc: Nil, out: &mut ShaderModule) -> i32;
+    #[link_name = "vkDestroyShaderModule"]
+    safe fn c_destroy_shader_module(device: Device, module: ShaderModule, alloc: Nil);
+    #[link_name = "vkCreateDescriptorSetLayout"]
+    safe fn c_create_descriptor_set_layout(device: Device, info: &DescriptorSetLayoutCreateInfo, alloc: Nil, out: &mut DescriptorSetLayout) -> i32;
+    #[link_name = "vkDestroyDescriptorSetLayout"]
+    safe fn c_destroy_descriptor_set_layout(device: Device, set_layout: DescriptorSetLayout, alloc: Nil);
+    #[link_name = "vkCreatePipelineLayout"]
+    safe fn c_create_pipeline_layout(device: Device, info: &PipelineLayoutCreateInfo, alloc: Nil, out: &mut PipelineLayout) -> i32;
+    #[link_name = "vkDestroyPipelineLayout"]
+    safe fn c_destroy_pipeline_layout(device: Device, layout: PipelineLayout, alloc: Nil);
+    #[link_name = "vkCreateDescriptorPool"]
+    safe fn c_create_descriptor_pool(device: Device, info: &DescriptorPoolCreateInfo, alloc: Nil, out: &mut DescriptorPool) -> i32;
+    #[link_name = "vkDestroyDescriptorPool"]
+    safe fn c_destroy_descriptor_pool(device: Device, pool: DescriptorPool, alloc: Nil);
+    #[link_name = "vkCreateCommandPool"]
+    safe fn c_create_command_pool(device: Device, info: &CommandPoolCreateInfo, alloc: Nil, out: &mut CommandPool) -> i32;
+    #[link_name = "vkDestroyCommandPool"]
+    safe fn c_destroy_command_pool(device: Device, pool: CommandPool, alloc: Nil);
+    #[link_name = "vkCreateFence"]
+    safe fn c_create_fence(device: Device, info: &FenceCreateInfo, alloc: Nil, out: &mut Fence) -> i32;
+    #[link_name = "vkDestroyFence"]
+    safe fn c_destroy_fence(device: Device, fence: Fence, alloc: Nil);
+    #[link_name = "vkCreateGraphicsPipelines"]
+    safe fn c_create_graphics_pipeline(device: Device, cache: u64, count: u32, info: &GraphicsPipelineCreateInfo, alloc: Nil, out: &mut Pipeline) -> i32;
+    #[link_name = "vkDestroyPipeline"]
+    safe fn c_destroy_pipeline(device: Device, pipeline: Pipeline, alloc: Nil);
+    #[link_name = "vkResetDescriptorPool"]
+    safe fn c_reset_descriptor_pool(device: Device, pool: DescriptorPool, flags: u32) -> i32;
+    #[link_name = "vkAllocateDescriptorSets"]
+    safe fn c_allocate_descriptor_set(device: Device, info: &DescriptorSetAllocateInfo, out: &mut DescriptorSet) -> i32;
+    #[link_name = "vkUpdateDescriptorSets"]
+    safe fn c_update_descriptor_set(device: Device, write_count: u32, write: &WriteDescriptorSet, copy_count: u32, copies: Nil);
+    #[link_name = "vkResetCommandPool"]
+    safe fn c_reset_command_pool(device: Device, pool: CommandPool, flags: u32) -> i32;
+    #[link_name = "vkAllocateCommandBuffers"]
+    safe fn c_allocate_command_buffer(device: Device, info: &CommandBufferAllocateInfo, out: &mut CommandBuffer) -> i32;
+    #[link_name = "vkBeginCommandBuffer"]
+    safe fn c_begin_command_buffer(cb: CommandBuffer, info: &CommandBufferBeginInfo) -> i32;
+    #[link_name = "vkEndCommandBuffer"]
+    safe fn c_end_command_buffer(cb: CommandBuffer) -> i32;
+    #[link_name = "vkCmdPipelineBarrier2"]
+    safe fn c_cmd_pipeline_barrier2(cb: CommandBuffer, info: &DependencyInfo);
+    #[link_name = "vkCmdCopyBufferToImage"]
+    safe fn c_cmd_copy_buffer_to_image(cb: CommandBuffer, src: Buffer, dst: Image, dst_layout: u32, count: u32, region: &BufferImageCopy);
+    #[link_name = "vkCmdCopyImageToBuffer"]
+    safe fn c_cmd_copy_image_to_buffer(cb: CommandBuffer, src: Image, src_layout: u32, dst: Buffer, count: u32, region: &BufferImageCopy);
+    #[link_name = "vkCmdClearColorImage"]
+    safe fn c_cmd_clear_color_image(cb: CommandBuffer, image: Image, layout: u32, color: &[f32; 4], count: u32, range: &ImageSubresourceRange);
+    #[link_name = "vkCmdBeginRendering"]
+    safe fn c_cmd_begin_rendering(cb: CommandBuffer, info: &RenderingInfo);
+    #[link_name = "vkCmdEndRendering"]
+    safe fn c_cmd_end_rendering(cb: CommandBuffer);
+    #[link_name = "vkCmdSetViewport"]
+    safe fn c_cmd_set_viewport(cb: CommandBuffer, first: u32, count: u32, viewport: &Viewport);
+    #[link_name = "vkCmdSetScissor"]
+    safe fn c_cmd_set_scissor(cb: CommandBuffer, first: u32, count: u32, scissor: &Rect2D);
+    #[link_name = "vkCmdBindPipeline"]
+    safe fn c_cmd_bind_pipeline(cb: CommandBuffer, bind_point: u32, pipeline: Pipeline);
+    #[link_name = "vkCmdBindDescriptorSets"]
+    safe fn c_cmd_bind_descriptor_set(cb: CommandBuffer, bind_point: u32, layout: PipelineLayout, first_set: u32, count: u32, set: &DescriptorSet, dynamic_count: u32, offsets: Nil);
+    #[link_name = "vkCmdPushConstants"]
+    safe fn c_cmd_push_constants(cb: CommandBuffer, layout: PipelineLayout, stages: u32, offset: u32, size: u32, data: &[u8; 32]);
+    #[link_name = "vkCmdDraw"]
+    safe fn c_cmd_draw(cb: CommandBuffer, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32);
+    #[link_name = "vkQueueSubmit2"]
+    safe fn c_queue_submit2(queue: Queue, count: u32, submit: &SubmitInfo2, fence: Fence) -> i32;
+    #[link_name = "vkWaitForFences"]
+    safe fn c_wait_for_fence(device: Device, count: u32, fence: &Fence, wait_all: u32, timeout: u64) -> i32;
+    #[link_name = "vkResetFences"]
+    safe fn c_reset_fence(device: Device, count: u32, fence: &Fence) -> i32;
+    #[link_name = "memcpy"]
+    safe fn c_memcpy(dst: usize, src: &[u8]) -> usize;
+    #[link_name = "bcopy"]
+    safe fn c_bcopy(src: usize, dst: &mut [u8]);
+}
+
+pub(crate) fn create_instance(info: &InstanceCreateInfo, out: &mut Instance) -> i32 {
+    c_create_instance(info, Nil::Nil, out)
+}
+
+pub(crate) fn destroy_instance(instance: Instance) {
+    c_destroy_instance(instance, Nil::Nil);
+}
+
+pub(crate) fn enumerate_physical_devices(instance: Instance, count: &mut u32, out: &mut [PhysicalDevice; 16]) -> i32 {
+    c_enumerate_physical_devices(instance, count, out)
+}
+
+pub(crate) fn get_physical_device_properties(pd: PhysicalDevice, out: &mut PhysicalDeviceProperties) {
+    c_get_physical_device_properties(pd, out);
+}
+
+pub(crate) fn get_physical_device_queue_family_properties(pd: PhysicalDevice, count: &mut u32, out: &mut [QueueFamilyProperties; 16]) {
+    c_get_physical_device_queue_family_properties(pd, count, out);
+}
+
+pub(crate) fn get_physical_device_memory_properties(pd: PhysicalDevice, out: &mut PhysicalDeviceMemoryProperties) {
+    c_get_physical_device_memory_properties(pd, out);
+}
+
+pub(crate) fn get_physical_device_format_properties(pd: PhysicalDevice, format: u32, out: &mut FormatProperties) {
+    c_get_physical_device_format_properties(pd, format, out);
+}
+
+pub(crate) fn create_device(pd: PhysicalDevice, info: &DeviceCreateInfo, out: &mut Device) -> i32 {
+    c_create_device(pd, info, Nil::Nil, out)
+}
+
+pub(crate) fn destroy_device(device: Device) {
+    c_destroy_device(device, Nil::Nil);
+}
+
+pub(crate) fn get_device_queue(device: Device, family: u32, out: &mut Queue) {
+    c_get_device_queue(device, family, 0, out);
+}
+
+pub(crate) fn device_wait_idle(device: Device) -> i32 {
+    c_device_wait_idle(device)
+}
+
+pub(crate) fn allocate_memory(device: Device, info: &MemoryAllocateInfo, out: &mut DeviceMemory) -> i32 {
+    c_allocate_memory(device, info, Nil::Nil, out)
+}
+
+pub(crate) fn free_memory(device: Device, memory: DeviceMemory) {
+    c_free_memory(device, memory, Nil::Nil);
+}
+
+/// Maps the first `len` bytes.
+pub(crate) fn map_memory(device: Device, memory: DeviceMemory, len: u64) -> Result<Mapped, i32> {
+    let mut addr: usize = 0;
+    let r = c_map_memory(device, memory, 0, len, 0, &mut addr);
+    if r == 0 { Ok(Mapped { addr, len }) } else { Err(r) }
+}
+
+pub(crate) fn unmap_memory(device: Device, memory: DeviceMemory, _map: Mapped) {
+    c_unmap_memory(device, memory);
+}
+
+pub(crate) fn create_buffer(device: Device, info: &BufferCreateInfo, out: &mut Buffer) -> i32 {
+    c_create_buffer(device, info, Nil::Nil, out)
+}
+
+pub(crate) fn destroy_buffer(device: Device, buffer: Buffer) {
+    c_destroy_buffer(device, buffer, Nil::Nil);
+}
+
+pub(crate) fn get_buffer_memory_requirements(device: Device, buffer: Buffer, out: &mut MemoryRequirements) {
+    c_get_buffer_memory_requirements(device, buffer, out);
+}
+
+pub(crate) fn bind_buffer_memory(device: Device, buffer: Buffer, memory: DeviceMemory) -> i32 {
+    c_bind_buffer_memory(device, buffer, memory, 0)
+}
+
+pub(crate) fn create_image(device: Device, info: &ImageCreateInfo, out: &mut Image) -> i32 {
+    c_create_image(device, info, Nil::Nil, out)
+}
+
+pub(crate) fn destroy_image(device: Device, image: Image) {
+    c_destroy_image(device, image, Nil::Nil);
+}
+
+pub(crate) fn get_image_memory_requirements(device: Device, image: Image, out: &mut MemoryRequirements) {
+    c_get_image_memory_requirements(device, image, out);
+}
+
+pub(crate) fn bind_image_memory(device: Device, image: Image, memory: DeviceMemory) -> i32 {
+    c_bind_image_memory(device, image, memory, 0)
+}
+
+pub(crate) fn create_image_view(device: Device, info: &ImageViewCreateInfo, out: &mut ImageView) -> i32 {
+    c_create_image_view(device, info, Nil::Nil, out)
+}
+
+pub(crate) fn destroy_image_view(device: Device, view: ImageView) {
+    c_destroy_image_view(device, view, Nil::Nil);
+}
+
+pub(crate) fn create_sampler(device: Device, info: &SamplerCreateInfo, out: &mut Sampler) -> i32 {
+    c_create_sampler(device, info, Nil::Nil, out)
+}
+
+pub(crate) fn destroy_sampler(device: Device, sampler: Sampler) {
+    c_destroy_sampler(device, sampler, Nil::Nil);
+}
+
+pub(crate) fn create_shader_module(device: Device, info: &ShaderModuleCreateInfo, out: &mut ShaderModule) -> i32 {
+    c_create_shader_module(device, info, Nil::Nil, out)
+}
+
+pub(crate) fn destroy_shader_module(device: Device, module: ShaderModule) {
+    c_destroy_shader_module(device, module, Nil::Nil);
+}
+
+pub(crate) fn create_descriptor_set_layout(device: Device, info: &DescriptorSetLayoutCreateInfo, out: &mut DescriptorSetLayout) -> i32 {
+    c_create_descriptor_set_layout(device, info, Nil::Nil, out)
+}
+
+pub(crate) fn destroy_descriptor_set_layout(device: Device, set_layout: DescriptorSetLayout) {
+    c_destroy_descriptor_set_layout(device, set_layout, Nil::Nil);
+}
+
+pub(crate) fn create_pipeline_layout(device: Device, info: &PipelineLayoutCreateInfo, out: &mut PipelineLayout) -> i32 {
+    c_create_pipeline_layout(device, info, Nil::Nil, out)
+}
+
+pub(crate) fn destroy_pipeline_layout(device: Device, layout: PipelineLayout) {
+    c_destroy_pipeline_layout(device, layout, Nil::Nil);
+}
+
+pub(crate) fn create_descriptor_pool(device: Device, info: &DescriptorPoolCreateInfo, out: &mut DescriptorPool) -> i32 {
+    c_create_descriptor_pool(device, info, Nil::Nil, out)
+}
+
+pub(crate) fn destroy_descriptor_pool(device: Device, pool: DescriptorPool) {
+    c_destroy_descriptor_pool(device, pool, Nil::Nil);
+}
+
+pub(crate) fn create_command_pool(device: Device, info: &CommandPoolCreateInfo, out: &mut CommandPool) -> i32 {
+    c_create_command_pool(device, info, Nil::Nil, out)
+}
+
+pub(crate) fn destroy_command_pool(device: Device, pool: CommandPool) {
+    c_destroy_command_pool(device, pool, Nil::Nil);
+}
+
+pub(crate) fn create_fence(device: Device, info: &FenceCreateInfo, out: &mut Fence) -> i32 {
+    c_create_fence(device, info, Nil::Nil, out)
+}
+
+pub(crate) fn destroy_fence(device: Device, fence: Fence) {
+    c_destroy_fence(device, fence, Nil::Nil);
+}
+
+pub(crate) fn create_graphics_pipeline(device: Device, info: &GraphicsPipelineCreateInfo, out: &mut Pipeline) -> i32 {
+    c_create_graphics_pipeline(device, 0, 1, info, Nil::Nil, out)
+}
+
+pub(crate) fn destroy_pipeline(device: Device, pipeline: Pipeline) {
+    c_destroy_pipeline(device, pipeline, Nil::Nil);
+}
+
+pub(crate) fn reset_descriptor_pool(device: Device, pool: DescriptorPool) -> i32 {
+    c_reset_descriptor_pool(device, pool, 0)
+}
+
+pub(crate) fn allocate_descriptor_set(device: Device, info: &DescriptorSetAllocateInfo, out: &mut DescriptorSet) -> i32 {
+    c_allocate_descriptor_set(device, info, out)
+}
+
+pub(crate) fn update_descriptor_set(device: Device, write: &WriteDescriptorSet) {
+    c_update_descriptor_set(device, 1, write, 0, Nil::Nil);
+}
+
+pub(crate) fn reset_command_pool(device: Device, pool: CommandPool) -> i32 {
+    c_reset_command_pool(device, pool, 0)
+}
+
+pub(crate) fn allocate_command_buffer(device: Device, info: &CommandBufferAllocateInfo, out: &mut CommandBuffer) -> i32 {
+    c_allocate_command_buffer(device, info, out)
+}
+
+pub(crate) fn begin_command_buffer(cb: CommandBuffer, info: &CommandBufferBeginInfo) -> i32 {
+    c_begin_command_buffer(cb, info)
+}
+
+pub(crate) fn end_command_buffer(cb: CommandBuffer) -> i32 {
+    c_end_command_buffer(cb)
+}
+
+pub(crate) fn cmd_pipeline_barrier2(cb: CommandBuffer, info: &DependencyInfo) {
+    c_cmd_pipeline_barrier2(cb, info);
+}
+
+pub(crate) fn cmd_copy_buffer_to_image(cb: CommandBuffer, src: Buffer, dst: Image, dst_layout: u32, region: &BufferImageCopy) {
+    c_cmd_copy_buffer_to_image(cb, src, dst, dst_layout, 1, region);
+}
+
+pub(crate) fn cmd_copy_image_to_buffer(cb: CommandBuffer, src: Image, src_layout: u32, dst: Buffer, region: &BufferImageCopy) {
+    c_cmd_copy_image_to_buffer(cb, src, src_layout, dst, 1, region);
+}
+
+pub(crate) fn cmd_clear_color_image(cb: CommandBuffer, image: Image, layout: u32, color: &[f32; 4], range: &ImageSubresourceRange) {
+    c_cmd_clear_color_image(cb, image, layout, color, 1, range);
+}
+
+pub(crate) fn cmd_begin_rendering(cb: CommandBuffer, info: &RenderingInfo) {
+    c_cmd_begin_rendering(cb, info);
+}
+
+pub(crate) fn cmd_end_rendering(cb: CommandBuffer) {
+    c_cmd_end_rendering(cb);
+}
+
+pub(crate) fn cmd_set_viewport(cb: CommandBuffer, viewport: &Viewport) {
+    c_cmd_set_viewport(cb, 0, 1, viewport);
+}
+
+pub(crate) fn cmd_set_scissor(cb: CommandBuffer, scissor: &Rect2D) {
+    c_cmd_set_scissor(cb, 0, 1, scissor);
+}
+
+pub(crate) fn cmd_bind_pipeline(cb: CommandBuffer, pipeline: Pipeline) {
+    c_cmd_bind_pipeline(cb, PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+}
+
+pub(crate) fn cmd_bind_descriptor_set(cb: CommandBuffer, layout: PipelineLayout, set: DescriptorSet) {
+    c_cmd_bind_descriptor_set(cb, PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, Nil::Nil);
+}
+
+pub(crate) fn cmd_push_constants(cb: CommandBuffer, layout: PipelineLayout, data: &[u8; 32]) {
+    c_cmd_push_constants(cb, layout, SHADER_STAGE_FRAGMENT_BIT, 0, 32, data);
+}
+
+pub(crate) fn cmd_draw(cb: CommandBuffer, vertex_count: u32) {
+    c_cmd_draw(cb, vertex_count, 1, 0, 0);
+}
+
+pub(crate) fn queue_submit2(queue: Queue, submit: &SubmitInfo2, fence: Fence) -> i32 {
+    c_queue_submit2(queue, 1, submit, fence)
+}
+
+pub(crate) fn wait_for_fence(device: Device, fence: Fence, timeout: u64) -> i32 {
+    c_wait_for_fence(device, 1, &fence, 1, timeout)
+}
+
+pub(crate) fn reset_fence(device: Device, fence: Fence) -> i32 {
+    c_reset_fence(device, 1, &fence)
+}
+
+// The address of `off`, if `len` bytes from there are mapped.
+fn place(map: &Mapped, off: u64, len: usize) -> Option<usize> {
+    if off > map.len || len as u64 > map.len - off {
+        return None;
+    }
+    Some(map.addr.wrapping_add(off as usize))
+}
+
+/// False if out of bounds.
+pub(crate) fn poke(map: &Mapped, off: u64, src: &[u8]) -> bool {
+    match place(map, off, src.len()) {
+        Some(dst) => {
+            c_memcpy(dst, src);
+            true
+        }
+        None => false,
+    }
+}
+
+/// False if out of bounds.
+pub(crate) fn peek(map: &Mapped, off: u64, dst: &mut [u8]) -> bool {
+    match place(map, off, dst.len()) {
+        Some(src) => {
+            c_bcopy(src, dst);
+            true
+        }
+        None => false,
+    }
+}
