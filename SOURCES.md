@@ -18,6 +18,12 @@ font|loca, simple+composite glyf|Microsoft OpenType spec|https://learn.microsoft
 font|GPOS pair adjustment|Microsoft OpenType spec|https://learn.microsoft.com/en-us/typography/opentype/spec/gpos , /chapter2
 font|kern table|Microsoft OpenType spec; Apple TrueType RM|https://learn.microsoft.com/en-us/typography/opentype/spec/kern ; https://developer.apple.com/fonts/TrueType-Reference-Manual/RM06/Chap6kern.html
 font|coverage rasteriser (signed area accumulation), quad flattening bound|own derivation|geometry
+shade|language syntax, types, scoping, limits|own design for this project|shade/LANG.md
+shade|SPIR-V words, layout, structured control flow|Khronos SPIR-V unified1|spirv.core.grammar.json + spirv.h (Ubuntu spirv-headers); spec sec 2.4, 2.11
+shade|elementary functions|Khronos GLSL.std.450|extinst.glsl.std.450.grammar.json + GLSL.std.450.h
+shade|uniform layout std140; undefined SRem/SMod signs|Khronos Vulkan 1.3|chapters "Shader Interfaces", "Vulkan Environment for SPIR-V"
+shade|luma weights 0.2126 0.7152 0.0722|ITU-R BT.709|sec 3 luminance
+shade|test generator xorshift 13,17,5|Marsaglia 2003, "Xorshift RNGs", J. Stat. Software 8(14)|sec 3
 build|proving steps, std options|rattle 3237c1496|rattle/bazel/{rules,proofs,logic}.bzl, library/*/BUILD.bazel
 build|call table, logic hashes|rattle 3237c1496|rattle/bootstrap/steps.sh, bazel/hash_library.sh
 build|cache deletion|rattle 3237c1496|rattle/docs/THREAT_MODEL.md "Stale AnTT caches"
