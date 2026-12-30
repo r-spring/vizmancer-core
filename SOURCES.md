@@ -5,3 +5,6 @@ build|foreign link steps imports->cc image->link|rattle 3237c1496|rattle/compile
 build|unproved build, std crate order|rattle 3237c1496|rattle/README.md "Building without proofs"
 build|compiler bootstrap stages|rattle 3237c1496|rattle/bootstrap/README.md
 json|JSON value model, parse, write, key-order object|RFC 8259|https://www.rfc-editor.org/rfc/rfc8259 sections 2-8
+build|proving steps, std options|rattle 3237c1496|rattle/bazel/{rules,proofs,logic}.bzl, library/*/BUILD.bazel
+build|call table, logic hashes|rattle 3237c1496|rattle/bootstrap/steps.sh, bazel/hash_library.sh
+build|cache deletion|rattle 3237c1496|rattle/docs/THREAT_MODEL.md "Stale AnTT caches"
