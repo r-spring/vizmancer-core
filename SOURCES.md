@@ -7,6 +7,11 @@ build|compiler bootstrap stages|rattle 3237c1496|rattle/bootstrap/README.md
 dsp|biquad coefficients|W3C Note Audio EQ Cookbook|https://www.w3.org/TR/audio-eq-cookbook/
 dsp|window functions (rect, Hann, Hamming, Blackman, 4-term Blackman-Harris)|F.J. Harris, "On the use of windows for harmonic analysis with the DFT", Proc. IEEE 66(1), 1978|DOI 10.1109/PROC.1978.10837
 dsp|resampler: band-limited reconstruction by Kaiser-windowed sinc|C.E. Shannon, "Communication in the presence of noise", Proc. IRE 37(1), 1949; J.F. Kaiser window as in Harris 1978|DOI 10.1109/JRPROC.1949.232969
+draw2d|exact pixel area of a line by integrating a clamped linear function, winding as signed area|own derivation (Green's theorem)|draw2d/STREAM.md
+draw2d|16px tile lists, winding carried from the left per pixel row, one fullscreen pass|own derivation|draw2d/STREAM.md
+draw2d|over, multiply, screen, plus on premultiplied color|W3C Compositing and Blending Level 1|https://www.w3.org/TR/compositing-1/
+draw2d|sRGB transfer function|IEC 61966-2-1 values as restated by W3C CSS Color 4|https://www.w3.org/TR/css-color-4/
+draw2d|tiles.frag language|GLSL 4.60 specification|https://registry.khronos.org/OpenGL/specs/gl/GLSLangSpec.4.60.html
 build|proving steps, std options|rattle 3237c1496|rattle/bazel/{rules,proofs,logic}.bzl, library/*/BUILD.bazel
 build|call table, logic hashes|rattle 3237c1496|rattle/bootstrap/steps.sh, bazel/hash_library.sh
 build|cache deletion|rattle 3237c1496|rattle/docs/THREAT_MODEL.md "Stale AnTT caches"
