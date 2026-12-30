@@ -9,3 +9,6 @@ png|zlib frame, Adler-32|RFC 1950|https://www.rfc-editor.org/rfc/rfc1950
 png|deflate format, canonical codes, hashed chains, lazy matching|RFC 1951|https://www.rfc-editor.org/rfc/rfc1951 s3 s4
 png|two-queue Huffman build, code length limit by halving frequencies, 10-bit decode table, block cost choice|own design|png/src/all/huffman.rt deflate.rt
 png|test fixtures|own scratch generator from PNG3 + zlib module of Python; pixels compared with Pillow|png/tests/common/fixtures.rt
+build|proving steps, std options|rattle 3237c1496|rattle/bazel/{rules,proofs,logic}.bzl, library/*/BUILD.bazel
+build|call table, logic hashes|rattle 3237c1496|rattle/bootstrap/steps.sh, bazel/hash_library.sh
+build|cache deletion|rattle 3237c1496|rattle/docs/THREAT_MODEL.md "Stale AnTT caches"
