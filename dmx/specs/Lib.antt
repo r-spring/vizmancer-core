@@ -1,0 +1,202 @@
+-- dmx specs: packet layouts, validity, codec relations.
+-- STATUS: proofs pass (check.sh real steps, rattle 3237c1496).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.dmx.types use ArtDmx, Sacn
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb
+from native.List use drop, get_or, length, replicate, set, take
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ◌≡◌
+
+-- ---- words, big-endian; a read past the end gives 0
+
+abbrev pub be16 : List ℕ → ℕ → ℕ
+be16 b i = get_or b i 0 * 256 + get_or b (i + 1) 0
+
+abbrev pub be32 : List ℕ → ℕ → ℕ
+be32 b i =
+    get_or b i 0 * 16777216 + get_or b (i + 1) 0 * 65536 + get_or b (i + 2) 0 * 256 + get_or b (i + 3) 0
+
+abbrev pub put16 : List ℕ → ℕ → ℕ → List ℕ
+put16 v i x = set (set v i (x / 256)) (i + 1) (x % 256)
+
+abbrev pub put32 : List ℕ → ℕ → ℕ → List ℕ
+put32 v i x =
+    set (set (set (set v i (x / 16777216)) (i + 1) (x / 65536 % 256)) (i + 2) (x / 256 % 256)) (i + 3)
+      (x % 256)
+
+abbrev pub two : ℕ → List ℕ
+two x = [ x / 256, x % 256 ]
+
+-- 0x7 nibble, 12-bit length
+abbrev pub flen : ℕ → ℕ
+flen n = 28672 + n
+
+-- `done`, then zeros up to `total` bytes. Shut: proofs go by the lemmas `fill_*`.
+unfoldable pub fill : ℕ → List ℕ → List ℕ
+fill total done = done ++ replicate (total - length done) 0
+
+abbrev pub until_zero : List ℕ → List ℕ
+until_zero [] = []
+until_zero (x ∷ rest) = cond (eqb x 0) [] (x ∷ until_zero rest)
+
+abbrev pub NoZero : List ℕ → Type 0
+NoZero xs = (j : ℕ) → j < length xs → get_or xs j 0 ≢ 0
+
+-- ---- Art-Net
+
+-- "Art-Net\0"
+abbrev pub art_id : List ℕ
+art_id = [ 65, 114, 116, 45, 78, 101, 116, 0 ]
+
+abbrev pub ArtValid : ArtDmx → Type 0
+ArtValid d =
+    (d.universe < 32768)
+    × (2 ≤ length d.«data»)
+    × (length d.«data» ≤ 512)
+    × (length d.«data» % 2 ≡ 0)
+
+abbrev pub art_header : ArtDmx → List ℕ
+art_header d =
+    art_id
+    ++ [
+      0, 80, 0, 14, d.sequence, d.physical, d.universe % 256, d.universe / 256,
+      length d.«data» / 256, length d.«data» % 256
+    ]
+
+abbrev pub art_packet : ArtDmx → List ℕ
+art_packet d = art_header d ++ d.«data»
+
+-- What decode accepts. Bit 7 of byte 15 is ignored.
+abbrev pub ArtFrame : List ℕ → Type 0
+ArtFrame b =
+    (18 ≤ length b)
+    × (take 8 b ≡ art_id)
+    × (get_or b 8 0 ≡ 0)
+    × (get_or b 9 0 ≡ 80)
+    × (be16 b 10 ≡ 14)
+    × (2 ≤ be16 b 16)
+    × (be16 b 16 ≤ 512)
+    × (be16 b 16 % 2 ≡ 0)
+    × (length b ≡ 18 + be16 b 16)
+
+abbrev pub art_fields : List ℕ → ArtDmx
+art_fields b = record {
+  sequence = get_or b 12 0;
+  physical = get_or b 13 0;
+  universe = get_or b 14 0 + get_or b 15 0 % 128 * 256;
+  «data» = drop 18 b;
+}
+
+abbrev pub ArtEncodes : {E : Type 0} → ArtDmx → Result (List ℕ) E → Type 0
+ArtEncodes d (Ok v) = ArtValid d × (v ≡ art_packet d)
+ArtEncodes d (Err _) = ¬ (ArtValid d)
+
+abbrev pub ArtDecodes : {E : Type 0} → List ℕ → Result ArtDmx E → Type 0
+ArtDecodes b (Ok d) = ArtFrame b × (d ≡ art_fields b)
+ArtDecodes b (Err _) = ¬ (ArtFrame b)
+
+abbrev pub OpDecodes : {E : Type 0} → List ℕ → Result ℕ E → Type 0
+OpDecodes b (Ok op) =
+    (10 ≤ length b) × (take 8 b ≡ art_id) × (op ≡ get_or b 8 0 + get_or b 9 0 * 256)
+OpDecodes b (Err _) = ¬ ((10 ≤ length b) × (take 8 b ≡ art_id))
+
+-- ---- sACN
+
+abbrev pub InUniverse : ℕ → Type 0
+InUniverse u = (1 ≤ u) × (u ≤ 63999)
+
+-- A NUL in the name would end it early at the receiver.
+abbrev pub SacnValid : Sacn → Type 0
+SacnValid d =
+    InUniverse d.universe
+    × (1 ≤ length d.«data»)
+    × (length d.«data» ≤ 512)
+    × (length d.name ≤ 63)
+    × NoZero d.name
+
+-- "ASC-E1.17\0\0\0"
+abbrev pub sacn_pid : List ℕ
+sacn_pid = [ 65, 83, 67, 45, 69, 49, 46, 49, 55, 0, 0, 0 ]
+
+-- Prefixes of the packet, by the length that they end at.
+-- 22
+abbrev pub sacn_root : ℕ → List ℕ
+sacn_root n = [ 0, 16, 0, 0 ] ++ sacn_pid ++ two (flen (n + 110)) ++ [ 0, 0, 0, 4 ]
+
+-- 44
+abbrev pub sacn_framing : Sacn → List ℕ
+sacn_framing d =
+    sacn_root (length d.«data») ++ d.cid ++ two (flen (length d.«data» + 88)) ++ [ 0, 0, 0, 2 ]
+
+-- 108
+abbrev pub sacn_named : Sacn → List ℕ
+sacn_named d = sacn_framing d ++ d.name ++ replicate (64 - length d.name) 0
+
+-- 115
+abbrev pub sacn_framed : Sacn → List ℕ
+sacn_framed d =
+    sacn_named d ++ [ d.priority, 0, 0, d.sequence, d.options, d.universe / 256, d.universe % 256 ]
+
+-- 126
+abbrev pub sacn_header : Sacn → List ℕ
+sacn_header d =
+    sacn_framed d
+    ++ two (flen (length d.«data» + 11))
+    ++ [ 2, 161, 0, 0, 0, 1, (length d.«data» + 1) / 256, (length d.«data» + 1) % 256, 0 ]
+
+abbrev pub sacn_packet : Sacn → List ℕ
+sacn_packet d = sacn_header d ++ d.«data»
+
+abbrev pub sacn_name : List ℕ → List ℕ
+sacn_name b = until_zero (take 64 (drop 44 b))
+
+-- What decode accepts. The sync address (109, 110) is ignored.
+abbrev pub SacnFrame : List ℕ → Type 0
+SacnFrame b =
+    (127 ≤ length b)
+    × (length b ≤ 638)
+    × (be16 b 0 ≡ 16)
+    × (be16 b 2 ≡ 0)
+    × (take 12 (drop 4 b) ≡ sacn_pid)
+    × (be16 b 16 ≡ flen (length b - 16))
+    × (be32 b 18 ≡ 4)
+    × (be16 b 38 ≡ flen (length b - 38))
+    × (be32 b 40 ≡ 2)
+    × (be16 b 115 ≡ flen (length b - 115))
+    × (get_or b 117 0 ≡ 2)
+    × (get_or b 118 0 ≡ 161)
+    × (be16 b 119 ≡ 0)
+    × (be16 b 121 ≡ 1)
+    × (be16 b 123 + 126 ≡ length b + 1)
+    × (get_or b 125 0 ≡ 0)
+    × InUniverse (be16 b 113)
+    × (length (sacn_name b) ≤ 63)
+    × IsUtf8 (sacn_name b)
+
+abbrev pub sacn_fields : List ℕ → Sacn
+sacn_fields b = record {
+  cid = take 16 (drop 22 b);
+  name = sacn_name b;
+  priority = get_or b 108 0;
+  sequence = get_or b 111 0;
+  options = get_or b 112 0;
+  universe = be16 b 113;
+  «data» = drop 126 b;
+}
+
+abbrev pub SacnEncodes : {E : Type 0} → Sacn → Result (List ℕ) E → Type 0
+SacnEncodes d (Ok v) = SacnValid d × (v ≡ sacn_packet d)
+SacnEncodes d (Err _) = ¬ (SacnValid d)
+
+abbrev pub SacnDecodes : {E : Type 0} → List ℕ → Result Sacn E → Type 0
+SacnDecodes b (Ok d) = SacnFrame b × (d ≡ sacn_fields b)
+SacnDecodes b (Err _) = ¬ (SacnFrame b)
+
+abbrev pub Multicasts : {E : Type 0} → ℕ → Result (List ℕ) E → Type 0
+Multicasts u (Ok ip) = InUniverse u × (ip ≡ [ 239, 255, u / 256, u % 256 ])
+Multicasts u (Err _) = ¬ (InUniverse u)

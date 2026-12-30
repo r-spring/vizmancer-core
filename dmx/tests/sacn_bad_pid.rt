@@ -1,0 +1,31 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+// sACN: a wrong ACN packet id is rejected.
+// exit 0 = pass; any other code = the check that failed.
+
+use dmx::*;
+
+fn main() -> u8 {
+    let d = Sacn {
+        cid: [0; 16],
+        name: String::from(""),
+        priority: 100,
+        sequence: 3,
+        options: 0,
+        universe: 1,
+        data: vec![0; 1],
+    };
+    let mut b = match sacn_encode(&d) {
+        Ok(b) => b,
+        Err(_) => return 1,
+    };
+    if b.len() != 127 {
+        return 2;
+    }
+    b[4] = b'X';
+    match sacn_decode(&b) {
+        Ok(_) => 3,
+        Err(e) => if e.code == 14 { 0 } else { 4 },
+    }
+}

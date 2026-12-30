@@ -13,6 +13,9 @@ osc|codec layout: tag i f s b T F N I, bundle "#bundle\0"+u64 timetag+i32 size i
 mesh|OBJ ASCII read/write, fan triangulation, index rules|Wavefront OBJ format description (public)|community OBJ format spec, sections v/vt/vn/f
 mesh|PLY ascii+binary_little_endian read, binary write|Greg Turk PLY format, 1994 (public)|PLY header and element/property description
 mesh|STL binary+ASCII read, binary write, ASCII detection by length|3D Systems StereoLithography format (public)|binary layout 84+50n; ASCII facet grammar
+dmx|Art-Net ArtDmx packet layout (ID, OpCode 0x5000 LE, ProtVer 14, Net/SubUni, Length BE)|Art-Net 4 specification, Artistic Licence Holdings, ArtDmx section|public spec (artisticlicence.com Art-Net 4 PDF)
+dmx|sACN E1.31 data packet layout (126-byte root/framing/DMP, flags+length, vectors, universe 1..63999)|ANSI E1.31-2018 Lightweight streaming protocol for DMX512 over ACN|public standard (ESTA)
+dmx|sACN multicast 239.255.hi.lo|ANSI E1.31-2018 multicast addressing section|public standard (ESTA)
 dsp|biquad coefficients|W3C Note Audio EQ Cookbook|https://www.w3.org/TR/audio-eq-cookbook/
 dsp|window functions (rect, Hann, Hamming, Blackman, 4-term Blackman-Harris)|F.J. Harris, "On the use of windows for harmonic analysis with the DFT", Proc. IEEE 66(1), 1978|DOI 10.1109/PROC.1978.10837
 dsp|resampler: band-limited reconstruction by Kaiser-windowed sinc|C.E. Shannon, "Communication in the presence of noise", Proc. IRE 37(1), 1949; J.F. Kaiser window as in Harris 1978|DOI 10.1109/JRPROC.1949.232969
