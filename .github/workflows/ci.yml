@@ -90,8 +90,32 @@ jobs:
           done
           exit "$rc"
 
-  vz:
+  # Rattle's logic and library, proved once per version. PRs read main's cache; one that changes the key proves it itself.
+  std:
     needs: plan
+    if: needs.plan.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    outputs:
+      key: ${{ steps.k.outputs.key }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: k
+        run: echo "key=$(build/vz key)" >>"$GITHUB_OUTPUT"
+      - id: c
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/vizmancer
+            out/${{ steps.k.outputs.key }}
+          key: ${{ steps.k.outputs.key }}
+          lookup-only: true
+      - if: steps.c.outputs.cache-hit != 'true'
+        run: build/vz std
+
+  vz:
+    needs: [plan, std]
     if: needs.plan.outputs.skip != 'true' && needs.plan.outputs.crates != '[]'
     runs-on: ubuntu-24.04
     strategy:
@@ -114,14 +138,15 @@ jobs:
           esac
           sudo apt-get update -qq
           sudo apt-get install -y -qq "${pkgs[@]}" >/dev/null
-      # compiler, its source and packed std, each checked by build/vz; crates' proofs are never cached
-      - uses: actions/cache@v6
+      # compiler + source: checked by build/vz each run. Library proofs: made by job std. Crates' proofs are never cached.
+      - uses: actions/cache/restore@v6
         with:
-          path: ~/.cache/vizmancer
-          key: vizmancer-${{ runner.os }}-${{ hashFiles('build/toolchain.*', 'build/std.sha256') }}
+          path: |
+            ~/.cache/vizmancer
+            out/${{ needs.std.outputs.key }}
+          key: ${{ needs.std.outputs.key }}
+          fail-on-cache-miss: true
       - name: vz test
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           log=$RUNNER_TEMP/vz-$CRATE.log
           cmd=(build/vz test "$CRATE")
@@ -148,7 +173,7 @@ jobs:
           if-no-files-found: ignore
 
   ci:
-    needs: [plan, lint, vz]
+    needs: [plan, lint, std, vz]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -156,17 +181,19 @@ jobs:
         env:
           PLAN: ${{ needs.plan.result }}
           LINT: ${{ needs.lint.result }}
+          STD: ${{ needs.std.result }}
           VZ: ${{ needs.vz.result }}
           SKIP: ${{ needs.plan.outputs.skip }}
           CRATES: ${{ needs.plan.outputs.crates }}
         run: |
-          echo "plan=$PLAN lint=$LINT vz=$VZ skip=$SKIP crates=$CRATES"
+          echo "plan=$PLAN lint=$LINT std=$STD vz=$VZ skip=$SKIP crates=$CRATES"
           ok=true
           [ "$PLAN" = success ] || ok=false
           [ "$LINT" = success ] || ok=false
+          [ "$STD" = success ] || { [ "$STD" = skipped ] && [ "$SKIP" = true ]; } || ok=false
           case $VZ in
             success) ;;
             skipped) [ "$SKIP" = true ] || [ "$CRATES" = '[]' ] || ok=false ;;
             *) ok=false ;;
           esac
-          $ok || { echo "::error::FAIL ci plan=$PLAN lint=$LINT vz=$VZ"; exit 1; }
+          $ok || { echo "::error::FAIL ci plan=$PLAN lint=$LINT std=$STD vz=$VZ"; exit 1; }
