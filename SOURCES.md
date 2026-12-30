@@ -9,3 +9,6 @@ net|HTTP/1.1 message syntax, framing, chunked|RFC 9112, RFC 9110|9112 sec 2-7; 9
 net|WebSocket handshake, framing, close|RFC 6455|sec 4-5, 7
 net|SHA-1|RFC 3174|sec 3-6
 net|base64|RFC 4648|sec 4
+build|proving steps, std options|rattle 3237c1496|rattle/bazel/{rules,proofs,logic}.bzl, library/*/BUILD.bazel
+build|call table, logic hashes|rattle 3237c1496|rattle/bootstrap/steps.sh, bazel/hash_library.sh
+build|cache deletion|rattle 3237c1496|rattle/docs/THREAT_MODEL.md "Stale AnTT caches"
