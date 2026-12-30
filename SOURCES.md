@@ -9,3 +9,6 @@ draw2d|16px tile lists, winding carried from the left per pixel row, one fullscr
 draw2d|over, multiply, screen, plus on premultiplied color|W3C Compositing and Blending Level 1|https://www.w3.org/TR/compositing-1/
 draw2d|sRGB transfer function|IEC 61966-2-1 values as restated by W3C CSS Color 4|https://www.w3.org/TR/css-color-4/
 draw2d|tiles.frag language|GLSL 4.60 specification|https://registry.khronos.org/OpenGL/specs/gl/GLSLangSpec.4.60.html
+build|proving steps, std options|rattle 3237c1496|rattle/bazel/{rules,proofs,logic}.bzl, library/*/BUILD.bazel
+build|call table, logic hashes|rattle 3237c1496|rattle/bootstrap/steps.sh, bazel/hash_library.sh
+build|cache deletion|rattle 3237c1496|rattle/docs/THREAT_MODEL.md "Stale AnTT caches"
