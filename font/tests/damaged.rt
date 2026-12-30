@@ -1,0 +1,267 @@
+//! damaged and cut-off files: Ok or Fail, never abort
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use font::{raster, Font};
+
+fn put(v: &mut Vec<u8>, b: &[u8]) {
+    let mut i = 0;
+    while i < b.len() {
+        v.push(b[i]);
+        i += 1;
+    }
+}
+
+fn w16(v: &mut Vec<u8>, x: u16) {
+    v.push((x >> 8) as u8);
+    v.push(x as u8);
+}
+
+fn w32(v: &mut Vec<u8>, x: u32) {
+    w16(v, (x >> 16) as u16);
+    w16(v, x as u16);
+}
+
+fn zeros(n: usize) -> Vec<u8> {
+    let mut v = Vec::new();
+    while v.len() < n {
+        v.push(0u8);
+    }
+    v
+}
+
+fn set16(v: &mut Vec<u8>, at: usize, x: u16) {
+    v[at] = (x >> 8) as u8;
+    v[at + 1] = x as u8;
+}
+
+/// minimal sfnt around the given glyphs
+fn sfnt(glyphs: &[Vec<u8>], long: bool) -> Vec<u8> {
+    let n = glyphs.len() as u16;
+    let mut glyf = Vec::new();
+    let mut loca = Vec::new();
+    let mut i = 0;
+    while i <= glyphs.len() {
+        if long {
+            w32(&mut loca, glyf.len() as u32);
+        } else {
+            w16(&mut loca, (glyf.len() / 2) as u16);
+        }
+        if i < glyphs.len() {
+            put(&mut glyf, &glyphs[i]);
+            if glyf.len() % 2 == 1 {
+                glyf.push(0);
+            }
+        }
+        i += 1;
+    }
+
+    let mut head = zeros(54);
+    set16(&mut head, 0, 1);
+    set16(&mut head, 12, 0x5F0F);
+    set16(&mut head, 14, 0x3CF5);
+    set16(&mut head, 18, 1000);
+    set16(&mut head, 50, if long { 1 } else { 0 });
+    let mut maxp = zeros(32);
+    set16(&mut maxp, 0, 1);
+    set16(&mut maxp, 4, n);
+    let mut hhea = zeros(36);
+    set16(&mut hhea, 0, 1);
+    set16(&mut hhea, 4, 800);
+    set16(&mut hhea, 34, 1);
+    let hmtx = zeros(4 + 2 * (glyphs.len() - 1));
+    let mut cmap = Vec::new();
+    w16(&mut cmap, 0);
+    w16(&mut cmap, 1);
+    w16(&mut cmap, 3);
+    w16(&mut cmap, 1);
+    w32(&mut cmap, 12);
+    let sub: [u16; 12] = [4, 24, 0, 2, 2, 0, 0, 0xFFFF, 0, 0xFFFF, 1, 0];
+    let mut s = 0;
+    while s < 12 {
+        w16(&mut cmap, sub[s]);
+        s += 1;
+    }
+
+    // tag order
+    let tags: [u32; 7] = [0x636D6170, 0x676C7966, 0x68656164, 0x68686561, 0x686D7478, 0x6C6F6361, 0x6D617870];
+    let mut tables: Vec<Vec<u8>> = Vec::new();
+    tables.push(cmap);
+    tables.push(glyf);
+    tables.push(head);
+    tables.push(hhea);
+    tables.push(hmtx);
+    tables.push(loca);
+    tables.push(maxp);
+
+    let mut f = Vec::new();
+    w32(&mut f, 0x00010000);
+    w16(&mut f, 7);
+    w16(&mut f, 64);
+    w16(&mut f, 2);
+    w16(&mut f, 48);
+    let mut off: usize = 12 + 7 * 16;
+    let mut t = 0;
+    while t < 7 {
+        w32(&mut f, tags[t]);
+        w32(&mut f, 0);
+        w32(&mut f, off as u32);
+        w32(&mut f, tables[t].len() as u32);
+        off += (tables[t].len() + 3) / 4 * 4;
+        t += 1;
+    }
+    t = 0;
+    while t < 7 {
+        put(&mut f, &tables[t]);
+        while f.len() % 4 != 0 {
+            f.push(0);
+        }
+        t += 1;
+    }
+    f
+}
+
+fn header(contours: u16) -> Vec<u8> {
+    let mut v = zeros(10);
+    set16(&mut v, 0, contours);
+    v
+}
+
+/// one contour, word deltas
+fn simple(p: &[(i16, i16, bool)]) -> Vec<u8> {
+    let mut v = header(1);
+    w16(&mut v, (p.len() - 1) as u16);
+    w16(&mut v, 0);
+    let mut i = 0;
+    while i < p.len() {
+        v.push(if p[i].2 { 1 } else { 0 });
+        i += 1;
+    }
+    let mut last: i16 = 0;
+    i = 0;
+    while i < p.len() {
+        w16(&mut v, (p[i].0 - last) as u16);
+        last = p[i].0;
+        i += 1;
+    }
+    last = 0;
+    i = 0;
+    while i < p.len() {
+        w16(&mut v, (p[i].1 - last) as u16);
+        last = p[i].1;
+        i += 1;
+    }
+    v
+}
+
+fn triangle() -> Vec<u8> {
+    simple(&[(0, 0, true), (100, 0, true), (0, 100, true)])
+}
+
+/// component with word args; tail = scale fields
+fn comp(v: &mut Vec<u8>, flags: u16, g: u16, a: i16, b: i16, tail: &[u16]) {
+    w16(v, flags | 1);
+    w16(v, g);
+    w16(v, a as u16);
+    w16(v, b as u16);
+    let mut i = 0;
+    while i < tail.len() {
+        w16(v, tail[i]);
+        i += 1;
+    }
+}
+
+fn composite() -> Vec<u8> {
+    header(0xFFFF)
+}
+
+/// runs every query; returns (parsed, outlines rasterised)
+fn exercise(b: &[u8]) -> (bool, u32) {
+    let f = match Font::parse(b) {
+        Ok(f) => f,
+        Err(_) => return (false, 0),
+    };
+    let mut drawn = 0;
+    let n = f.glyph_count();
+    let mut g: u16 = 0;
+    while g < 8 {
+        f.advance(g);
+        f.lsb(g);
+        f.kern(g, n);
+        if let Ok(segs) = f.outline(g) {
+            if raster(&segs, 0.02).is_ok() {
+                drawn += 1;
+            }
+        }
+        g += 1;
+    }
+    f.advance(n);
+    f.outline(65535).is_ok();
+    f.glyph_id('A');
+    f.glyph_id('\u{10FFFF}');
+    (true, drawn)
+}
+
+fn font_bytes(long: bool) -> Vec<u8> {
+    let mut glyphs = Vec::new();
+    glyphs.push(Vec::new());
+    glyphs.push(triangle());
+    let mut two = composite();
+    let none: [u16; 0] = [];
+    comp(&mut two, 0x22, 1, 10, 10, &none);
+    comp(&mut two, 0x02, 1, -10, 0, &none);
+    glyphs.push(two);
+    sfnt(&glyphs, long)
+}
+
+fn run(long: bool) {
+    let good = font_bytes(long);
+    let (ok, drawn) = exercise(&good);
+    assert!(ok && drawn >= 3);
+
+    // cut off at every length
+    let mut rejected = 0;
+    let mut len = 0;
+    while len < good.len() {
+        if !exercise(&good[..len]).0 {
+            rejected += 1;
+        }
+        len += 1;
+    }
+    assert!(rejected > good.len() / 2);
+
+    // every byte replaced
+    let values: [u8; 5] = [0x00, 0x01, 0x7F, 0x80, 0xFF];
+    let mut bad = good.clone();
+    let mut at = 0;
+    while at < good.len() {
+        let mut k = 0;
+        while k < 5 {
+            bad[at] = values[k];
+            exercise(&bad);
+            k += 1;
+        }
+        bad[at] = good[at];
+        at += 1;
+    }
+
+    // every aligned pair of bytes set to 0xFFFF / 0x8000
+    at = 0;
+    while at + 1 < good.len() {
+        bad[at] = 0xFF;
+        bad[at + 1] = 0xFF;
+        exercise(&bad);
+        bad[at] = 0x80;
+        bad[at + 1] = 0x00;
+        exercise(&bad);
+        bad[at] = good[at];
+        bad[at + 1] = good[at + 1];
+        at += 2;
+    }
+}
+
+fn main() -> u8 {
+    run(false);
+    run(true);
+    0
+}

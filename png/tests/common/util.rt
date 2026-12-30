@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! shared by png tests
+
+pub struct Checks {
+    pub run: u32,
+    pub failed: u32,
+}
+
+impl Checks {
+    pub fn ok(&mut self, name: &str, pass: bool) {
+        self.run += 1;
+        if !pass {
+            self.failed += 1;
+            println!("FAIL {name}");
+        }
+    }
+}
+
+/// Prints the totals and gives the exit status.
+pub fn finish(name: &str, checks: &Checks) -> u8 {
+    println!("{name}: {} checks, {} failed", checks.run, checks.failed);
+    (checks.failed > 0) as u8
+}
+
+/// xorshift32; `state` != 0
+pub fn random(state: &mut u32) -> u32 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    x
+}
+
+/// Bytes of a string of hex digit pairs; other characters are skipped.
+pub fn hex(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut high = 0u8;
+    let mut half = false;
+    for &c in text.as_bytes() {
+        let v = match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            _ => continue,
+        };
+        if half {
+            out.push(high << 4 | v);
+        } else {
+            high = v;
+        }
+        half = !half;
+    }
+    out
+}

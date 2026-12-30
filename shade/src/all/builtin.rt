@@ -1,0 +1,361 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The functions and values that every program can use without defining them.
+
+use super::ast::Kind;
+
+/// How a call is carried out once its arguments are converted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Op {
+    /// An instruction of the GLSL.std.450 set.
+    Ext(u32),
+    /// `OpDPdx` or `OpDPdy`.
+    DxDy(u32),
+    /// Of two `f1` it is their product.
+    Dot,
+    Sat,
+    Rot,
+    Luma,
+    /// Joins the arguments' components into one vector.
+    Ctor,
+    /// One `f1` in every component.
+    Splat,
+    ToF1,
+    ToI1,
+    ToB1,
+    /// The argument itself.
+    Same,
+}
+
+/// `params` holds the kind that each argument is converted to: `i1` to `f1`, and `f1` to every component of a vector.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sig {
+    pub op: Op,
+    pub params: Vec<Kind>,
+    pub ret: Kind,
+}
+
+/// The spelling of a type in the language.
+pub fn spell(kind: Kind) -> &'static str {
+    match kind {
+        Kind::F1 => "f1",
+        Kind::F2 => "f2",
+        Kind::F3 => "f3",
+        Kind::F4 => "f4",
+        Kind::I1 => "i1",
+        Kind::B1 => "b1",
+        Kind::None | Kind::Never => "no value",
+    }
+}
+
+/// Number of components, 0 without a value.
+pub fn width(kind: Kind) -> usize {
+    match kind {
+        Kind::F1 | Kind::I1 | Kind::B1 => 1,
+        Kind::F2 => 2,
+        Kind::F3 => 3,
+        Kind::F4 => 4,
+        Kind::None | Kind::Never => 0,
+    }
+}
+
+/// The float type with `n` components.
+pub fn float_of(n: usize) -> Option<Kind> {
+    match n {
+        1 => Some(Kind::F1),
+        2 => Some(Kind::F2),
+        3 => Some(Kind::F3),
+        4 => Some(Kind::F4),
+        _ => None,
+    }
+}
+
+/// The float type that a number is used as where a float is wanted.
+pub fn as_float(kind: Kind) -> Option<Kind> {
+    match kind {
+        Kind::I1 => Some(Kind::F1),
+        Kind::F1 | Kind::F2 | Kind::F3 | Kind::F4 => Some(kind),
+        _ => None,
+    }
+}
+
+/// The type that `name` spells.
+pub fn type_named(name: &str) -> Option<Kind> {
+    match name {
+        "f1" => Some(Kind::F1),
+        "f2" => Some(Kind::F2),
+        "f3" => Some(Kind::F3),
+        "f4" => Some(Kind::F4),
+        "i1" => Some(Kind::I1),
+        "b1" => Some(Kind::B1),
+        _ => None,
+    }
+}
+
+pub fn global(name: &str) -> Option<Kind> {
+    match name {
+        "uv" | "res" => Some(Kind::F2),
+        "time" | "dt" | "pi" | "tau" => Some(Kind::F1),
+        "frame" => Some(Kind::I1),
+        _ => None,
+    }
+}
+
+/// Is `name` a function of the language? This includes the type names, `texel` and `size`.
+pub fn is_builtin(name: &str) -> bool {
+    if type_named(name).is_some() || unary(name).is_some() || spread(name).is_some() {
+        return true;
+    }
+    match name {
+        "len" | "dist" | "dot" | "cross" | "reflect" | "refract" | "rot" | "luma" => true,
+        "texel" | "size" => true,
+        _ => false,
+    }
+}
+
+/// Functions from one float type to the same type.
+fn unary(name: &str) -> Option<Op> {
+    let op = match name {
+        "round" => Op::Ext(2),
+        "trunc" => Op::Ext(3),
+        "abs" => Op::Ext(4),
+        "sign" => Op::Ext(6),
+        "floor" => Op::Ext(8),
+        "ceil" => Op::Ext(9),
+        "fract" => Op::Ext(10),
+        "radians" => Op::Ext(11),
+        "degrees" => Op::Ext(12),
+        "sin" => Op::Ext(13),
+        "cos" => Op::Ext(14),
+        "tan" => Op::Ext(15),
+        "asin" => Op::Ext(16),
+        "acos" => Op::Ext(17),
+        "atan" => Op::Ext(18),
+        "sinh" => Op::Ext(19),
+        "cosh" => Op::Ext(20),
+        "tanh" => Op::Ext(21),
+        "exp" => Op::Ext(27),
+        "log" => Op::Ext(28),
+        "exp2" => Op::Ext(29),
+        "log2" => Op::Ext(30),
+        "sqrt" => Op::Ext(31),
+        "invsqrt" => Op::Ext(32),
+        "norm" => Op::Ext(69),
+        "dx" => Op::DxDy(207),
+        "dy" => Op::DxDy(208),
+        "sat" => Op::Sat,
+        _ => return None,
+    };
+    Some(op)
+}
+
+/// Functions whose `f1` arguments spread to the widest one: argument count, float and `i1` instruction (0 if none).
+fn spread(name: &str) -> Option<(usize, u32, u32)> {
+    match name {
+        "atan2" => Some((2, 25, 0)),
+        "pow" => Some((2, 26, 0)),
+        "step" => Some((2, 48, 0)),
+        "min" => Some((2, 79, 39)),
+        "max" => Some((2, 80, 42)),
+        "clamp" => Some((3, 81, 45)),
+        "mix" => Some((3, 46, 0)),
+        "smoothstep" => Some((3, 49, 0)),
+        _ => None,
+    }
+}
+
+/// Finds how to call `name` with arguments of these kinds. `texel` and `size` are not handled here.
+pub fn resolve(name: &str, args: &[Kind]) -> Result<Sig, String> {
+    if let Some(ty) = type_named(name) {
+        return convert(name, ty, args);
+    }
+    if let Some(op) = unary(name) {
+        return resolve_unary(name, op, args);
+    }
+    if let Some((count, float_op, int_op)) = spread(name) {
+        return resolve_spread(name, count, float_op, int_op, args);
+    }
+    resolve_other(name, args)
+}
+
+fn sig(op: Op, params: Vec<Kind>, ret: Kind) -> Result<Sig, String> {
+    Ok(Sig { op, params, ret })
+}
+
+/// `f2, i1`
+fn list(args: &[Kind]) -> String {
+    let mut text = String::new();
+    for k in args {
+        if !text.is_empty() {
+            text.push_str(", ");
+        }
+        text.push_str(spell(*k));
+    }
+    text
+}
+
+fn need_count(name: &str, want: usize, args: &[Kind]) -> Result<(), String> {
+    if args.len() == want {
+        return Ok(());
+    }
+    Err(count_msg(name, want, args.len()))
+}
+
+pub fn count_msg(name: &str, want: usize, got: usize) -> String {
+    let plural = if want == 1 { "" } else { "s" };
+    format!("`{}` takes {} argument{}, got {}", name, want, plural, got)
+}
+
+fn mismatch(name: &str, want: &str, args: &[Kind]) -> Result<Sig, String> {
+    Err(format!("`{}` takes {}, got {}", name, want, list(args)))
+}
+
+fn resolve_unary(name: &str, op: Op, args: &[Kind]) -> Result<Sig, String> {
+    need_count(name, 1, args)?;
+    let arg = args[0];
+    if arg == Kind::I1 && name == "abs" {
+        return sig(Op::Ext(5), vec![Kind::I1], Kind::I1);
+    }
+    if arg == Kind::I1 && name == "sign" {
+        return sig(Op::Ext(7), vec![Kind::I1], Kind::I1);
+    }
+    match as_float(arg) {
+        Some(k) => sig(op, vec![k], k),
+        None => mismatch(name, "a number or a vector", args),
+    }
+}
+
+fn resolve_spread(
+    name: &str,
+    count: usize,
+    float_op: u32,
+    int_op: u32,
+    args: &[Kind],
+) -> Result<Sig, String> {
+    need_count(name, count, args)?;
+    let mut all_int = true;
+    let mut widest = Kind::F1;
+    for a in args {
+        if *a != Kind::I1 {
+            all_int = false;
+        }
+        let k = match as_float(*a) {
+            Some(k) => k,
+            None => return mismatch(name, "numbers or vectors", args),
+        };
+        if k == Kind::F1 || k == widest {
+            continue;
+        }
+        if widest != Kind::F1 {
+            return mismatch(name, "vectors of one size, or f1 beside them", args);
+        }
+        widest = k;
+    }
+    if all_int && int_op != 0 {
+        return sig(Op::Ext(int_op), vec![Kind::I1; count], Kind::I1);
+    }
+    sig(Op::Ext(float_op), vec![widest; count], widest)
+}
+
+fn resolve_other(name: &str, args: &[Kind]) -> Result<Sig, String> {
+    match name {
+        "len" => {
+            need_count(name, 1, args)?;
+            match as_float(args[0]) {
+                Some(k) => sig(Op::Ext(66), vec![k], Kind::F1),
+                None => mismatch(name, "a number or a vector", args),
+            }
+        }
+        "dist" => pair(name, Op::Ext(67), true, args),
+        "dot" => pair(name, Op::Dot, true, args),
+        "reflect" => pair(name, Op::Ext(71), false, args),
+        "refract" => refract(name, args),
+        "cross" => fixed(name, Op::Ext(68), &[Kind::F3, Kind::F3], Kind::F3, args),
+        "rot" => fixed(name, Op::Rot, &[Kind::F2, Kind::F1], Kind::F2, args),
+        "luma" => fixed(name, Op::Luma, &[Kind::F3], Kind::F1, args),
+        _ => Err(format!("unknown function `{}`", name)),
+    }
+}
+
+/// The float type that both arguments share.
+fn shared(a: Kind, b: Kind) -> Option<Kind> {
+    let k = as_float(a)?;
+    if as_float(b)? == k {
+        Some(k)
+    } else {
+        None
+    }
+}
+
+fn pair(name: &str, op: Op, to_f1: bool, args: &[Kind]) -> Result<Sig, String> {
+    need_count(name, 2, args)?;
+    match shared(args[0], args[1]) {
+        Some(k) => sig(op, vec![k, k], if to_f1 { Kind::F1 } else { k }),
+        None => mismatch(name, "two values of one size", args),
+    }
+}
+
+fn refract(name: &str, args: &[Kind]) -> Result<Sig, String> {
+    need_count(name, 3, args)?;
+    let eta = as_float(args[2]) == Some(Kind::F1);
+    match shared(args[0], args[1]) {
+        Some(k) if eta => sig(Op::Ext(72), vec![k, k, Kind::F1], k),
+        _ => mismatch(name, "two values of one size and f1", args),
+    }
+}
+
+fn fixed(name: &str, op: Op, want: &[Kind], ret: Kind, args: &[Kind]) -> Result<Sig, String> {
+    need_count(name, want.len(), args)?;
+    for i in 0..want.len() {
+        if as_float(args[i]) != Some(want[i]) {
+            return mismatch(name, &list(want), args);
+        }
+    }
+    sig(op, want.to_vec(), ret)
+}
+
+/// Calls of a type name.
+fn convert(name: &str, ty: Kind, args: &[Kind]) -> Result<Sig, String> {
+    let n = width(ty);
+    if n > 1 {
+        return build(name, ty, n, args);
+    }
+    need_count(name, 1, args)?;
+    let arg = args[0];
+    if width(arg) != 1 {
+        return mismatch(name, "f1, i1 or b1", args);
+    }
+    let op = if arg == ty {
+        Op::Same
+    } else if ty == Kind::F1 {
+        Op::ToF1
+    } else if ty == Kind::I1 {
+        Op::ToI1
+    } else {
+        Op::ToB1
+    };
+    sig(op, vec![arg], ty)
+}
+
+fn build(name: &str, ty: Kind, n: usize, args: &[Kind]) -> Result<Sig, String> {
+    let mut params: Vec<Kind> = Vec::new();
+    let mut have: usize = 0;
+    for a in args {
+        match as_float(*a) {
+            Some(k) => {
+                have = have.saturating_add(width(k));
+                params.push(k);
+            }
+            None => return mismatch(name, "numbers and vectors", args),
+        }
+    }
+    if params.len() == 1 && have == 1 {
+        return sig(Op::Splat, params, ty);
+    }
+    if have != n {
+        return Err(format!("`{}` needs {} components, got {}", name, n, have));
+    }
+    if params.len() == 1 {
+        return sig(Op::Same, params, ty);
+    }
+    sig(Op::Ctor, params, ty)
+}

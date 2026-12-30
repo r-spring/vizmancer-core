@@ -1,0 +1,1612 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Independent structural checker for the SPIR-V that shade emits (Vulkan rules, one entry "main").
+//! Anything it does not know is an `Err`. Sources: SPIR-V and GLSL.std.450 specs.
+//!
+//! Known gaps against `spirv-val` (accepted here, refused there):
+//! - nesting of structured constructs beyond: merge before branch, unique merge block, header
+//!   dominance, one back edge per loop from the continue construct (stray jumps between constructs,
+//!   continue post-dominance);
+//! - most Vulkan BuiltIn rules (only stage, direction and type are checked), duplicate built-ins;
+//! - debug instruction details (OpSource, OpLine operands);
+//! - decorations on the wrong kind of target other than Block, Flat, NoPerspective, BuiltIn;
+//! - block layout against 16 byte rules of nested aggregates (only scalar and vector members occur).
+//! Stricter than `spirv-val` (refused here, accepted there):
+//! - unknown opcodes, capabilities, decorations, storage classes, built-ins (for example
+//!   OpTerminateInvocation, matrices, arrays in blocks, OpDecorate on extensions);
+//! - non-UTF-8 strings, entry names other than "main", a second entry point;
+//! - constant vector indices out of range in access chains;
+//! - a merge block not dominated by its header, even where only the structural edge saves it;
+//! - loop and selection control other than none or one of the two hints;
+//! - recursion in functions the entry never reaches; memory models other than Logical GLSL450.
+
+const NONE: usize = usize::MAX;
+const MAX_BOUND: u32 = 1 << 20;
+
+/// What the module exposes to the host.
+pub struct Info {
+    /// Execution model: 0 vertex, 4 fragment.
+    pub entry_model: u32,
+    /// (set, binding, is a combined image sampler), sorted.
+    pub bindings: Vec<(u32, u32, bool)>,
+    /// Byte offsets of the push constant block's members, in member order.
+    pub push_offsets: Vec<u32>,
+    /// Byte offsets of the uniform block's members, in member order.
+    pub ubo_offsets: Vec<u32>,
+    /// Locations of the input variables, sorted.
+    pub inputs: Vec<u32>,
+    /// Locations of the output variables, sorted.
+    pub outputs: Vec<u32>,
+}
+
+struct Inst {
+    op: u32,
+    ty: u32,
+    res: u32,
+    ids: Vec<u32>,
+    lits: Vec<u32>,
+    text: String,
+    func: usize,
+    block: usize,
+}
+
+struct Blk {
+    label: u32,
+    first: usize,
+    last: usize,
+    succ: Vec<usize>,
+    pred: Vec<usize>,
+    idom: usize,
+}
+
+struct Fun {
+    id: u32,
+    blocks: Vec<Blk>,
+    calls: Vec<u32>,
+    globals: Vec<u32>,
+}
+
+struct Mod {
+    version: u32,
+    insts: Vec<Inst>,
+    defs: Vec<usize>,
+    funs: Vec<Fun>,
+}
+
+fn err<T>(msg: &str) -> Result<T, String> {
+    Err(msg.to_string())
+}
+
+fn need(ok: bool, msg: &str) -> Result<(), String> {
+    if ok { Ok(()) } else { err(msg) }
+}
+
+/// Checks a whole module.
+pub fn check(words: &[u32]) -> Result<Info, String> {
+    let mut m = parse(words)?;
+    layout(&m)?;
+    functions(&mut m)?;
+    operands(&m)?;
+    annotations(&m)?;
+    for i in 0..m.insts.len() {
+        match typed(&m, i) {
+            Ok(()) => {}
+            Err(e) => return Err(format!("inst {} (op {}, id {}): {}", i, m.insts[i].op, m.insts[i].res, e)),
+        }
+    }
+    for f in 0..m.funs.len() {
+        cfg(&mut m, f)?;
+        dominance(&m, f)?;
+    }
+    interface(&m)
+}
+
+// ---- decoding ----
+
+/// (0 no result, 1 result, 2 type and result; operand pattern).
+/// i id, l literal, s string, I ids to the end, L literals to the end, O optional id,
+/// M image operands, P (id, id) pairs, W (literal, id) pairs.
+fn shape(op: u32) -> Option<(u8, &'static str)> {
+    match op {
+        2 | 4 | 330 => Some((0, "s")),
+        3 => Some((0, "llOL")),
+        5 => Some((0, "is")),
+        6 => Some((0, "ils")),
+        7 | 11 => Some((1, "s")),
+        8 => Some((0, "ill")),
+        317 => Some((0, "")),
+        10 => Some((0, "s")),
+        14 => Some((0, "ll")),
+        15 => Some((0, "lisI")),
+        16 => Some((0, "ilL")),
+        17 => Some((0, "l")),
+        71 => Some((0, "ilL")),
+        72 => Some((0, "illL")),
+        19 | 20 => Some((1, "")),
+        21 => Some((1, "ll")),
+        22 => Some((1, "l")),
+        23 => Some((1, "il")),
+        25 => Some((1, "illllllL")),
+        27 => Some((1, "i")),
+        28 => Some((1, "ii")),
+        30 => Some((1, "I")),
+        32 => Some((1, "li")),
+        33 => Some((1, "iI")),
+        _ => shape_code(op),
+    }
+}
+
+fn shape_code(op: u32) -> Option<(u8, &'static str)> {
+    match op {
+        1 | 41 | 42 | 46 | 55 => Some((2, "")),
+        43 => Some((2, "L")),
+        44 | 80 => Some((2, "I")),
+        12 => Some((2, "ilI")),
+        54 => Some((2, "li")),
+        56 => Some((0, "")),
+        57 => Some((2, "iI")),
+        59 => Some((2, "lO")),
+        61 => Some((2, "iL")),
+        62 => Some((0, "iiL")),
+        65 | 66 => Some((2, "iI")),
+        79 => Some((2, "iiL")),
+        81 => Some((2, "iL")),
+        82 => Some((2, "iiL")),
+        77 => Some((2, "ii")),
+        78 => Some((2, "iii")),
+        83 | 100 | 104 | 109..=112 | 124 | 126 | 127 | 154..=157 | 168 | 200 | 207..=209 => Some((2, "i")),
+        86 | 103 => Some((2, "ii")),
+        87 | 88 | 95 => Some((2, "iiM")),
+        128..=142 | 148 | 164..=167 | 170..=191 | 194..=199 => Some((2, "ii")),
+        169 => Some((2, "iii")),
+        245 => Some((2, "P")),
+        246 => Some((0, "iilL")),
+        247 => Some((0, "il")),
+        248 => Some((1, "")),
+        249 => Some((0, "i")),
+        250 => Some((0, "iiiL")),
+        251 => Some((0, "iiW")),
+        252 | 253 | 255 => Some((0, "")),
+        254 => Some((0, "i")),
+        _ => None,
+    }
+}
+
+fn word(w: &[u32], at: &mut usize) -> Result<u32, String> {
+    match w.get(*at) {
+        Some(&v) => {
+            *at += 1;
+            Ok(v)
+        }
+        None => err("instruction too short"),
+    }
+}
+
+fn string(w: &[u32], at: &mut usize) -> Result<String, String> {
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        let v = word(w, at)?;
+        for k in 0..4u32 {
+            let b = ((v >> (8 * k)) & 255) as u8;
+            if b == 0 {
+                return match String::from_utf8(bytes) {
+                    Ok(s) => Ok(s),
+                    Err(_) => err("string is not UTF-8"),
+                };
+            }
+            bytes.push(b);
+        }
+    }
+}
+
+/// Decodes the words of one instruction, without its first word.
+fn decode(op: u32, w: &[u32]) -> Result<Inst, String> {
+    let (kind, pat) = match shape(op) {
+        Some(s) => s,
+        None => return Err(format!("unknown instruction {}", op)),
+    };
+    let mut x = Inst { op, ty: 0, res: 0, ids: Vec::new(), lits: Vec::new(), text: String::new(), func: NONE, block: NONE };
+    let mut at = 0usize;
+    if kind == 2 {
+        x.ty = word(w, &mut at)?;
+        need(x.ty != 0, "zero type id")?;
+    }
+    if kind != 0 {
+        x.res = word(w, &mut at)?;
+        need(x.res != 0, "zero result id")?;
+    }
+    for c in pat.bytes() {
+        match c {
+            b'i' => x.ids.push(word(w, &mut at)?),
+            b'l' => x.lits.push(word(w, &mut at)?),
+            b's' => x.text = string(w, &mut at)?,
+            b'O' if at < w.len() => x.ids.push(word(w, &mut at)?),
+            b'I' | b'P' => {
+                while at < w.len() {
+                    x.ids.push(word(w, &mut at)?);
+                }
+            }
+            b'L' => {
+                while at < w.len() {
+                    x.lits.push(word(w, &mut at)?);
+                }
+            }
+            b'M' if at < w.len() => {
+                x.lits.push(word(w, &mut at)?);
+                while at < w.len() {
+                    x.ids.push(word(w, &mut at)?);
+                }
+            }
+            b'W' => {
+                while at < w.len() {
+                    x.lits.push(word(w, &mut at)?);
+                    x.ids.push(word(w, &mut at)?);
+                }
+            }
+            _ => {}
+        }
+    }
+    need(at == w.len(), "instruction too long")?;
+    Ok(x)
+}
+
+/// Header, framing and result ids.
+fn parse(words: &[u32]) -> Result<Mod, String> {
+    need(words.len() >= 5, "no header")?;
+    need(words[0] == 0x0723_0203, "bad magic")?;
+    let version = words[1];
+    need(version >= 0x0001_0300 && version <= 0x0001_0600 && (version & 0xff) == 0, "version not 1.3..1.6")?;
+    let bound = words[3];
+    need(bound > 0 && bound <= MAX_BOUND, "bad bound")?;
+    need(words[4] == 0, "schema not 0")?;
+    let mut defs: Vec<usize> = Vec::new();
+    for _ in 0..bound {
+        defs.push(NONE);
+    }
+    let mut insts: Vec<Inst> = Vec::new();
+    let mut at = 5usize;
+    while at < words.len() {
+        let count = (words[at] >> 16) as usize;
+        let op = words[at] & 0xffff;
+        need(count >= 1 && count <= words.len() - at, "bad word count")?;
+        let x = decode(op, &words[at + 1..at + count])?;
+        if x.res != 0 {
+            need(x.res < bound, "result id not below bound")?;
+            need(defs[x.res as usize] == NONE, "result id defined twice")?;
+            defs[x.res as usize] = insts.len();
+        }
+        insts.push(x);
+        at += count;
+    }
+    Ok(Mod { version, insts, defs, funs: Vec::new() })
+}
+
+fn def<'a>(m: &'a Mod, id: u32) -> Result<&'a Inst, String> {
+    match m.defs.get(id as usize) {
+        Some(&i) if i != NONE => Ok(&m.insts[i]),
+        _ => Err(format!("id {} is not defined", id)),
+    }
+}
+
+// ---- logical layout ----
+
+/// Section of a module-level instruction; 0 for one that may not be there.
+fn section(op: u32) -> u32 {
+    match op {
+        17 => 1,
+        10 => 2,
+        11 => 3,
+        14 => 4,
+        15 => 5,
+        16 => 6,
+        2 | 3 | 4 | 7 => 7,
+        5 | 6 => 8,
+        330 => 9,
+        71 | 72 => 10,
+        19..=33 | 41..=46 | 59 | 1 => 11,
+        8 | 317 => 11,
+        54 => 12,
+        _ => 0,
+    }
+}
+
+fn layout(m: &Mod) -> Result<(), String> {
+    let mut now = 1u32;
+    let mut inside = false;
+    let mut models = 0u32;
+    let mut shader = false;
+    for x in &m.insts {
+        if inside {
+            if x.op == 56 {
+                inside = false;
+            }
+            continue;
+        }
+        let s = section(x.op);
+        need(s != 0, "instruction outside a function")?;
+        if x.op != 8 && x.op != 317 {
+            need(s >= now, "section order")?;
+            now = s;
+        }
+        match x.op {
+            3 => need(x.lits[0] <= 5, "unknown source language")?,
+            17 => {
+                need(x.lits[0] == 1 || x.lits[0] == 50, "unknown capability")?;
+                shader = shader || x.lits[0] == 1;
+            }
+            10 => return err("extensions not expected"),
+            11 => need(x.text.as_str() == "GLSL.std.450", "unknown instruction set")?,
+            14 => {
+                models += 1;
+                need(x.lits[0] == 0 && x.lits[1] == 1, "not Logical GLSL450")?;
+            }
+            54 => inside = true,
+            59 => need(x.lits[0] != 7, "Function variable at module level")?,
+            _ => {}
+        }
+    }
+    need(!inside, "missing OpFunctionEnd")?;
+    need(shader, "no Shader capability")?;
+    need(models == 1, "need exactly one memory model")
+}
+
+fn terminator(op: u32) -> bool {
+    op >= 249 && op <= 255
+}
+
+/// Splits functions into blocks and records where each instruction sits.
+fn functions(m: &mut Mod) -> Result<(), String> {
+    let mut i = 0usize;
+    while i < m.insts.len() {
+        if m.insts[i].op != 54 {
+            i += 1;
+            continue;
+        }
+        i = function(m, i)?;
+    }
+    Ok(())
+}
+
+/// Reads the function that starts at `start`; gives the index after its end.
+fn function(m: &mut Mod, start: usize) -> Result<usize, String> {
+    let f = m.funs.len();
+    let mut fun = Fun { id: m.insts[start].res, blocks: Vec::new(), calls: Vec::new(), globals: Vec::new() };
+    m.insts[start].func = f;
+    let mut i = start + 1;
+    let mut open = false;
+    let mut vars_allowed = false;
+    while i < m.insts.len() {
+        let op = m.insts[i].op;
+        m.insts[i].func = f;
+        if op == 248 {
+            need(!open, "block has no terminator")?;
+            open = true;
+            vars_allowed = fun.blocks.is_empty();
+            let label = m.insts[i].res;
+            fun.blocks.push(Blk { label, first: i, last: i, succ: Vec::new(), pred: Vec::new(), idom: NONE });
+            m.insts[i].block = fun.blocks.len() - 1;
+        } else if op == 55 {
+            need(fun.blocks.is_empty(), "OpFunctionParameter after a label")?;
+        } else if op == 56 {
+            need(!open, "block has no terminator")?;
+            need(!fun.blocks.is_empty(), "function has no body")?;
+            m.funs.push(fun);
+            return Ok(i + 1);
+        } else if op == 8 || op == 317 {
+        } else {
+            need(open, "instruction outside a block")?;
+            need(section(op) == 0 || op == 59 || op == 1, "module-level instruction in a function")?;
+            let n = fun.blocks.len() - 1;
+            m.insts[i].block = n;
+            if op == 59 {
+                need(vars_allowed && m.insts[i].lits[0] == 7, "OpVariable must be Function, at the start of the first block")?;
+            } else {
+                vars_allowed = false;
+            }
+            if op == 57 {
+                fun.calls.push(m.insts[i].ids[0]);
+            }
+            if terminator(op) {
+                fun.blocks[n].last = i;
+                open = false;
+            }
+        }
+        i += 1;
+    }
+    err("missing OpFunctionEnd")
+}
+
+// ---- operands ----
+
+/// May operand `k` of this instruction name an id that comes later?
+fn forward(op: u32, k: usize) -> bool {
+    match op {
+        5 | 6 | 15 | 16 | 71 | 72 | 245 => true,
+        57 | 247 | 249 => k == 0,
+        246 => k < 2,
+        250 => k == 1 || k == 2,
+        251 => k >= 1,
+        _ => false,
+    }
+}
+
+/// Must operand `k` be a block label?
+fn wants_label(op: u32, k: usize) -> bool {
+    match op {
+        245 => k % 2 == 1,
+        247 | 249 => k == 0,
+        246 => k < 2,
+        250 => k == 1 || k == 2,
+        251 => k >= 1,
+        _ => false,
+    }
+}
+
+/// Every id operand is defined, in order, and labels sit only where labels go.
+fn operands(m: &Mod) -> Result<(), String> {
+    for i in 0..m.insts.len() {
+        let x = &m.insts[i];
+        if x.ty != 0 {
+            let t = def(m, x.ty)?;
+            need(t.op >= 19 && t.op <= 33, "result type is not a type")?;
+            need(m.defs[x.ty as usize] < i, "type used before it is defined")?;
+        }
+        for k in 0..x.ids.len() {
+            let d = def(m, x.ids[k])?;
+            if !forward(x.op, k) && m.defs[x.ids[k] as usize] >= i {
+                return Err(format!("id {} used before it is defined", x.ids[k]));
+            }
+            let debug = x.op == 5 || x.op == 71;
+            if wants_label(x.op, k) {
+                need(d.op == 248 && d.func == x.func, "not a label of this function")?;
+            } else if !debug {
+                need(d.op != 248, "label used as a value")?;
+            }
+            if !debug && d.func != NONE && d.op != 54 {
+                need(d.func == x.func, "id of another function")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---- annotations ----
+
+fn known_decoration(d: u32) -> bool {
+    d == 0 || d == 2 || d == 6 || d == 11 || d == 13 || d == 14 || d == 24 || d == 30 || d == 33 || d == 34 || d == 35 || d == 42
+}
+
+fn annotations(m: &Mod) -> Result<(), String> {
+    let mut seen: Vec<(u32, u32, u32)> = Vec::new();
+    for x in &m.insts {
+        if x.op == 6 {
+            let s = def(m, x.ids[0])?;
+            need(s.op == 30 && (x.lits[0] as usize) < s.ids.len(), "bad OpMemberName")?;
+        }
+        if x.op != 71 && x.op != 72 {
+            continue;
+        }
+        let target = x.ids[0];
+        let (member, deco, extra) = if x.op == 71 {
+            (u32::MAX, x.lits[0], x.lits.len() - 1)
+        } else {
+            let s = def(m, target)?;
+            need(s.op == 30 && (x.lits[0] as usize) < s.ids.len(), "bad member decoration target")?;
+            (x.lits[0], x.lits[1], x.lits.len() - 2)
+        };
+        need(known_decoration(deco), "unknown decoration")?;
+        let args = if deco == 6 || deco == 11 || deco == 30 || deco == 33 || deco == 34 || deco == 35 { 1 } else { 0 };
+        need(extra == args, "wrong decoration operand count")?;
+        decoration_target(m, x, deco)?;
+        let key = (target, member, deco);
+        for s in &seen {
+            need(*s != key, "decoration applied twice")?;
+        }
+        seen.push(key);
+    }
+    Ok(())
+}
+
+/// Block goes on structs, interpolation on inputs and outputs, and only the built-ins shade may use.
+fn decoration_target(m: &Mod, x: &Inst, deco: u32) -> Result<(), String> {
+    let d = def(m, x.ids[0])?;
+    if deco == 2 {
+        need(x.op == 71 && d.op == 30, "Block must decorate a struct")?;
+    }
+    if deco == 24 && x.op == 71 {
+        need(d.op == 59 || d.op == 55, "NonWritable on a non memory object")?;
+    }
+    if (deco == 13 || deco == 14) && x.op == 71 {
+        need(d.op == 59 && (d.lits[0] == 1 || d.lits[0] == 3), "interpolation on a non input or output")?;
+    }
+    if deco == 11 {
+        let b = x.lits[x.lits.len() - 1];
+        need(b == 0 || b == 1 || b == 3 || b == 4 || b == 15 || b == 42, "unexpected built-in")?;
+    }
+    Ok(())
+}
+
+/// Storage class, execution model and type of one built-in.
+fn builtin(m: &Mod, b: u32, storage: u32, t: u32, model: u32) -> Result<(), String> {
+    let (ok_stage, class, n) = match b {
+        0 => (model == 0 && storage == 3, 4, 4),
+        1 => (model == 0 && storage == 3, 4, 1),
+        3 | 4 => (model == 0 && storage == 3, 0, 1),
+        15 => (model == 4 && storage == 1, 4, 4),
+        _ => (model == 0 && storage == 1, 2, 1),
+    };
+    need(ok_stage, "built-in not allowed in this stage or direction")?;
+    if class == 0 {
+        return need(type_of(m, t)?.op == 28, "built-in type");
+    }
+    let (c, count, _) = numeric(m, t)?;
+    need(count == n && (c == class || (class == 2 && c == 3)), "built-in type")
+}
+
+/// The first operand of a decoration on `target` (`member` is `u32::MAX` for the whole id).
+fn decoration(m: &Mod, target: u32, member: u32, deco: u32) -> Option<u32> {
+    for x in &m.insts {
+        if x.op == 71 && member == u32::MAX && x.ids[0] == target && x.lits[0] == deco {
+            return Some(if x.lits.len() > 1 { x.lits[1] } else { 0 });
+        }
+        if x.op == 72 && x.ids[0] == target && x.lits[0] == member && x.lits[1] == deco {
+            return Some(if x.lits.len() > 2 { x.lits[2] } else { 0 });
+        }
+    }
+    None
+}
+
+// ---- types of values ----
+
+fn type_of<'a>(m: &'a Mod, id: u32) -> Result<&'a Inst, String> {
+    let t = def(m, id)?;
+    need(t.op >= 19 && t.op <= 33, "not a type")?;
+    Ok(t)
+}
+
+/// The type id of a value.
+fn value(m: &Mod, id: u32) -> Result<u32, String> {
+    let d = def(m, id)?;
+    if d.ty == 0 || d.op == 54 {
+        return Err(format!("id {} is not a value", id));
+    }
+    Ok(d.ty)
+}
+
+/// (class, count, component type). Class: 1 bool, 2 signed int, 3 unsigned int, 4 float, 0 other.
+fn numeric(m: &Mod, t: u32) -> Result<(u32, u32, u32), String> {
+    let x = type_of(m, t)?;
+    let (c, n) = if x.op == 23 { (x.ids[0], x.lits[0]) } else { (t, 1) };
+    let s = type_of(m, c)?;
+    let class = match s.op {
+        20 => 1,
+        21 => {
+            if s.lits[1] == 1 { 2 } else { 3 }
+        }
+        22 => 4,
+        _ => 0,
+    };
+    Ok((class, n, c))
+}
+
+fn is_int(class: u32) -> bool {
+    class == 2 || class == 3
+}
+
+/// Is `id` a constant int, and which?
+fn const_int(m: &Mod, id: u32) -> Result<u32, String> {
+    let d = def(m, id)?;
+    need(d.op == 43, "not a constant")?;
+    let (class, n, _) = numeric(m, d.ty)?;
+    need(is_int(class) && n == 1 && d.lits.len() == 1, "not an int constant")?;
+    Ok(d.lits[0])
+}
+
+/// (storage class, pointee) of a pointer value.
+fn pointer(m: &Mod, id: u32) -> Result<(u32, u32), String> {
+    let t = type_of(m, value(m, id)?)?;
+    need(t.op == 32, "not a pointer")?;
+    Ok((t.lits[0], t.ids[0]))
+}
+
+/// The type of member `k` of composite `t`.
+fn member(m: &Mod, t: u32, k: u32) -> Result<u32, String> {
+    let x = type_of(m, t)?;
+    match x.op {
+        23 => {
+            need(k < x.lits[0], "index past the vector")?;
+            Ok(x.ids[0])
+        }
+        28 => {
+            need(k < const_int(m, x.ids[1])?, "index past the array")?;
+            Ok(x.ids[0])
+        }
+        30 => match x.ids.get(k as usize) {
+            Some(&v) => Ok(v),
+            None => err("index past the struct"),
+        },
+        _ => err("indexing a non-composite"),
+    }
+}
+
+// ---- per instruction ----
+
+fn typed(m: &Mod, i: usize) -> Result<(), String> {
+    let x = &m.insts[i];
+    match x.op {
+        19..=33 => types(m, i),
+        1 | 41..=46 => constants(m, x),
+        54 | 55 | 57 | 254 | 253 => calls(m, i),
+        59 => variable(m, x),
+        61 | 62 | 65 | 66 => memory(m, x),
+        77..=83 => composite(m, x),
+        86..=104 => image(m, x),
+        12 => extended(m, x),
+        109..=157 => arithmetic(m, x),
+        164..=200 => logic(m, x),
+        207..=209 => {
+            let (class, _, _) = numeric(m, x.ty)?;
+            need(class == 4 && value(m, x.ids[0])? == x.ty, "derivative needs float of the result type")
+        }
+        245 | 250 | 251 => control(m, x),
+        _ => Ok(()),
+    }
+}
+
+fn types(m: &Mod, i: usize) -> Result<(), String> {
+    let x = &m.insts[i];
+    match x.op {
+        21 => need(x.lits[0] == 32 && x.lits[1] <= 1, "only 32 bit ints")?,
+        22 => need(x.lits[0] == 32, "only 32 bit floats")?,
+        23 => {
+            let (class, n, _) = numeric(m, x.ids[0])?;
+            need(class != 0 && n == 1 && x.lits[0] >= 2 && x.lits[0] <= 4, "bad vector type")?;
+        }
+        25 => {
+            need(numeric(m, x.ids[0])?.0 == 4, "image sampled type")?;
+            need(x.lits.len() == 6 && x.lits[0] == 1 && x.lits[1] <= 2 && x.lits[2] == 0 && x.lits[3] == 0 && x.lits[4] == 1, "only sampled 2D images")?;
+        }
+        27 => need(type_of(m, x.ids[0])?.op == 25, "sampled image of a non-image")?,
+        28 => {
+            data_type(m, x.ids[0])?;
+            need(const_int(m, x.ids[1])? > 0, "array length")?;
+        }
+        30 | 33 => {
+            for k in 0..x.ids.len() {
+                if x.op == 33 && k == 0 {
+                    type_of(m, x.ids[0])?;
+                } else {
+                    data_type(m, x.ids[k])?;
+                }
+            }
+        }
+        32 => {
+            let sc = x.lits[0];
+            need(sc <= 3 || sc == 6 || sc == 7 || sc == 9, "unknown storage class")?;
+            data_type(m, x.ids[0])?;
+        }
+        _ => {}
+    }
+    // Aggregates and pointers may be declared twice.
+    if x.op == 30 || x.op == 28 || x.op == 32 {
+        return Ok(());
+    }
+    for y in &m.insts[..i] {
+        need(!(y.op == x.op && y.ids == x.ids && y.lits == x.lits), "duplicate non-aggregate type")?;
+    }
+    Ok(())
+}
+
+/// A type that a variable or member may have.
+fn data_type(m: &Mod, t: u32) -> Result<(), String> {
+    let op = type_of(m, t)?.op;
+    need(op != 19 && op != 33, "void or function type not allowed here")
+}
+
+fn constants(m: &Mod, x: &Inst) -> Result<(), String> {
+    let t = type_of(m, x.ty)?;
+    match x.op {
+        41 | 42 => need(t.op == 20, "boolean constant of another type"),
+        43 => need((t.op == 21 || t.op == 22) && x.lits.len() == 1, "bad OpConstant"),
+        44 => {
+            for &c in &x.ids {
+                let op = def(m, c)?.op;
+                need((op >= 41 && op <= 46) || op == 1, "constituent is not a constant")?;
+            }
+            let count = match t.op {
+                23 => t.lits[0],
+                28 => const_int(m, t.ids[1])?,
+                30 => t.ids.len() as u32,
+                _ => return err("constant composite of a non-composite"),
+            };
+            need(x.ids.len() == count as usize, "constituent count")?;
+            for k in 0..x.ids.len() {
+                need(value(m, x.ids[k])? == member(m, x.ty, k as u32)?, "constituent type")?;
+            }
+            Ok(())
+        }
+        _ => data_type(m, x.ty),
+    }
+}
+
+fn calls(m: &Mod, i: usize) -> Result<(), String> {
+    let x = &m.insts[i];
+    match x.op {
+        54 => {
+            let t = type_of(m, x.ids[0])?;
+            need(t.op == 33 && t.ids[0] == x.ty, "function type does not match")?;
+            need(x.lits[0] < 16, "function control")?;
+            for k in 1..t.ids.len() {
+                let p = match m.insts.get(i + k) {
+                    Some(p) => p,
+                    None => return err("missing parameters"),
+                };
+                need(p.op == 55 && p.ty == t.ids[k], "parameter does not match function type")?;
+            }
+            let next = m.insts.get(i + t.ids.len());
+            need(match next {
+                Some(n) => n.op != 55,
+                None => false,
+            }, "too many parameters")
+        }
+        57 => {
+            let f = def(m, x.ids[0])?;
+            need(f.op == 54 && f.ty == x.ty, "call result type or callee")?;
+            let t = type_of(m, f.ids[0])?;
+            need(t.ids.len() == x.ids.len(), "argument count")?;
+            for k in 1..x.ids.len() {
+                need(value(m, x.ids[k])? == t.ids[k], "argument type")?;
+            }
+            Ok(())
+        }
+        253 | 254 => {
+            let id = match m.funs.get(x.func) {
+                Some(f) => f.id,
+                None => return err("return outside a function"),
+            };
+            let ret = def(m, id)?.ty;
+            let void = type_of(m, ret)?.op == 19;
+            if x.op == 253 {
+                need(void, "OpReturn in a function with a value")
+            } else {
+                need(!void && value(m, x.ids[0])? == ret, "return value type")
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+fn variable(m: &Mod, x: &Inst) -> Result<(), String> {
+    let t = type_of(m, x.ty)?;
+    let sc = x.lits[0];
+    need(t.op == 32 && t.lits[0] == sc, "variable type is not a pointer of its storage class")?;
+    need(sc <= 3 || sc == 6 || sc == 7 || sc == 9, "unknown storage class")?;
+    if let Some(&init) = x.ids.first() {
+        need(sc == 3 || sc == 6 || sc == 7, "initializer not allowed here")?;
+        let op = def(m, init)?.op;
+        need(op >= 41 && op <= 46, "initializer is not a constant")?;
+        need(value(m, init)? == t.ids[0], "initializer type")?;
+    }
+    let pointee = type_of(m, t.ids[0])?;
+    match sc {
+        0 => need(pointee.op == 27, "UniformConstant must be a sampled image"),
+        2 | 9 => {
+            need(pointee.op == 30 && decoration(m, t.ids[0], u32::MAX, 2).is_some(), "needs a Block struct")?;
+            block_layout(m, t.ids[0])
+        }
+        _ => need(pointee.op != 27 && pointee.op != 25, "image outside UniformConstant"),
+    }
+}
+
+/// Offsets are present, aligned and apart.
+fn block_layout(m: &Mod, st: u32) -> Result<(), String> {
+    let s = type_of(m, st)?;
+    let mut spans: Vec<(u32, u32)> = Vec::new();
+    for k in 0..s.ids.len() {
+        let (class, n, _) = numeric(m, s.ids[k])?;
+        need(class >= 2, "block member must be a numeric scalar or vector")?;
+        let off = match decoration(m, st, k as u32, 35) {
+            Some(o) => o,
+            None => return err("block member without Offset"),
+        };
+        need(off % 4 == 0 && off < 65536, "misaligned offset")?;
+        let size = 4 * n;
+        need(n == 1 || off / 16 == (off + size - 1) / 16, "vector straddles 16 bytes")?;
+        for &(a, b) in &spans {
+            need(off + size <= a || off >= b, "members overlap")?;
+        }
+        spans.push((off, off + size));
+    }
+    Ok(())
+}
+
+fn memory(m: &Mod, x: &Inst) -> Result<(), String> {
+    match x.op {
+        61 => need(pointer(m, x.ids[0])?.1 == x.ty, "load type"),
+        62 => {
+            let (sc, t) = pointer(m, x.ids[0])?;
+            need(sc != 0 && sc != 1 && sc != 2 && sc != 9, "store to read-only storage")?;
+            need(value(m, x.ids[1])? == t, "stored value type")
+        }
+        _ => {
+            let (sc, mut t) = pointer(m, x.ids[0])?;
+            for k in 1..x.ids.len() {
+                let (class, n, _) = numeric(m, value(m, x.ids[k])?)?;
+                need(is_int(class) && n == 1, "index must be an int scalar")?;
+                let agg = type_of(m, t)?.op;
+                let at = if agg == 30 {
+                    const_int(m, x.ids[k])?
+                } else if def(m, x.ids[k])?.op == 43 {
+                    const_int(m, x.ids[k])?
+                } else {
+                    0
+                };
+                t = member(m, t, at)?;
+            }
+            let r = type_of(m, x.ty)?;
+            need(r.op == 32 && r.lits[0] == sc && r.ids[0] == t, "access chain result type")
+        }
+    }
+}
+
+fn composite(m: &Mod, x: &Inst) -> Result<(), String> {
+    match x.op {
+        77 | 78 => {
+            let v = value(m, x.ids[0])?;
+            let (class, n, c) = numeric(m, v)?;
+            need(class != 0 && n > 1, "not a vector")?;
+            let idx = value(m, x.ids[x.ids.len() - 1])?;
+            let (ic, icount, _) = numeric(m, idx)?;
+            need(is_int(ic) && icount == 1, "index must be an int scalar")?;
+            if x.op == 77 {
+                need(x.ty == c, "extract type")
+            } else {
+                need(x.ty == v && value(m, x.ids[1])? == c, "insert type")
+            }
+        }
+        79 => shuffle(m, x),
+        80 => construct(m, x),
+        81 => {
+            need(!x.lits.is_empty(), "no index")?;
+            let mut t = value(m, x.ids[0])?;
+            for &k in &x.lits {
+                t = member(m, t, k)?;
+            }
+            need(t == x.ty, "extract type")
+        }
+        82 => {
+            need(!x.lits.is_empty(), "no index")?;
+            let mut t = value(m, x.ids[1])?;
+            need(t == x.ty, "insert result type")?;
+            for &k in &x.lits {
+                t = member(m, t, k)?;
+            }
+            need(t == value(m, x.ids[0])?, "inserted value type")
+        }
+        _ => need(value(m, x.ids[0])? == x.ty, "copy type"),
+    }
+}
+
+fn shuffle(m: &Mod, x: &Inst) -> Result<(), String> {
+    let (ac, an, a) = numeric(m, value(m, x.ids[0])?)?;
+    let (bc, bn, b) = numeric(m, value(m, x.ids[1])?)?;
+    let (rc, rn, r) = numeric(m, x.ty)?;
+    need(ac != 0 && bc != 0 && rc != 0 && an > 1 && bn > 1 && rn > 1, "shuffle needs vectors")?;
+    need(a == b && a == r, "shuffle component types")?;
+    need(x.lits.len() == rn as usize, "shuffle length")?;
+    for &k in &x.lits {
+        need(k == u32::MAX || k < an + bn, "shuffle index")?;
+    }
+    Ok(())
+}
+
+fn construct(m: &Mod, x: &Inst) -> Result<(), String> {
+    let t = type_of(m, x.ty)?;
+    if t.op == 23 {
+        let mut width = 0u32;
+        for &p in &x.ids {
+            let (class, n, c) = numeric(m, value(m, p)?)?;
+            need(class != 0 && c == t.ids[0], "constituent type")?;
+            width = width.saturating_add(n);
+        }
+        return need(x.ids.len() >= 2 && width == t.lits[0], "constituent count");
+    }
+    let count = match t.op {
+        28 => const_int(m, t.ids[1])?,
+        30 => t.ids.len() as u32,
+        _ => return err("construct of a non-composite"),
+    };
+    need(x.ids.len() == count as usize, "constituent count")?;
+    for k in 0..x.ids.len() {
+        need(value(m, x.ids[k])? == member(m, x.ty, k as u32)?, "constituent type")?;
+    }
+    Ok(())
+}
+
+fn capability(m: &Mod, c: u32) -> bool {
+    for x in &m.insts {
+        if x.op == 17 && x.lits[0] == c {
+            return true;
+        }
+    }
+    false
+}
+
+fn image(m: &Mod, x: &Inst) -> Result<(), String> {
+    let first = value(m, x.ids[0])?;
+    let t = type_of(m, first)?;
+    let (rc, rn, _) = numeric(m, x.ty)?;
+    match x.op {
+        86 => err("separate samplers not expected"),
+        100 => need(t.op == 27 && t.ids[0] == x.ty, "OpImage types"),
+        103 => {
+            need(capability(m, 50), "needs ImageQuery")?;
+            need(t.op == 25, "size query needs an image")?;
+            let (lc, ln, _) = numeric(m, value(m, x.ids[1])?)?;
+            need(is_int(lc) && ln == 1 && is_int(rc) && rn == 2, "size query types")
+        }
+        104 => err("OpImageQuerySize does not apply to sampled 2D images"),
+        _ => {
+            need(t.op == if x.op == 95 { 25 } else { 27 }, "wrong image operand")?;
+            need(rc == 4 && rn == 4, "texel result must be a float vec4")?;
+            let (cc, cn, _) = numeric(m, value(m, x.ids[1])?)?;
+            need(cn >= 2 && if x.op == 95 { is_int(cc) } else { cc == 4 }, "coordinate type")?;
+            image_operands(m, x)
+        }
+    }
+}
+
+fn image_operands(m: &Mod, x: &Inst) -> Result<(), String> {
+    let mask = match x.lits.first() {
+        Some(&v) => v,
+        None => 0,
+    };
+    let allowed = match x.op {
+        87 => 1,
+        _ => 2,
+    };
+    need(mask == 0 || mask == allowed, "image operands")?;
+    need(x.ids.len() == 2 + if mask == 0 { 0 } else { 1 }, "image operand count")?;
+    need(x.op != 88 || mask == 2, "explicit lod sample without Lod")?;
+    if mask != 0 {
+        let (class, n, _) = numeric(m, value(m, x.ids[2])?)?;
+        need(n == 1 && if x.op == 95 { is_int(class) } else { class == 4 }, "lod or bias type")?;
+    }
+    Ok(())
+}
+
+/// Operand count and kind of a GLSL.std.450 instruction: (count, kind).
+/// Kinds: 1 float like result, 2 int like result, 3 length, 4 distance, 5 cross, 6 refract.
+fn glsl(inst: u32) -> (usize, u32) {
+    match inst {
+        1..=4 | 6 | 8..=24 | 27..=32 | 69 => (1, 1),
+        5 | 7 => (1, 2),
+        25 | 26 | 37 | 40 | 48 | 71 | 79 | 80 => (2, 1),
+        38 | 39 | 41 | 42 => (2, 2),
+        43 | 46 | 49 | 50 | 70 | 81 => (3, 1),
+        44 | 45 => (3, 2),
+        66 => (1, 3),
+        67 => (2, 4),
+        68 => (2, 5),
+        72 => (3, 6),
+        _ => (0, 0),
+    }
+}
+
+fn extended(m: &Mod, x: &Inst) -> Result<(), String> {
+    need(def(m, x.ids[0])?.op == 11, "not an instruction set")?;
+    let (count, kind) = glsl(x.lits[0]);
+    need(kind != 0, "unknown GLSL.std.450 instruction")?;
+    need(x.ids.len() == count + 1, "operand count")?;
+    let (rc, rn, comp) = numeric(m, x.ty)?;
+    let mut args: Vec<u32> = Vec::new();
+    for k in 1..x.ids.len() {
+        args.push(value(m, x.ids[k])?);
+    }
+    match kind {
+        1 | 5 => {
+            need(rc == 4 && (kind == 1 || rn == 3), "result must be float")?;
+            for &a in &args {
+                need(a == x.ty, "operand type must equal result type")?;
+            }
+            Ok(())
+        }
+        2 => {
+            need(is_int(rc), "result must be int")?;
+            for &a in &args {
+                let (c, n, _) = numeric(m, a)?;
+                need(is_int(c) && n == rn, "int operand type")?;
+            }
+            Ok(())
+        }
+        3 | 4 => {
+            let (c, _, inner) = numeric(m, args[0])?;
+            need(c == 4 && rc == 4 && rn == 1 && inner == x.ty, "length or distance type")?;
+            need(args.len() == 1 || args[1] == args[0], "distance operand types")
+        }
+        _ => {
+            need(rc == 4 && args[0] == x.ty && args[1] == x.ty, "refract types")?;
+            need(args[2] == comp, "refract eta")
+        }
+    }
+}
+
+fn arithmetic(m: &Mod, x: &Inst) -> Result<(), String> {
+    let (rc, rn, comp) = numeric(m, x.ty)?;
+    let a = value(m, x.ids[0])?;
+    let (ac, an, _) = numeric(m, a)?;
+    match x.op {
+        109 | 110 => need(ac == 4 && an == rn && if x.op == 109 { rc == 3 } else { is_int(rc) }, "float to int types"),
+        111 | 112 => need(rc == 4 && is_int(ac) && an == rn, "int to float types"),
+        124 => need(a != x.ty && rc >= 2 && ac >= 2 && an == rn, "bitcast types"),
+        126 => need(is_int(rc) && is_int(ac) && an == rn, "OpSNegate types"),
+        127 => need(rc == 4 && a == x.ty, "OpFNegate types"),
+        128 | 130 | 132 | 134 | 135 | 137..=139 => {
+            let (bc, bn, _) = numeric(m, value(m, x.ids[1])?)?;
+            need(is_int(rc) && is_int(ac) && is_int(bc) && an == rn && bn == rn, "int arithmetic types")?;
+            if x.op == 134 || x.op == 137 {
+                need(rc == 3 && a == x.ty && value(m, x.ids[1])? == x.ty, "unsigned arithmetic types")?;
+            }
+            Ok(())
+        }
+        129 | 131 | 133 | 136 | 140 | 141 => need(rc == 4 && a == x.ty && value(m, x.ids[1])? == x.ty, "float arithmetic types"),
+        142 => need(rc == 4 && rn > 1 && a == x.ty && value(m, x.ids[1])? == comp, "vector times scalar types"),
+        148 => need(rc == 4 && rn == 1 && an > 1 && ac == 4 && value(m, x.ids[1])? == a && numeric(m, a)?.2 == x.ty, "dot types"),
+        154 | 155 => need(rc == 1 && rn == 1 && ac == 1 && an > 1, "any/all types"),
+        156 | 157 => need(rc == 1 && ac == 4 && an == rn, "nan/inf test types"),
+        _ => err("unknown instruction"),
+    }
+}
+
+fn logic(m: &Mod, x: &Inst) -> Result<(), String> {
+    if x.op == 169 {
+        return select(m, x);
+    }
+    let (rc, rn, _) = numeric(m, x.ty)?;
+    let a = value(m, x.ids[0])?;
+    let (ac, an, _) = numeric(m, a)?;
+    if x.op == 168 {
+        return need(rc == 1 && a == x.ty, "logical not types");
+    }
+    if x.op == 200 {
+        return need(is_int(rc) && is_int(ac) && an == rn, "not types");
+    }
+    let b = value(m, x.ids[1])?;
+    let (bc, bn, _) = numeric(m, b)?;
+    match x.op {
+        164..=167 => need(rc == 1 && a == x.ty && b == x.ty, "logical types"),
+        170..=179 => need(rc == 1 && is_int(ac) && is_int(bc) && an == rn && bn == rn, "int comparison types"),
+        180..=191 => need(rc == 1 && ac == 4 && a == b && an == rn, "float comparison types"),
+        194..=196 => need(is_int(rc) && is_int(ac) && is_int(bc) && an == rn && bn == rn, "shift types"),
+        197..=199 => need(is_int(rc) && is_int(ac) && is_int(bc) && an == rn && bn == rn, "bit operation types"),
+        _ => err("unknown instruction"),
+    }
+}
+
+fn select(m: &Mod, x: &Inst) -> Result<(), String> {
+    let (cc, cn, _) = numeric(m, value(m, x.ids[0])?)?;
+    need(cc == 1, "select condition must be bool")?;
+    need(value(m, x.ids[1])? == x.ty && value(m, x.ids[2])? == x.ty, "select operand types")?;
+    let t = type_of(m, x.ty)?.op;
+    let n = if t == 23 { numeric(m, x.ty)?.1 } else { 1 };
+    if m.version >= 0x0001_0400 {
+        need(cn == 1 || (t == 23 && cn == n), "select condition size")
+    } else {
+        need(t == 20 || t == 21 || t == 22 || t == 23 || t == 32, "select of a composite needs 1.4")?;
+        need(cn == n, "select condition size")
+    }
+}
+
+fn control(m: &Mod, x: &Inst) -> Result<(), String> {
+    match x.op {
+        250 => {
+            let (c, n, _) = numeric(m, value(m, x.ids[0])?)?;
+            need(c == 1 && n == 1, "branch condition must be a bool scalar")?;
+            need(x.lits.is_empty() || x.lits.len() == 2, "branch weights")
+        }
+        251 => {
+            let (c, n, _) = numeric(m, value(m, x.ids[0])?)?;
+            need(is_int(c) && n == 1, "switch selector must be an int scalar")
+        }
+        _ => {
+            need(x.ids.len() >= 2 && x.ids.len() % 2 == 0, "phi operands")?;
+            let mut k = 0usize;
+            while k < x.ids.len() {
+                need(value(m, x.ids[k])? == x.ty, "phi value type")?;
+                k += 2;
+            }
+            Ok(())
+        }
+    }
+}
+
+// ---- control flow ----
+
+fn block_of(m: &Mod, label: u32) -> Result<usize, String> {
+    Ok(def(m, label)?.block)
+}
+
+fn edges(m: &mut Mod, f: usize) -> Result<(), String> {
+    for b in 0..m.funs[f].blocks.len() {
+        let x = &m.insts[m.funs[f].blocks[b].last];
+        let mut succ: Vec<usize> = Vec::new();
+        let from = match x.op {
+            249 => 0,
+            250 | 251 => 1,
+            _ => x.ids.len(),
+        };
+        for k in from..x.ids.len() {
+            let t = block_of(m, x.ids[k])?;
+            need(t != 0, "branch to the entry block")?;
+            if !succ.contains(&t) {
+                succ.push(t);
+            }
+        }
+        for &t in &succ {
+            m.funs[f].blocks[t].pred.push(b);
+        }
+        m.funs[f].blocks[b].succ = succ;
+    }
+    Ok(())
+}
+
+/// Reverse postorder of the reachable blocks.
+fn order(blocks: &Vec<Blk>) -> Vec<usize> {
+    let mut seen: Vec<bool> = Vec::new();
+    for _ in 0..blocks.len() {
+        seen.push(false);
+    }
+    let mut post: Vec<usize> = Vec::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    stack.push((0, 0));
+    seen[0] = true;
+    while let Some((b, k)) = stack.pop() {
+        if k < blocks[b].succ.len() {
+            stack.push((b, k + 1));
+            let t = blocks[b].succ[k];
+            if !seen[t] {
+                seen[t] = true;
+                stack.push((t, 0));
+            }
+        } else {
+            post.push(b);
+        }
+    }
+    let mut rev: Vec<usize> = Vec::new();
+    for k in 0..post.len() {
+        rev.push(post[post.len() - 1 - k]);
+    }
+    rev
+}
+
+/// The nearest common dominator, by reverse postorder numbers. `NONE` on a broken tree.
+fn meet(blocks: &Vec<Blk>, num: &Vec<usize>, a: usize, b: usize) -> usize {
+    let mut x = a;
+    let mut y = b;
+    let mut steps = 0usize;
+    while x != y {
+        if x >= blocks.len() || y >= blocks.len() || steps > 2 * blocks.len() {
+            return NONE;
+        }
+        steps += 1;
+        if num[x] > num[y] {
+            x = blocks[x].idom;
+        } else {
+            y = blocks[y].idom;
+        }
+    }
+    x
+}
+
+/// Immediate dominators; `NONE` stays on unreachable blocks, the entry is its own.
+fn dominators(blocks: &mut Vec<Blk>) {
+    let rpo = order(blocks);
+    let mut num: Vec<usize> = Vec::new();
+    for _ in 0..blocks.len() {
+        num.push(NONE);
+    }
+    for k in 0..rpo.len() {
+        num[rpo[k]] = k;
+    }
+    blocks[0].idom = 0;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for k in 1..rpo.len() {
+            let b = rpo[k];
+            let mut best = NONE;
+            for j in 0..blocks[b].pred.len() {
+                let p = blocks[b].pred[j];
+                if blocks[p].idom == NONE {
+                    continue;
+                }
+                best = if best == NONE { p } else { meet(blocks, &num, p, best) };
+            }
+            if blocks[b].idom != best {
+                blocks[b].idom = best;
+                changed = true;
+            }
+        }
+    }
+}
+
+fn reachable(blocks: &Vec<Blk>, b: usize) -> bool {
+    b < blocks.len() && blocks[b].idom != NONE
+}
+
+/// Does `a` dominate the reachable block `b`?
+fn dominates(blocks: &Vec<Blk>, a: usize, b: usize) -> bool {
+    let mut x = b;
+    let mut steps = 0usize;
+    while reachable(blocks, x) && steps <= blocks.len() {
+        if x == a {
+            return true;
+        }
+        if x == 0 {
+            return false;
+        }
+        x = blocks[x].idom;
+        steps += 1;
+    }
+    false
+}
+
+fn cfg(m: &mut Mod, f: usize) -> Result<(), String> {
+    edges(m, f)?;
+    dominators(&mut m.funs[f].blocks);
+    let blocks = &m.funs[f].blocks;
+    for b in 1..blocks.len() {
+        need(!reachable(blocks, b) || blocks[b].idom < b, "block before its dominator")?;
+    }
+    let mut merges: Vec<usize> = Vec::new();
+    let mut exits: Vec<usize> = Vec::new();
+    for b in 0..blocks.len() {
+        merge(m, f, b, &mut merges, &mut exits)?;
+    }
+    for b in 0..blocks.len() {
+        let last = blocks[b].last;
+        let x = &m.insts[last];
+        let merged = last > 0 && (m.insts[last - 1].op == 246 || m.insts[last - 1].op == 247);
+        if (x.op == 250 || x.op == 251) && !merged && blocks[b].succ.len() > 1 {
+            let mut ok = false;
+            for t in &blocks[b].succ {
+                ok = ok || exits.contains(t);
+            }
+            need(ok, "selection without a merge instruction")?;
+        }
+        for &t in &blocks[b].succ {
+            if reachable(blocks, b) && dominates(blocks, t, b) {
+                need(m.insts[blocks[t].last - 1].op == 246, "back edge to a block that is not a loop header")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks the merge instruction of block `b`, if it has one.
+fn merge(m: &Mod, f: usize, b: usize, merges: &mut Vec<usize>, exits: &mut Vec<usize>) -> Result<(), String> {
+    let blocks = &m.funs[f].blocks;
+    let last = blocks[b].last;
+    for i in blocks[b].first..last {
+        let op = m.insts[i].op;
+        need((op != 246 && op != 247) || i + 1 == last, "merge instruction not just before the branch")?;
+    }
+    let x = &m.insts[last - 1];
+    if x.op != 246 && x.op != 247 {
+        return Ok(());
+    }
+    let end = m.insts[last].op;
+    need(if x.op == 246 { end == 249 || end == 250 } else { end == 250 || end == 251 }, "wrong branch after merge")?;
+    let control = x.lits[0];
+    need(control <= 2 && x.lits.len() == 1, "unexpected selection or loop control")?;
+    let target = block_of(m, x.ids[0])?;
+    need(target != b, "block is its own merge block")?;
+    need(!merges.contains(&target), "merge block shared by two headers")?;
+    merges.push(target);
+    exits.push(target);
+    need(!reachable(blocks, target) || dominates(blocks, b, target), "header does not dominate its merge block")?;
+    if x.op == 246 {
+        let cont = block_of(m, x.ids[1])?;
+        need(cont != target, "continue target is the merge block")?;
+        exits.push(cont);
+        need(!reachable(blocks, cont) || dominates(blocks, b, cont), "header does not dominate its continue target")?;
+        let mut back = 0u32;
+        for &p in &blocks[b].pred {
+            if !reachable(blocks, p) {
+                back += 1;
+            } else if dominates(blocks, b, p) {
+                back += 1;
+                need(!reachable(blocks, cont) || dominates(blocks, cont, p), "back edge not from the continue construct")?;
+            }
+        }
+        need(!reachable(blocks, b) || back == 1, "loop needs exactly one back edge")?;
+    }
+    Ok(())
+}
+
+/// Every local value is available where it is used; phis match predecessors.
+fn dominance(m: &Mod, f: usize) -> Result<(), String> {
+    let blocks = &m.funs[f].blocks;
+    for b in 0..blocks.len() {
+        let mut phis = true;
+        for i in blocks[b].first + 1..=blocks[b].last {
+            let x = &m.insts[i];
+            if x.op == 245 {
+                need(phis, "OpPhi after other instructions")?;
+                phi(m, f, b, x)?;
+                continue;
+            }
+            phis = false;
+            if !reachable(blocks, b) {
+                continue;
+            }
+            for k in 0..x.ids.len() {
+                if wants_label(x.op, k) {
+                    continue;
+                }
+                let d = def(m, x.ids[k])?;
+                if d.func == f && d.block != NONE && d.block != b && !dominates(blocks, d.block, b) {
+                    return Err(format!("id {} does not dominate its use", x.ids[k]));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn phi(m: &Mod, f: usize, b: usize, x: &Inst) -> Result<(), String> {
+    let blocks = &m.funs[f].blocks;
+    need(x.ids.len() == 2 * blocks[b].pred.len(), "phi does not list each predecessor once")?;
+    let mut seen: Vec<usize> = Vec::new();
+    let mut k = 0usize;
+    while k + 1 < x.ids.len() {
+        let p = block_of(m, x.ids[k + 1])?;
+        need(blocks[b].pred.contains(&p) && !seen.contains(&p), "phi parent is not a predecessor")?;
+        seen.push(p);
+        let d = def(m, x.ids[k])?;
+        if d.func == f && d.block != NONE && reachable(blocks, p) {
+            need(dominates(blocks, d.block, p), "phi value does not dominate its edge")?;
+        }
+        k += 2;
+    }
+    Ok(())
+}
+
+// ---- entry point ----
+
+fn fun_index(m: &Mod, id: u32) -> Option<usize> {
+    for k in 0..m.funs.len() {
+        if m.funs[k].id == id {
+            return Some(k);
+        }
+    }
+    None
+}
+
+/// No function calls itself, directly or not. `state`: 0 new, 1 open, 2 done.
+fn no_recursion(m: &Mod) -> Result<(), String> {
+    let mut state: Vec<u8> = Vec::new();
+    for _ in 0..m.funs.len() {
+        state.push(0);
+    }
+    for root in 0..m.funs.len() {
+        if state[root] != 0 {
+            continue;
+        }
+        let mut stack: Vec<(usize, usize)> = Vec::new();
+        stack.push((root, 0));
+        state[root] = 1;
+        while let Some((f, k)) = stack.pop() {
+            if k >= m.funs[f].calls.len() {
+                state[f] = 2;
+                continue;
+            }
+            stack.push((f, k + 1));
+            let g = match fun_index(m, m.funs[f].calls[k]) {
+                Some(g) => g,
+                None => return err("call of a non-function"),
+            };
+            need(state[g] != 1, "recursion")?;
+            if state[g] == 0 {
+                state[g] = 1;
+                stack.push((g, 0));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The functions that the entry reaches.
+fn call_tree(m: &Mod, entry: usize) -> Vec<usize> {
+    let mut list: Vec<usize> = Vec::new();
+    list.push(entry);
+    let mut at = 0usize;
+    while at < list.len() {
+        for &c in &m.funs[list[at]].calls {
+            if let Some(g) = fun_index(m, c) {
+                if !list.contains(&g) {
+                    list.push(g);
+                }
+            }
+        }
+        at += 1;
+    }
+    list
+}
+
+fn interface(m: &Mod) -> Result<Info, String> {
+    no_recursion(m)?;
+    let mut found = NONE;
+    for i in 0..m.insts.len() {
+        if m.insts[i].op == 15 {
+            need(found == NONE, "more than one entry point")?;
+            found = i;
+        }
+    }
+    need(found != NONE, "no entry point")?;
+    let e = &m.insts[found];
+    let model = e.lits[0];
+    need(model == 0 || model == 4, "entry model")?;
+    need(e.text.as_str() == "main", "entry name is not main")?;
+    let entry = match fun_index(m, e.ids[0]) {
+        Some(f) => f,
+        None => return err("entry is not a function"),
+    };
+    let t = type_of(m, def(m, e.ids[0])?.ids[0])?;
+    need(t.ids.len() == 1 && type_of(m, t.ids[0])?.op == 19, "entry must be void()")?;
+    for f in &m.funs {
+        need(!f.calls.contains(&e.ids[0]), "entry point is called")?;
+    }
+    execution_modes(m, e.ids[0], model)?;
+    let tree = call_tree(m, entry);
+    used_globals(m, e, &tree, model)?;
+    collect(m, model)
+}
+
+fn execution_modes(m: &Mod, entry: u32, model: u32) -> Result<(), String> {
+    let mut origin = false;
+    for x in &m.insts {
+        if x.op == 16 {
+            need(x.ids[0] == entry && x.lits[0] == 7 && x.lits.len() == 1 && model == 4, "unexpected execution mode")?;
+            need(!origin, "execution mode twice")?;
+            origin = true;
+        }
+    }
+    need(model != 4 || origin, "fragment shader without OriginUpperLeft")
+}
+
+fn used_globals(m: &Mod, e: &Inst, tree: &Vec<usize>, model: u32) -> Result<(), String> {
+    for k in 1..e.ids.len() {
+        let v = def(m, e.ids[k])?;
+        need(v.op == 59 && v.func == NONE, "interface id is not a global variable")?;
+        need(m.version >= 0x0001_0400 || v.lits[0] == 1 || v.lits[0] == 3, "interface lists only inputs and outputs before 1.4")?;
+        for j in 1..k {
+            need(e.ids[j] != e.ids[k], "interface id twice")?;
+        }
+    }
+    for x in &m.insts {
+        if x.func == NONE || !tree.contains(&x.func) {
+            continue;
+        }
+        need(model == 4 || (x.op != 87 && x.op != 252 && !(x.op >= 207 && x.op <= 209)), "fragment-only instruction")?;
+        for k in 0..x.ids.len() {
+            let v = def(m, x.ids[k])?;
+            if v.op == 59 && v.func == NONE && (m.version >= 0x0001_0400 || v.lits[0] == 1 || v.lits[0] == 3) {
+                let mut listed = false;
+                for j in 1..e.ids.len() {
+                    listed = listed || e.ids[j] == x.ids[k];
+                }
+                need(listed, "global used but not in the entry interface")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn offsets(m: &Mod, st: u32) -> Result<Vec<u32>, String> {
+    let s = type_of(m, st)?;
+    let mut out: Vec<u32> = Vec::new();
+    for k in 0..s.ids.len() {
+        match decoration(m, st, k as u32, 35) {
+            Some(o) => out.push(o),
+            None => return err("member without Offset"),
+        }
+    }
+    Ok(out)
+}
+
+/// An input or output is a built-in, or has a location of its own.
+fn io(m: &Mod, x: &Inst, model: u32, list: &mut Vec<u32>) -> Result<(), String> {
+    let pointee = type_of(m, x.ty)?.ids[0];
+    let t = type_of(m, pointee)?;
+    if let Some(b) = decoration(m, x.res, u32::MAX, 11) {
+        return builtin(m, b, x.lits[0], pointee, model);
+    }
+    if t.op == 30 {
+        need(decoration(m, pointee, u32::MAX, 2).is_some(), "built-in struct without Block")?;
+        for k in 0..t.ids.len() {
+            match decoration(m, pointee, k as u32, 11) {
+                Some(b) => builtin(m, b, x.lits[0], t.ids[k], model)?,
+                None => return err("block member is not a built-in"),
+            }
+        }
+        return Ok(());
+    }
+    let loc = match decoration(m, x.res, u32::MAX, 30) {
+        Some(l) => l,
+        None => return err("input or output without Location or BuiltIn"),
+    };
+    let (class, _, _) = numeric(m, pointee)?;
+    need(class >= 2, "input or output must be numeric")?;
+    let flat = decoration(m, x.res, u32::MAX, 14).is_some();
+    need(!(model == 4 && x.lits[0] == 1 && is_int(class)) || flat, "int fragment input without Flat")?;
+    need(!list.contains(&loc), "location used twice")?;
+    list.push(loc);
+    Ok(())
+}
+
+fn sort(v: &mut Vec<u32>) {
+    for i in 1..v.len() {
+        let mut j = i;
+        while j > 0 && v[j - 1] > v[j] {
+            let t = v[j];
+            v[j] = v[j - 1];
+            v[j - 1] = t;
+            j -= 1;
+        }
+    }
+}
+
+/// Adds a binding in its sorted place; refuses one that is taken.
+fn bind(list: &mut Vec<(u32, u32, bool)>, set: u32, binding: u32, sampler: bool) -> Result<(), String> {
+    let mut at = 0usize;
+    while at < list.len() && (list[at].0 < set || (list[at].0 == set && list[at].1 < binding)) {
+        at += 1;
+    }
+    need(!(at < list.len() && list[at].0 == set && list[at].1 == binding), "binding used twice")?;
+    list.insert(at, (set, binding, sampler));
+    Ok(())
+}
+
+fn collect(m: &Mod, model: u32) -> Result<Info, String> {
+    let mut info = Info {
+        entry_model: model,
+        bindings: Vec::new(),
+        push_offsets: Vec::new(),
+        ubo_offsets: Vec::new(),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+    };
+    let mut push = false;
+    let mut ubo = false;
+    for x in &m.insts {
+        if x.op != 59 || x.func != NONE {
+            continue;
+        }
+        let pointee = type_of(m, x.ty)?.ids[0];
+        match x.lits[0] {
+            0 | 2 => {
+                let set = decoration(m, x.res, u32::MAX, 34);
+                let binding = decoration(m, x.res, u32::MAX, 33);
+                let (Some(set), Some(binding)) = (set, binding) else {
+                    return err("resource without DescriptorSet and Binding");
+                };
+                bind(&mut info.bindings, set, binding, x.lits[0] == 0)?;
+                if x.lits[0] == 2 && !ubo {
+                    ubo = true;
+                    info.ubo_offsets = offsets(m, pointee)?;
+                }
+            }
+            9 => {
+                need(!push, "two push constant blocks")?;
+                push = true;
+                info.push_offsets = offsets(m, pointee)?;
+            }
+            1 => io(m, x, model, &mut info.inputs)?,
+            3 => io(m, x, model, &mut info.outputs)?,
+            _ => {}
+        }
+    }
+    sort(&mut info.inputs);
+    sort(&mut info.outputs);
+    Ok(info)
+}
