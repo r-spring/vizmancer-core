@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+
+// materials/textures/samplers/cameras through gltf::load. Exit 0 = pass, else case number.
+use gltf::err::{RANGE, SCHEMA};
+use gltf::{Alpha, Proj, TexRef};
+
+fn rejects(json: &[u8], code: i32) -> bool {
+    let ext: Vec<Vec<u8>> = Vec::new();
+    match gltf::load(json, &ext) { Ok(_) => false, Err(f) => f.code == code }
+}
+
+fn refers(t: &Option<TexRef>, tex: usize, set: u32) -> bool {
+    match t { Some(r) => r.tex == tex && r.set == set, None => false }
+}
+
+fn main() -> u8 {
+    let ext: Vec<Vec<u8>> = Vec::new();
+    let g = match gltf::load(br#"{"asset":{"version":"2.0"},"images":[{"uri":"data:image/png;base64,iVBORw0KGgo="}],"samplers":[{},{"magFilter":9728,"minFilter":9987,"wrapS":33071,"wrapT":33648}],
+"textures":[{},{"source":0,"sampler":1}],
+"materials":[{},{"name":"m","pbrMetallicRoughness":{"baseColorFactor":[0.5,0.25,0,1],"metallicFactor":0,"roughnessFactor":0.5,
+"baseColorTexture":{"index":1,"texCoord":1},"metallicRoughnessTexture":{"index":0}},
+"normalTexture":{"index":0,"scale":2},"occlusionTexture":{"index":1,"strength":0.25},
+"emissiveFactor":[1,0.5,0],"emissiveTexture":{"index":1},"alphaMode":"MASK","alphaCutoff":1.5,"doubleSided":true},
+{"alphaMode":"BLEND"}],
+"cameras":[{"name":"p","type":"perspective","perspective":{"yfov":0.5,"znear":0.25}},
+{"type":"perspective","perspective":{"yfov":1,"znear":1,"zfar":8,"aspectRatio":2}},
+{"type":"orthographic","orthographic":{"xmag":2,"ymag":-4,"znear":0,"zfar":16}}]}"#, &ext) { Ok(g) => g, Err(_) => return 1 };
+
+    if g.samplers.len() != 2 { return 2; }
+    let s = &g.samplers[0];
+    if s.mag != 0 || s.min != 0 || s.wrap_s != 10497 || s.wrap_t != 10497 { return 3; }
+    let s = &g.samplers[1];
+    if s.mag != 9728 || s.min != 9987 || s.wrap_s != 33071 || s.wrap_t != 33648 { return 4; }
+
+    if g.textures.len() != 2 { return 5; }
+    if g.textures[0].image.is_some() || g.textures[0].sampler.is_some() { return 6; }
+    if g.textures[1].image != Some(0) || g.textures[1].sampler != Some(1) { return 7; }
+
+    if g.materials.len() != 3 { return 8; }
+    let m = &g.materials[0];
+    if m.name.len() != 0 || m.base != [1.0, 1.0, 1.0, 1.0] || m.metal != 1.0 || m.rough != 1.0 { return 9; }
+    if m.base_tex.is_some() || m.mr_tex.is_some() || m.normal_tex.is_some() || m.occ_tex.is_some() || m.emissive_tex.is_some() { return 10; }
+    if m.normal_scale != 1.0 || m.occ_strength != 1.0 || m.emissive != [0.0, 0.0, 0.0] { return 11; }
+    if m.cutoff != 0.5 || m.double_sided { return 12; }
+    match m.alpha { Alpha::Opaque => {} _ => return 13 }
+
+    let m = &g.materials[1];
+    if m.name.as_str() != "m" || m.base != [0.5, 0.25, 0.0, 1.0] || m.metal != 0.0 || m.rough != 0.5 { return 14; }
+    if !refers(&m.base_tex, 1, 1) || !refers(&m.mr_tex, 0, 0) { return 15; }
+    if !refers(&m.normal_tex, 0, 0) || m.normal_scale != 2.0 { return 16; }
+    if !refers(&m.occ_tex, 1, 0) || m.occ_strength != 0.25 { return 17; }
+    if !refers(&m.emissive_tex, 1, 0) || m.emissive != [1.0, 0.5, 0.0] { return 18; }
+    if m.cutoff != 1.5 || !m.double_sided { return 19; }
+    match m.alpha { Alpha::Mask => {} _ => return 20 }
+    match g.materials[2].alpha { Alpha::Blend => {} _ => return 21 }
+
+    if g.cameras.len() != 3 { return 22; }
+    if g.cameras[0].name.as_str() != "p" { return 23; }
+    match g.cameras[0].proj {
+        Proj::Persp { yfov, aspect, znear, zfar } => if yfov != 0.5 || aspect != 0.0 || znear != 0.25 || zfar != 0.0 { return 24; },
+        _ => return 25,
+    }
+    match g.cameras[1].proj {
+        Proj::Persp { yfov, aspect, znear, zfar } => if yfov != 1.0 || aspect != 2.0 || znear != 1.0 || zfar != 8.0 { return 26; },
+        _ => return 27,
+    }
+    match g.cameras[2].proj {
+        Proj::Ortho { xmag, ymag, znear, zfar } => if xmag != 2.0 || ymag != -4.0 || znear != 0.0 || zfar != 16.0 { return 28; },
+        _ => return 29,
+    }
+
+    if !rejects(br#"{"asset":{"version":"2.0"},"textures":[{}],"materials":[1]}"#, SCHEMA) { return 40; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"textures":[{}],"materials":[{"pbrMetallicRoughness":[]}]}"#, SCHEMA) { return 41; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"textures":[{}],"materials":[{"pbrMetallicRoughness":{"baseColorFactor":[1,1,1]}}]}"#, SCHEMA) { return 42; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"textures":[{}],"materials":[{"pbrMetallicRoughness":{"baseColorFactor":[1,1,1,2]}}]}"#, RANGE) { return 43; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"textures":[{}],"materials":[{"pbrMetallicRoughness":{"metallicFactor":-1}}]}"#, RANGE) { return 44; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"textures":[{}],"materials":[{"pbrMetallicRoughness":{"roughnessFactor":"1"}}]}"#, SCHEMA) { return 45; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"textures":[{}],"materials":[{"pbrMetallicRoughness":{"roughnessFactor":1e300}}]}"#, SCHEMA) { return 46; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"textures":[{}],"materials":[{"emissiveFactor":[0,0,1.5]}]}"#, RANGE) { return 47; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"textures":[{}],"materials":[{"normalTexture":{}}]}"#, SCHEMA) { return 48; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"textures":[{}],"materials":[{"emissiveTexture":{"index":1}}]}"#, RANGE) { return 49; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"textures":[{}],"materials":[{"emissiveTexture":{"index":-1}}]}"#, SCHEMA) { return 50; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"textures":[{}],"materials":[{"emissiveTexture":{"index":0,"texCoord":4294967296}}]}"#, RANGE) { return 51; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"textures":[{}],"materials":[{"occlusionTexture":{"index":0,"strength":2}}]}"#, RANGE) { return 52; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"textures":[{}],"materials":[{"alphaMode":"mask"}]}"#, SCHEMA) { return 53; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"textures":[{}],"materials":[{"alphaMode":""}]}"#, SCHEMA) { return 54; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"textures":[{}],"materials":[{"alphaCutoff":-0.5}]}"#, RANGE) { return 55; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"textures":[{}],"materials":[{"doubleSided":1}]}"#, SCHEMA) { return 56; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"materials":{}}"#, SCHEMA) { return 57; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"textures":[{"source":0}]}"#, RANGE) { return 58; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"textures":[{"sampler":0}]}"#, RANGE) { return 59; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"textures":[[]]}"#, SCHEMA) { return 60; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"samplers":[{"magFilter":9984}]}"#, SCHEMA) { return 61; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"samplers":[{"minFilter":0}]}"#, SCHEMA) { return 62; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"samplers":[{"wrapS":9728}]}"#, SCHEMA) { return 63; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"samplers":[{"wrapT":"10497"}]}"#, SCHEMA) { return 64; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"cameras":[{}]}"#, SCHEMA) { return 65; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"cameras":[{"type":"fisheye"}]}"#, SCHEMA) { return 66; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"cameras":[{"type":"perspective"}]}"#, SCHEMA) { return 67; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"cameras":[{"type":"orthographic","perspective":{"yfov":1,"znear":1}}]}"#, SCHEMA) { return 68; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"cameras":[{"type":"perspective","perspective":{"znear":1}}]}"#, SCHEMA) { return 69; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"cameras":[{"type":"perspective","perspective":{"yfov":0,"znear":1}}]}"#, RANGE) { return 70; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"cameras":[{"type":"perspective","perspective":{"yfov":1,"znear":0}}]}"#, RANGE) { return 71; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"cameras":[{"type":"perspective","perspective":{"yfov":1,"znear":1,"aspectRatio":0}}]}"#, RANGE) { return 72; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"cameras":[{"type":"perspective","perspective":{"yfov":1,"znear":1,"zfar":1}}]}"#, RANGE) { return 73; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"cameras":[{"type":"perspective","perspective":{"yfov":1,"znear":1,"zfar":0}}]}"#, RANGE) { return 74; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"cameras":[{"type":"orthographic","orthographic":{"xmag":1,"ymag":1,"znear":0}}]}"#, SCHEMA) { return 75; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"cameras":[{"type":"orthographic","orthographic":{"xmag":0,"ymag":1,"znear":0,"zfar":1}}]}"#, RANGE) { return 76; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"cameras":[{"type":"orthographic","orthographic":{"xmag":1,"ymag":0,"znear":0,"zfar":1}}]}"#, RANGE) { return 77; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"cameras":[{"type":"orthographic","orthographic":{"xmag":1,"ymag":1,"znear":-1,"zfar":1}}]}"#, RANGE) { return 78; }
+    if !rejects(br#"{"asset":{"version":"2.0"},"cameras":[{"type":"orthographic","orthographic":{"xmag":1,"ymag":1,"znear":1,"zfar":1}}]}"#, RANGE) { return 79; }
+    0
+}

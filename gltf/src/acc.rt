@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+
+use crate::err::{fail, Fail, LIMIT, RANGE, SCHEMA};
+
+pub enum Shape { Scalar, Vec2, Vec3, Vec4, Mat2, Mat3, Mat4 }
+pub struct View { pub buf: usize, pub off: usize, pub len: usize, pub stride: usize } // stride 0 = tight
+pub struct Sparse { pub count: usize, pub idx_view: usize, pub idx_off: usize, pub idx_ctype: u32, pub val_view: usize, pub val_off: usize }
+pub struct Acc {
+    pub view: Option<usize>, pub off: usize, pub ctype: u32, pub normalized: bool,
+    pub count: usize, pub shape: Shape, pub sparse: Option<Sparse>,
+}
+pub struct Bin { pub bufs: Vec<Vec<u8>>, pub views: Vec<View>, pub accs: Vec<Acc> }
+
+pub const MAX_COUNT: usize = 1 << 24; // per accessor
+
+#[total]
+pub fn ncomp(s: &Shape) -> usize
+    ensures bounds { 1 ≤ result × result ≤ 16 }
+{ match s { Shape::Scalar => 1, Shape::Vec2 => 2, Shape::Vec3 => 3, Shape::Vec4 => 4, Shape::Mat2 => 4, Shape::Mat3 => 9, Shape::Mat4 => 16 } }
+
+/// Component byte size.
+#[never_panics]
+fn csize(ctype: u32) -> Option<usize> {
+    match ctype {
+        5120 | 5121 => Some(1),
+        5122 | 5123 => Some(2),
+        5125 | 5126 => Some(4),
+        _ => None,
+    }
+}
+
+/// (columns, rows); vectors are one column.
+#[never_panics]
+fn layout(s: &Shape) -> (usize, usize) {
+    match s { Shape::Scalar => (1, 1), Shape::Vec2 => (1, 2), Shape::Vec3 => (1, 3), Shape::Vec4 => (1, 4), Shape::Mat2 => (2, 2), Shape::Mat3 => (3, 3), Shape::Mat4 => (4, 4) }
+}
+
+/// Bytes of `count` elements from `off` in `view`, checked against view and buffer; also the stride.
+/// `packed`: the view must not define byteStride.
+#[never_panics]
+fn region<'a>(bin: &'a Bin, view: usize, off: usize, count: usize, esize: usize, packed: bool) -> Result<(&'a [u8], usize), Fail> {
+    if view >= bin.views.len() {
+        return Err(fail(RANGE, "accessor: view index"));
+    }
+    let v = &bin.views[view];
+    if packed && v.stride != 0 {
+        return Err(fail(SCHEMA, "sparse: view has byteStride"));
+    }
+    let stride = if v.stride == 0 { esize } else { v.stride };
+    if stride == 0 || stride < esize {
+        return Err(fail(RANGE, "accessor: stride"));
+    }
+    if v.buf >= bin.bufs.len() {
+        return Err(fail(RANGE, "view: buffer index"));
+    }
+    let buf = &bin.bufs[v.buf];
+    if v.off > buf.len() || v.len > buf.len() - v.off {
+        return Err(fail(RANGE, "view: exceeds buffer"));
+    }
+    if off > v.len {
+        return Err(fail(RANGE, "accessor: offset"));
+    }
+    if count > 0 {
+        let avail = v.len - off;
+        if avail < esize || count - 1 > (avail - esize) / stride {
+            return Err(fail(RANGE, "accessor: exceeds view"));
+        }
+    }
+    let start = v.off + off;
+    let end = v.off + v.len;
+    Ok((&buf[start..end], stride))
+}
+
+/// Little-endian component at p, zero-extended; size 1, 2 or 4.
+#[never_panics]
+fn component(d: &[u8], p: usize, size: usize) -> Option<u32> {
+    if p >= d.len() {
+        return None;
+    }
+    if size == 1 {
+        Some(d[p] as u32)
+    } else if size == 2 {
+        if d.len() - p < 2 {
+            return None;
+        }
+        Some(u32::from_le_bytes([d[p], d[p + 1], 0, 0]))
+    } else {
+        if d.len() - p < 4 {
+            return None;
+        }
+        Some(u32::from_le_bytes([d[p], d[p + 1], d[p + 2], d[p + 3]]))
+    }
+}
+
+/// Appends the components of the element at `pos`.
+#[never_panics]
+fn element(d: &[u8], pos: usize, cols: usize, rows: usize, colstride: usize, size: usize, out: &mut Vec<u32>) -> Result<(), Fail> {
+    let mut c = 0;
+    while c < cols {
+        let mut r = 0;
+        while r < rows {
+            let rel = c.saturating_mul(colstride).saturating_add(r.saturating_mul(size));
+            match component(d, pos.saturating_add(rel), size) {
+                Some(x) => out.push(x),
+                None => return Err(fail(RANGE, "accessor: out of bounds")),
+            }
+            r += 1;
+        }
+        c += 1;
+    }
+    Ok(())
+}
+
+/// Raw component bits of all elements, sparse applied.
+#[never_panics]
+fn raw(bin: &Bin, a: &Acc) -> Result<Vec<u32>, Fail> {
+    let size = match csize(a.ctype) {
+        Some(n) => n,
+        None => return Err(fail(SCHEMA, "accessor: componentType")),
+    };
+    if a.count > MAX_COUNT {
+        return Err(fail(LIMIT, "accessor: count"));
+    }
+    let (cols, rows) = layout(&a.shape);
+    let column = rows.saturating_mul(size);
+    // matrix columns start on 4-byte boundaries
+    let colstride = if cols == 1 { column } else { column.saturating_add(3) / 4 * 4 };
+    let esize = cols.saturating_mul(colstride);
+
+    let dense: Option<(&[u8], usize)> = match a.view {
+        Some(v) => Some(region(bin, v, a.off, a.count, esize, false)?),
+        None => None,
+    };
+
+    let mut scount = 0;
+    let mut isz = 0;
+    let mut idx: &[u8] = &[];
+    let mut vals: &[u8] = &[];
+    match &a.sparse {
+        Some(sp) => {
+            if sp.count > a.count {
+                return Err(fail(RANGE, "sparse: count"));
+            }
+            if !(sp.idx_ctype == 5121 || sp.idx_ctype == 5123 || sp.idx_ctype == 5125) {
+                return Err(fail(SCHEMA, "sparse: index componentType"));
+            }
+            isz = match csize(sp.idx_ctype) {
+                Some(n) => n,
+                None => return Err(fail(SCHEMA, "sparse: index componentType")),
+            };
+            scount = sp.count;
+            idx = region(bin, sp.idx_view, sp.idx_off, scount, isz, true)?.0;
+            vals = region(bin, sp.val_view, sp.val_off, scount, esize, true)?.0;
+        }
+        None => {}
+    }
+
+    let n = ncomp(&a.shape);
+    let mut out = Vec::new();
+    let mut e = 0;
+    let mut pos: usize = 0;
+    let mut j: usize = 0; // next sparse entry
+    let mut ipos: usize = 0;
+    let mut vpos: usize = 0;
+    while e < a.count {
+        let mut hit = false;
+        if j < scount {
+            match component(idx, ipos, isz) {
+                Some(k) => hit = k as usize == e,
+                None => return Err(fail(RANGE, "sparse: indices")),
+            }
+        }
+        if hit {
+            element(vals, vpos, cols, rows, colstride, size, &mut out)?;
+            j = j.saturating_add(1);
+            ipos = ipos.saturating_add(isz);
+            vpos = vpos.saturating_add(esize);
+        } else {
+            match dense {
+                Some((d, _)) => element(d, pos, cols, rows, colstride, size, &mut out)?,
+                None => {
+                    let mut k = 0;
+                    while k < n {
+                        out.push(0);
+                        k += 1;
+                    }
+                }
+            }
+        }
+        match dense {
+            Some((_, stride)) => pos = pos.saturating_add(stride),
+            None => {}
+        }
+        e += 1;
+    }
+    // unsorted, repeated or >= count indices never all match
+    if j != scount {
+        return Err(fail(RANGE, "sparse: index order or range"));
+    }
+    Ok(out)
+}
+
+/// Spec "normalized integers"; None if non-finite.
+#[never_panics]
+fn to_f32(x: u32, ctype: u32, normalized: bool) -> Option<f32> {
+    if ctype == 5126 {
+        let f = f32::from_bits(x);
+        return if f.is_finite() { Some(f) } else { None };
+    }
+    let (c, max) = match ctype {
+        5120 => (x as u8 as i8 as f32, 127.0f32),
+        5121 => (x as f32, 255.0f32),
+        5122 => (x as u16 as i16 as f32, 32767.0f32),
+        5123 => (x as f32, 65535.0f32),
+        _ => (x as f32, 1.0f32),
+    };
+    if !normalized {
+        return Some(c);
+    }
+    let f = c / max;
+    Some(if f < -1.0 { -1.0 } else { f })
+}
+
+/// Accessor i as count*ncomp floats (matrix column padding removed, sparse applied).
+/// ctype 5126, or normalized int (spec conversion), else unnormalized int cast. Non-finite => Err.
+/// Checks every index/offset/stride against views/bufs.
+#[never_panics]
+pub fn read_f32(bin: &Bin, i: usize) -> Result<Vec<f32>, Fail> {
+    if i >= bin.accs.len() {
+        return Err(fail(RANGE, "accessor index"));
+    }
+    let a = &bin.accs[i];
+    if a.normalized && a.ctype == 5125 {
+        return Err(fail(SCHEMA, "accessor: normalized uint32"));
+    }
+    let bits = raw(bin, a)?;
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < bits.len() {
+        match to_f32(bits[k], a.ctype, a.normalized) {
+            Some(f) => out.push(f),
+            None => return Err(fail(SCHEMA, "accessor: non-finite")),
+        }
+        k += 1;
+    }
+    Ok(out)
+}
+
+/// As read_f32 for ctype 5121/5123/5125, not normalized; else Err.
+#[never_panics]
+pub fn read_u32(bin: &Bin, i: usize) -> Result<Vec<u32>, Fail> {
+    if i >= bin.accs.len() {
+        return Err(fail(RANGE, "accessor index"));
+    }
+    let a = &bin.accs[i];
+    if a.normalized || !(a.ctype == 5121 || a.ctype == 5123 || a.ctype == 5125) {
+        return Err(fail(SCHEMA, "accessor: not unsigned integer"));
+    }
+    raw(bin, a)
+}

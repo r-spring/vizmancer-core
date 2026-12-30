@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+// Only file that touches crate json.
+use crate::err::{fail, Fail, JSON};
+
+pub use json::Value as Val;
+
+pub fn parse(b: &[u8]) -> Result<Val, Fail> {
+    match json::parse(b) { Ok(v) => Ok(v), Err(e) => Err(fail(JSON, e.msg.as_str())) }
+}
+pub fn is_obj(v: &Val) -> bool { json::is_obj(v) }
+pub fn get<'a>(v: &'a Val, key: &str) -> Option<&'a Val> {
+    match json::find(v, key) { Ok(x) => x, Err(_) => None }
+}
+pub fn len(v: &Val) -> Option<usize> { // arrays only
+    if !json::is_arr(v) { return None; }
+    match json::len(v) { Ok(n) => Some(n), Err(_) => None }
+}
+pub fn at<'a>(v: &'a Val, i: usize) -> Option<&'a Val> {
+    match json::index(v, i) { Ok(x) => Some(x), Err(_) => None }
+}
+pub fn keys<'a>(v: &'a Val) -> Vec<&'a str> { // objects only, document order
+    match json::keys(v) { Ok(k) => k, Err(_) => Vec::new() }
+}
+pub fn num(v: &Val) -> Option<f64> {
+    match json::as_f64(v) { Ok(x) => Some(x), Err(_) => None }
+}
+pub fn uint(v: &Val) -> Option<u64> { // exact non-negative integer literal
+    match json::as_u64(v) { Ok(x) => Some(x), Err(_) => None }
+}
+pub fn text<'a>(v: &'a Val) -> Option<&'a str> {
+    match json::as_str(v) { Ok(s) => Some(s), Err(_) => None }
+}
+pub fn boolean(v: &Val) -> Option<bool> {
+    match json::as_bool(v) { Ok(b) => Some(b), Err(_) => None }
+}

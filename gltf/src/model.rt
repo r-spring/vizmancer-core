@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+
+// vec data flat: pos/nrm xyz, tan xyzw, uv xy, col rgba, weights/joints 4 per vertex, mat4 column-major.
+// empty Vec = attribute absent. All floats finite.
+pub struct Gltf {
+    pub scenes: Vec<Scene>, pub scene: Option<usize>, pub nodes: Vec<Node>, pub meshes: Vec<Mesh>,
+    pub materials: Vec<Material>, pub textures: Vec<Texture>, pub samplers: Vec<Sampler>, pub images: Vec<Image>,
+    pub cameras: Vec<Camera>, pub skins: Vec<Skin>, pub animations: Vec<Animation>,
+}
+pub struct Scene { pub name: String, pub nodes: Vec<usize> } // roots
+pub struct Node {
+    pub name: String, pub parent: Option<usize>, pub children: Vec<usize>,
+    pub mesh: Option<usize>, pub camera: Option<usize>, pub skin: Option<usize>,
+    pub t: [f32; 3], pub r: [f32; 4], pub s: [f32; 3], pub matrix: Option<[f32; 16]>, // r=xyzw
+    pub weights: Vec<f32>,
+}
+pub struct Mesh { pub name: String, pub prims: Vec<Prim>, pub weights: Vec<f32> }
+/// mode 0..=6 (4=triangles). idx always filled (0..verts if non-indexed), each < verts.
+pub struct Prim {
+    pub mode: u32, pub verts: usize, pub pos: Vec<f32>, pub nrm: Vec<f32>, pub tan: Vec<f32>,
+    pub uv0: Vec<f32>, pub uv1: Vec<f32>, pub col: Vec<f32>, // col: rgb input gets a=1
+    pub joints: Vec<u16>, pub weights: Vec<f32>,
+    pub idx: Vec<u32>, pub material: Option<usize>, pub targets: Vec<Target>,
+}
+pub struct Target { pub pos: Vec<f32>, pub nrm: Vec<f32>, pub tan: Vec<f32> } // deltas; tan xyz
+pub enum Alpha { Opaque, Mask, Blend }
+pub struct TexRef { pub tex: usize, pub set: u32 }
+pub struct Material {
+    pub name: String, pub base: [f32; 4], pub base_tex: Option<TexRef>,
+    pub metal: f32, pub rough: f32, pub mr_tex: Option<TexRef>,
+    pub normal_tex: Option<TexRef>, pub normal_scale: f32,
+    pub occ_tex: Option<TexRef>, pub occ_strength: f32,
+    pub emissive: [f32; 3], pub emissive_tex: Option<TexRef>,
+    pub alpha: Alpha, pub cutoff: f32, pub double_sided: bool,
+}
+pub struct Texture { pub image: Option<usize>, pub sampler: Option<usize> }
+pub struct Sampler { pub mag: u32, pub min: u32, pub wrap_s: u32, pub wrap_t: u32 } // GL enums; mag/min 0 = unset
+pub struct Image { pub name: String, pub mime: String, pub data: Vec<u8> } // encoded bytes; mime "" = unknown
+pub enum Proj {
+    Persp { yfov: f32, aspect: f32, znear: f32, zfar: f32 }, // aspect 0 = unset; zfar 0 = infinite
+    Ortho { xmag: f32, ymag: f32, znear: f32, zfar: f32 },
+}
+pub struct Camera { pub name: String, pub proj: Proj }
+pub struct Skin { pub name: String, pub joints: Vec<usize>, pub inverse_bind: Vec<f32>, pub skeleton: Option<usize> } // 16 per joint; identity if absent
+pub enum Path { Translation, Rotation, Scale, Weights }
+pub enum Interp { Linear, Step, CubicSpline }
+/// times strictly increasing; values.len = times.len * width * (3 if CubicSpline); width 3/4/3/morph count.
+pub struct Channel { pub node: usize, pub path: Path, pub interp: Interp, pub times: Vec<f32>, pub values: Vec<f32> }
+pub struct Animation { pub name: String, pub channels: Vec<Channel> }
