@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! display list: ops keep flattened device-space contours, painter's order
+#![dialect(Rust)]
+
+use crate::{Affine, Fail, Path, Poly, Stroke, fail, BAD_ARG, CLIP, TOO_LARGE};
+
+/// flattening error in device px
+pub const TOL: f32 = 0.1;
+pub const MAX_SIDE: u32 = 16384;
+pub const MAX_STOPS: usize = 64;
+pub const MAX_IMAGES: u32 = 4;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Rule {
+    NonZero,
+    EvenOdd,
+}
+
+/// W3C Compositing Level 1 formulas on premultiplied color; Add = S+D, alpha capped at 1
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Blend {
+    Over,
+    Add,
+    Multiply,
+    Screen,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Extend {
+    Pad,
+    Repeat,
+    Reflect,
+}
+
+/// rgba premultiplied
+#[derive(Clone, Copy, Debug)]
+pub struct Stop {
+    pub t: f32,
+    pub rgba: [f32; 4],
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Solid,
+    /// t=0 at a, t=1 at b
+    Linear { a: [f32; 2], b: [f32; 2] },
+    /// t = |p-c|/r
+    Radial { c: [f32; 2], r: f32 },
+    /// slot < MAX_IMAGES indexes the images given at draw time; paint space [0,w]x[0,h] = whole image, edges clamp
+    Image { slot: u32, w: f32, h: f32, smooth: bool },
+}
+
+#[derive(Clone, Debug)]
+pub struct Paint {
+    pub kind: Kind,
+    /// Solid color, or tint multiplied into gradient/image; premultiplied
+    pub rgba: [f32; 4],
+    pub stops: Vec<Stop>,
+    pub extend: Extend,
+    pub blend: Blend,
+    /// paint space -> path space; the op's transform applies after it
+    pub map: Affine,
+}
+
+/// straight-alpha linear color -> premultiplied
+pub fn premul(c: [f32; 4]) -> [f32; 4] {
+    [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]]
+}
+
+impl Paint {
+    /// straight-alpha linear color in, for all constructors
+    pub fn solid(c: [f32; 4]) -> Paint {
+        Paint {
+            kind: Kind::Solid,
+            rgba: premul(c),
+            stops: Vec::new(),
+            extend: Extend::Pad,
+            blend: Blend::Over,
+            map: Affine::identity(),
+        }
+    }
+    pub fn linear(a: [f32; 2], b: [f32; 2], stops: &[(f32, [f32; 4])]) -> Paint {
+        Paint::gradient(Kind::Linear { a, b }, stops)
+    }
+    pub fn radial(c: [f32; 2], r: f32, stops: &[(f32, [f32; 4])]) -> Paint {
+        Paint::gradient(Kind::Radial { c, r }, stops)
+    }
+    fn gradient(kind: Kind, stops: &[(f32, [f32; 4])]) -> Paint {
+        let mut p = Paint::solid([1.0, 1.0, 1.0, 1.0]);
+        p.kind = kind;
+        for s in stops {
+            p.stops.push(Stop { t: s.0, rgba: premul(s.1) });
+        }
+        p
+    }
+    pub fn image(slot: u32, w: f32, h: f32) -> Paint {
+        let mut p = Paint::solid([1.0, 1.0, 1.0, 1.0]);
+        p.kind = Kind::Image { slot, w, h, smooth: true };
+        p
+    }
+}
+
+pub struct Op {
+    pub polys: Vec<Poly>,
+    pub rule: Rule,
+    /// index into Scene.clips + 1; 0 = none
+    pub clip: u32,
+    pub paint: Paint,
+    /// device -> paint space
+    pub inv: Affine,
+}
+
+pub struct Clip {
+    pub polys: Vec<Poly>,
+    pub rule: Rule,
+    /// enclosing clip, index + 1; 0 = none; always < own index + 1
+    pub parent: u32,
+}
+
+pub struct Scene {
+    pub w: u32,
+    pub h: u32,
+    /// premultiplied backdrop used when no bg texture is given
+    pub clear: [f32; 4],
+    pub ops: Vec<Op>,
+    pub clips: Vec<Clip>,
+    /// current clip, index + 1
+    pub top: u32,
+}
+
+impl Scene {
+    /// transparent; Err(BAD_ARG) unless 1..=MAX_SIDE each
+    pub fn new(w: u32, h: u32) -> Result<Scene, Fail> {
+        if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
+            return fail(BAD_ARG, "scene size out of range");
+        }
+        Ok(Scene { w, h, clear: [0.0; 4], ops: Vec::new(), clips: Vec::new(), top: 0 })
+    }
+
+    /// open contours are closed for filling. singular m -> no-op Ok. Err leaves the scene unchanged
+    pub fn fill(&mut self, path: &Path, m: &Affine, rule: Rule, paint: &Paint) -> Result<(), Fail> {
+        let polys = path.flatten(m, TOL)?;
+        self.add(polys, m, rule, paint)
+    }
+
+    /// width, dashes and joins are in path space, so a skewed m skews the stroke
+    pub fn stroke(&mut self, path: &Path, m: &Affine, s: &Stroke, paint: &Paint) -> Result<(), Fail> {
+        let g = m.growth();
+        if !(g > 0.0) || !g.is_finite() {
+            return if m.finite() { Ok(()) } else { fail(BAD_ARG, "transform is not finite") };
+        }
+        let tol = TOL * 0.5 / g;
+        let lines = path.flatten(&Affine::identity(), tol)?;
+        let mut polys = crate::stroke::outline(&lines, s, tol)?;
+        for p in polys.iter_mut() {
+            for q in p.pts.iter_mut() {
+                *q = m.apply(*q);
+                if !(q[0].abs() <= 1.0e6 && q[1].abs() <= 1.0e6) {
+                    return fail(BAD_ARG, "stroke coordinate out of range");
+                }
+            }
+        }
+        self.add(polys, m, Rule::NonZero, paint)
+    }
+
+    /// intersects with the current clip until the matching pop
+    pub fn push_clip(&mut self, path: &Path, m: &Affine, rule: Rule) -> Result<(), Fail> {
+        let polys = path.flatten(m, TOL)?;
+        if self.clips.len() >= 65535 {
+            return fail(TOO_LARGE, "too many clips");
+        }
+        self.clips.push(Clip { polys, rule, parent: self.top });
+        self.top = self.clips.len() as u32;
+        Ok(())
+    }
+
+    pub fn pop_clip(&mut self) -> Result<(), Fail> {
+        if self.top == 0 {
+            return fail(CLIP, "pop_clip without push_clip");
+        }
+        self.top = self.clips[(self.top - 1) as usize].parent;
+        Ok(())
+    }
+
+    fn add(&mut self, polys: Vec<Poly>, m: &Affine, rule: Rule, paint: &Paint) -> Result<(), Fail> {
+        check_paint(paint)?;
+        let inv = match paint.map.then(m).invert() {
+            Some(i) => i,
+            None => return Ok(()),
+        };
+        self.ops.push(Op { polys, rule, clip: self.top, paint: paint.clone(), inv });
+        Ok(())
+    }
+}
+
+fn finite4(c: &[f32; 4]) -> bool {
+    c[0].is_finite() && c[1].is_finite() && c[2].is_finite() && c[3].is_finite()
+}
+
+fn check_paint(p: &Paint) -> Result<(), Fail> {
+    if !finite4(&p.rgba) || !p.map.finite() {
+        return fail(BAD_ARG, "paint is not finite");
+    }
+    let gradient = match p.kind {
+        Kind::Solid => false,
+        Kind::Linear { a, b } => {
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let d = dx * dx + dy * dy;
+            if !(d > 0.0) || !d.is_finite() {
+                return fail(BAD_ARG, "linear gradient needs two distinct points");
+            }
+            true
+        }
+        Kind::Radial { c, r } => {
+            if !(r > 0.0) || !r.is_finite() || !c[0].is_finite() || !c[1].is_finite() {
+                return fail(BAD_ARG, "radial gradient needs a positive radius");
+            }
+            true
+        }
+        Kind::Image { slot, w, h, smooth: _ } => {
+            if slot >= MAX_IMAGES || !(w > 0.0) || !(h > 0.0) || !w.is_finite() || !h.is_finite() {
+                return fail(BAD_ARG, "bad image paint");
+            }
+            false
+        }
+    };
+    if !gradient {
+        return Ok(());
+    }
+    if p.stops.is_empty() || p.stops.len() > MAX_STOPS {
+        return fail(BAD_ARG, "gradient needs 1..=64 stops");
+    }
+    let mut last = f32::NEG_INFINITY;
+    for s in &p.stops {
+        if !s.t.is_finite() || s.t < last || !finite4(&s.rgba) {
+            return fail(BAD_ARG, "gradient stops must be finite and ascending");
+        }
+        last = s.t;
+    }
+    Ok(())
+}

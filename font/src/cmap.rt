@@ -1,0 +1,202 @@
+//! cmap table -> glyph id
+#![dialect(Rust)]
+
+use crate::read::{u16at, u32at, u8at};
+
+/// `t` = whole cmap table. unicode code point -> glyph id; 0 if unmapped or malformed.
+#[never_panics]
+pub fn lookup(t: &[u8], c: u32) -> u16 {
+    let n = match u16at(t, 2) {
+        Some(n) => n,
+        None => return 0,
+    };
+    // pick best subtable; first wins on ties
+    let mut best: u8 = 0;
+    let mut best_at: usize = 0;
+    let mut i: u16 = 0;
+    while i < n {
+        let rec = (i as usize).wrapping_mul(8).wrapping_add(4);
+        let (p, e, off) = match record(t, rec) {
+            Some(r) => r,
+            None => return 0,
+        };
+        if let Some(f) = u16at(t, off) {
+            let r = rank(p, e, f);
+            if r > best {
+                best = r;
+                best_at = off;
+            }
+        }
+        i = i.wrapping_add(1);
+    }
+    if best == 0 {
+        return 0;
+    }
+    let sub = match t.get(best_at..) {
+        Some(s) => s,
+        None => return 0,
+    };
+    // Mac Roman: only the ASCII half agrees with unicode
+    if best == RANK_MAC && c >= 0x80 {
+        return 0;
+    }
+    let g = subtable(sub, c);
+    // symbol fonts map at F0xx
+    if g == 0 && best == RANK_SYMBOL && c <= 0xFF {
+        return subtable(sub, c | 0xF000);
+    }
+    g
+}
+
+const RANK_MAC: u8 = 1;
+const RANK_SYMBOL: u8 = 4;
+
+/// (platformID, encodingID, offset)
+#[never_panics]
+fn record(t: &[u8], at: usize) -> Option<(u16, u16, usize)> {
+    let p = u16at(t, at)?;
+    let e = u16at(t, at.wrapping_add(2))?;
+    let off = u32at(t, at.wrapping_add(4))?;
+    Some((p, e, off as usize))
+}
+
+/// 0 = unusable
+#[never_panics]
+fn rank(p: u16, e: u16, format: u16) -> u8 {
+    let unicode = p == 0 || (p == 3 && (e == 1 || e == 10));
+    let symbol = p == 3 && e == 0;
+    let mac = p == 1 && e == 0;
+    if unicode && format == 12 {
+        6
+    } else if unicode && format == 4 {
+        5
+    } else if symbol && format == 4 {
+        RANK_SYMBOL
+    } else if unicode && format == 6 {
+        3
+    } else if unicode && format == 0 {
+        2
+    } else if mac && (format == 0 || format == 6) {
+        RANK_MAC
+    } else {
+        0
+    }
+}
+
+#[never_panics]
+fn subtable(s: &[u8], c: u32) -> u16 {
+    let g = match u16at(s, 0) {
+        Some(0) => format0(s, c),
+        Some(4) => format4(s, c),
+        Some(6) => format6(s, c),
+        Some(12) => format12(s, c),
+        _ => None,
+    };
+    match g {
+        Some(g) => g,
+        None => 0,
+    }
+}
+
+#[never_panics]
+fn format0(s: &[u8], c: u32) -> Option<u16> {
+    if c > 0xFF {
+        return None;
+    }
+    let g = u8at(s, (c as usize).wrapping_add(6))?;
+    Some(g as u16)
+}
+
+#[never_panics]
+fn format4(s: &[u8], c: u32) -> Option<u16> {
+    if c > 0xFFFF {
+        return None;
+    }
+    let c = c as u16;
+    let seg_x2 = u16at(s, 6)? as usize;
+    let count = seg_x2 >> 1;
+    let ends: usize = 14;
+    let starts = seg_x2.wrapping_add(16);
+    let deltas = starts.wrapping_add(seg_x2);
+    let ranges = deltas.wrapping_add(seg_x2);
+    // first segment with end >= c
+    let mut lo: usize = 0;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo.wrapping_add(hi.wrapping_sub(lo) >> 1);
+        let end = u16at(s, ends.wrapping_add(mid.wrapping_mul(2)))?;
+        if end < c {
+            lo = mid.wrapping_add(1);
+        } else {
+            hi = mid;
+        }
+    }
+    if lo >= count {
+        return None;
+    }
+    let k = lo.wrapping_mul(2);
+    let start = u16at(s, starts.wrapping_add(k))?;
+    if c < start {
+        return None;
+    }
+    let delta = u16at(s, deltas.wrapping_add(k))?;
+    let range_at = ranges.wrapping_add(k);
+    let range = u16at(s, range_at)?;
+    if range == 0 {
+        return Some(c.wrapping_add(delta));
+    }
+    // offset is relative to the idRangeOffset entry itself
+    let into = (c.wrapping_sub(start) as usize).wrapping_mul(2);
+    let g = u16at(s, range_at.wrapping_add(range as usize).wrapping_add(into))?;
+    if g == 0 {
+        None
+    } else {
+        Some(g.wrapping_add(delta))
+    }
+}
+
+#[never_panics]
+fn format6(s: &[u8], c: u32) -> Option<u16> {
+    let first = u16at(s, 6)? as u32;
+    let count = u16at(s, 8)? as u32;
+    if c < first {
+        return None;
+    }
+    let i = c.wrapping_sub(first);
+    if i >= count {
+        return None;
+    }
+    u16at(s, (i as usize).wrapping_mul(2).wrapping_add(10))
+}
+
+#[never_panics]
+fn format12(s: &[u8], c: u32) -> Option<u16> {
+    // first group with end >= c; at most 32 halvings
+    let mut lo: u32 = 0;
+    let mut hi = u32at(s, 12)?;
+    while lo < hi {
+        let mid = lo.wrapping_add(hi.wrapping_sub(lo) >> 1);
+        let at = (mid as usize).wrapping_mul(12).wrapping_add(16);
+        let end = u32at(s, at.wrapping_add(4))?;
+        if end < c {
+            lo = mid.wrapping_add(1);
+        } else {
+            hi = mid;
+        }
+    }
+    if lo >= u32at(s, 12)? {
+        return None;
+    }
+    let at = (lo as usize).wrapping_mul(12).wrapping_add(16);
+    let start = u32at(s, at)?;
+    if c < start {
+        return None;
+    }
+    let first = u32at(s, at.wrapping_add(8))?;
+    let g = first.checked_add(c.wrapping_sub(start))?;
+    if g > 0xFFFF {
+        None
+    } else {
+        Some(g as u16)
+    }
+}

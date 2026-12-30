@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Test corpus for the shade front end (shade/LANG.md): valid programs, and invalid
+//! programs with the 1-based line and byte column of the offending token.
+
+/// Valid programs as (name, source).
+pub fn good() -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = Vec::new();
+    good_0(&mut v);
+    good_1(&mut v);
+    good_2(&mut v);
+    good_3(&mut v);
+    good_4(&mut v);
+    v
+}
+
+/// Valid programs, part 0.
+fn good_0(v: &mut Vec<(String, String)>) {
+    v.push((String::from("min_zero_inputs"), String::from("out {\n  f4(0.0, 0.0, 0.0, 1.0)\n}")));
+    v.push((String::from("one_input"), String::from("input src\nout { src(uv) }")));
+    v.push((String::from("sixteen_inputs"), String::from("input a0; input a1; input a2; input a3; input a4; input a5; input a6; input a7; input a8; input a9; input a10; input a11; input a12; input a13; input a14; input a15\nout { a0(uv) + a15(uv) }")));
+    v.push((String::from("texel_size"), String::from("input src\nout {\n  let s = size(src)\n  let t = texel(src, 0, 0)\n  f4(s.x, s.y, 0.0, 1.0) * t\n}")));
+    v.push((String::from("params_kinds"), String::from("param gain: f1 = 1 in 0..4\nparam tint: f3 = (1, 0.5, 0.25)\nparam reps: i1 = 3 in 0..8\nparam on: b1\nparam flip: b1 = true\nout {\n  let k = f1(reps) * gain\n  let m = if on or flip { 1.0 } else { 0.5 }\n  f4(tint * k * m, 1.0)\n}")));
+    v.push((String::from("param_default_range"), String::from("param neg: f1 = -2\nparam big: f2 = (3, 0.5)\nout { f4(neg, big.x, big.y, 1.0) }")));
+    v.push((String::from("param_splat_range"), String::from("param w: f3 = 0.25 in 0..1\nout { f4(w, 1.0) }")));
+    v.push((String::from("param_neg_range"), String::from("param e: f3 = 0.5 in -1..1\nparam q: f2 = (-1, 1) in -1..1\nout { f4(e, q.x) }")));
+    v.push((String::from("fn_ring"), String::from("fn ring(p: f2, r: f1) -> f1 {\n  smoothstep(0.0, 0.02, abs(len(p) - r))\n}\nout { f4(ring(uv, 0.5), 0.0, 0.0, 1.0) }")));
+    v.push((String::from("fn_early_return"), String::from("fn pick(a: f1, b: f1) -> f1 {\n  if a < b {\n    return b\n  }\n  a\n}\nout { f4(pick(0.2, 0.7), 0.0, 0.0, 1.0) }")));
+}
+
+/// Valid programs, part 1.
+fn good_1(v: &mut Vec<(String, String)>) {
+    v.push((String::from("fn_nested_calls"), String::from("fn sq(x: f1) -> f1 { x * x }\nfn len2(p: f2) -> f1 { sq(p.x) + sq(p.y) }\nout { f4(sqrt(len2(uv)), 0.0, 0.0, 1.0) }")));
+    v.push((String::from("fn_else_if_return"), String::from("fn clampi(x: f1) -> f1 {\n  if x < 0.0 {\n    return 0.0\n  } else if x > 1.0 {\n    return 1.0\n  } else {\n    x\n  }\n}\nout { f4(clampi(uv.x), 0.0, 0.0, 1.0) }")));
+    v.push((String::from("fn_let_if_return"), String::from("fn safe_div(a: f1, b: f1) -> f1 {\n  let z = if b == 0.0 { return 0.0 } else { a / b }\n  z\n}\nout { f4(safe_div(uv.x, uv.y), 0.0, 0.0, 1.0) }")));
+    v.push((String::from("fn_vec_params"), String::from("fn tint(c: f3, k: f1) -> f3 { c * k }\nfn mix2(a: f4, b: f4) -> f4 {\n  f4(tint(a.rgb, 0.5), b.a)\n}\nout { mix2(f4(uv, 0.0, 1.0), f4(0.0, 0.0, 0.0, 1.0)) }")));
+    v.push((String::from("out_f3_alpha"), String::from("input src\nout { src(uv).rgb * 0.5 }")));
+    v.push((String::from("arith_matrix"), String::from("out {\n  let v3 = f3(1.0, 2.0, 3.0)\n  let v4 = f4(0.5, 0.5, 0.5, 0.5)\n  let a = v3 + v3 - v3 * v3 / v3\n  let b = v3 * 2.0 + 1.0 / v3 - 3.0 % v3\n  let c = v4 + 1.0 - v4 * 2.0 + v4 / 2.0 % v4\n  let i = 5 + 2 - 1 * 3 // 2 % 4\n  let f = 5 / 2 + 1.5 - 2 * 0.5\n  let g = 5 - 1.5 + 2 / 3 % 1.0\n  f4(a.x + b.x, c.y, f1(i) + f, g)\n}")));
+    v.push((String::from("int_float_mixed"), String::from("out {\n  let i = 3\n  let x = i + 0.5\n  let y = 0.5 * i\n  let z = uv * i\n  let w = i - 1.0 / 4\n  f4(x, y, z.x + w, 1.0)\n}")));
+    v.push((String::from("int_wrap"), String::from("out {\n  let a = 2147483647\n  let b = a + 1\n  let c = (-7) // 2 + 7 % -3\n  let d = b * 0 + c\n  f4(f1(d), 0.0, 0.0, 1.0)\n}")));
+    v.push((String::from("int_div_mod"), String::from("out {\n  let a = 7 // 2\n  let b = -7 // 2\n  let c = 7 % 3\n  let d = uv % 0.3\n  let e = 5 // 0\n  f4(d.x, d.y, f1(a + b + c + e), 1.0)\n}")));
+    v.push((String::from("cmp_matrix"), String::from("out {\n  let i = 2\n  let f = 0.5\n  let p = i < 3\n  let q = f >= i\n  let r = f != 0.5\n  let s = i <= 2 and f > 0.1\n  let t = not (f == 0.5) or i > 5\n  let u = p == s\n  let w = r != q\n  if t or u or w { f4(1.0, 0.0, 0.0, 1.0) } else { f4(0.0, 0.0, 0.0, 1.0) }\n}")));
+}
+
+/// Valid programs, part 2.
+fn good_2(v: &mut Vec<(String, String)>) {
+    v.push((String::from("bool_logic"), String::from("out {\n  let a = true\n  let b = false\n  let c = a and not b\n  let d = a or b and false\n  let e = a == b\n  let g = a != b or c\n  if c or d or e or g { f4(1.0, 0.0, 0.0, 1.0) } else { f4(0.0, 0.0, 0.0, 1.0) }\n}")));
+    v.push((String::from("conversions"), String::from("input src\nout {\n  let i = 3\n  let x = f1(i) + f1(true)\n  let k = i1(2.9) + i1(x)\n  let bb = b1(i) and b1(0.0)\n  let v = f4(f2(uv), f1(k), 1.0)\n  if bb { v } else { f4(src(uv).rgb, 1.0) }\n}")));
+    v.push((String::from("splat_ctors"), String::from("out {\n  let c = f3(0.5)\n  let d = f4(c, 1.0)\n  let e = f2(f1(1.0), 0.5)\n  f4(e, d.zw)\n}")));
+    v.push((String::from("swizzle_read"), String::from("input src\nout {\n  let c = src(uv)\n  let g = c.g\n  let a = c.a\n  let v = c.xyzw * 0.5\n  let r = f3(1.0, 2.0, 3.0).zyx\n  f4(uv.yx, c.g, r.x + a + v.w)\n}")));
+    v.push((String::from("swizzle_write"), String::from("out {\n  var v = uv\n  v.x = 0.5\n  v.yx = uv\n  v.y += 0.25\n  var c = f4(0.0, 0.0, 0.0, 1.0)\n  c.rgb = v.xyx\n  c.a *= 0.5\n  c.gb /= 2.0\n  c.r -= 0.1\n  c\n}")));
+    v.push((String::from("assign_ops"), String::from("out {\n  var acc = 0.0; var n = 0; var q = uv\n  acc += 1.0; acc -= 0.25; acc *= 2.0; acc /= 4.0\n  n += 2; n *= 3; n -= 1\n  q *= 2.0; q += uv\n  f4(q, acc + f1(n), 1.0)\n}")));
+    v.push((String::from("if_value_else_if"), String::from("input src\nout {\n  let t = time\n  let c = if t < 1.0 { 0.0 } else if t < 2.0 { 0.5 } else { 1.0 }\n  let k = if uv.x > 0.5 { 1 } else { 2.0 }\n  f4(c, f1(k), 0.0, 1.0) * src(uv)\n}")));
+    v.push((String::from("for_break_continue"), String::from("input src\nout {\n  var c = src(uv).rgb\n  for i in 0..4 {\n    if i == 2 { continue }\n    if i > 2 { break }\n    c += 0.1 * f3(f1(i), 0.0, 0.0)\n  }\n  f4(c, 1.0)\n}")));
+    v.push((String::from("while_loop"), String::from("out {\n  var x = 0.0\n  var n = 0\n  while n < 10 {\n    n += 1\n    if x > 0.5 { break }\n    x += 0.1\n  }\n  f4(x, f1(n), 0.0, 1.0)\n}")));
+    v.push((String::from("while_continue"), String::from("out {\n  var n = 0\n  var s = 0.0\n  while n < 6 {\n    n += 1\n    if n == 3 { continue }\n    s += f1(n)\n  }\n  f4(s, 0.0, 0.0, 1.0)\n}")));
+}
+
+/// Valid programs, part 3.
+fn good_3(v: &mut Vec<(String, String)>) {
+    v.push((String::from("for_fn_return_i1"), String::from("fn sumto(n: i1) -> i1 {\n  var s = 0\n  for i in 0..n {\n    s += i\n  }\n  s\n}\nout { f4(f1(sumto(5)), 0.0, 0.0, 1.0) }")));
+    v.push((String::from("shadow_local"), String::from("out {\n  let a = 1.0\n  var b = a\n  if true {\n    let a = 2.0\n    b += a\n  }\n  for a in 0..2 {\n    b += f1(a)\n  }\n  f4(a, b, 0.0, 1.0)\n}")));
+    v.push((String::from("shadow_global"), String::from("out {\n  var c = f4(0.0, 0.0, 0.0, 1.0)\n  if true {\n    let time = 0.5\n    c = f4(time, uv, 1.0)\n  }\n  c\n}")));
+    v.push((String::from("comments_semicolons"), String::from("# header comment\ninput src   # trailing comment\nparam k: f1 = 0.5 # gain\nfn half(x: f1) -> f1 { x * 0.5 }; fn twice(x: f1) -> f1 { x * 2.0 }\nout { let a = half(k); let b = twice(a); f4(b, a, k, 1.0) }")));
+    v.push((String::from("line_continuation"), String::from("out {\n  let a = 1.0 +\n    2.0 *\n    3.0\n  let b = f4(a,\n    0.0, 0.0, 1.0)\n  let ok = 1.0 < 2.0 and\n    true\n  if ok { b } else { b }\n}")));
+    v.push((String::from("else_same_line_semis"), String::from("param m: f1 = 0.5\nout {\n  var v = 0.0; var w = 1.0;\n  if m > 0.25 { v = 1.0 } else { v = 0.5 }\n  f4(v, w, 0.0, 1.0)\n}")));
+    v.push((String::from("unary_ops"), String::from("out {\n  let a = -uv.x\n  let b = -(2.0)\n  let c = - -1\n  let d = not not true\n  f4(a, b, f1(c), f1(d))\n}")));
+    v.push((String::from("if_value_in_arith"), String::from("out {\n  let k = 0.5\n  let v = (if k > 0.25 { 1.0 } else { 0.0 }) + k\n  f4(v, k, 0.0, 1.0)\n}")));
+    v.push((String::from("nested_for"), String::from("out {\n  var s = 0.0\n  for i in 0..3 {\n    for j in i..3 {\n      s += f1(i * j)\n    }\n  }\n  f4(s, 0.0, 0.0, 1.0)\n}")));
+    v.push((String::from("globals_all"), String::from("out {\n  let a = uv + res / 2.0\n  let b = f1(frame) * dt + pi * tau\n  let c = f4(a, b, 1.0)\n  c * 0.0 + f4(time, dt, pi, tau)\n}")));
+}
+
+/// Valid programs, part 4.
+fn good_4(v: &mut Vec<(String, String)>) {
+    v.push((String::from("builtins_g_to_g"), String::from("out {\n  let p = uv * 2.0 - 1.0\n  let a = sign(p) + abs(p) + floor(p) + ceil(p) + fract(p) + round(p) + trunc(p)\n  let b = sin(p) + cos(p) + tan(p) + asin(p * 0.5) + acos(p * 0.5) + atan(p)\n  let c = sinh(p) + cosh(p) + tanh(p) + exp(p) + log(p + 2.0) + exp2(p)\n  let d = log2(p + 2.0) + sqrt(p + 2.0) + invsqrt(p + 2.0) + radians(p) + degrees(p)\n  let e = dx(p) + dy(p) + sat(p)\n  f4(a + b, c + d + e)\n}")));
+    v.push((String::from("builtins_bc_and_i1"), String::from("out {\n  let p = uv\n  let a = min(p, 0.5) + max(p, 0.25) + atan2(p, 1.0) + pow(p, 2.0) + step(0.5, p)\n  let b = clamp(p, 0.0, 1.0) + mix(p, 1.0, 0.5) + smoothstep(0.0, 1.0, p)\n  let i = clamp(3, 0, 5) + min(2, 4) + max(1, 6) + abs(-3) + sign(-2)\n  f4(a, b + f1(i))\n}")));
+    v.push((String::from("builtins_vec"), String::from("out {\n  let p = uv - 0.5\n  let q = f3(p, 0.5)\n  let n = norm(q)\n  let c = cross(q, f3(0.0, 1.0, 0.0))\n  let d = dot(q, n) + dist(q, n) + len(q) + luma(f3(0.2, 0.3, 0.4))\n  let r = reflect(q, n)\n  let f = refract(q, n, 1.5)\n  let t = rot(p, 0.5)\n  f4(r.xy + t, d, c.x + f.z)\n}")));
+    v.push((String::from("flag_fn_bool"), String::from("fn flag() -> b1 { time > 0.5 }\nout {\n  if flag() and not (dt < 0.0) { f4(1.0, 0.0, 0.0, 1.0) } else { f4(0.0, 0.0, 0.0, 1.0) }\n}")));
+    v.push((String::from("multi_line_cond"), String::from("input src\nout {\n  let a = uv.x > 0.2 and\n    uv.y < 0.9 or\n    false\n  if a {\n    f4(1.0, 0.0, 0.0, 1.0)\n  } else {\n    src(uv)\n  }\n}")));
+}
+
+/// Invalid programs as (name, source, line, col) of the offending token.
+pub fn bad() -> Vec<(String, String, u32, u32)> {
+    let mut v: Vec<(String, String, u32, u32)> = Vec::new();
+    bad_0(&mut v);
+    bad_1(&mut v);
+    bad_2(&mut v);
+    bad_3(&mut v);
+    bad_4(&mut v);
+    bad_5(&mut v);
+    bad_6(&mut v);
+    bad_7(&mut v);
+    v
+}
+
+/// Invalid programs, part 0.
+fn bad_0(v: &mut Vec<(String, String, u32, u32)>) {
+    v.push((String::from("lex_nonascii_name"), String::from("input src\nout {\n  let é = 1.0\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 3, 7));
+    v.push((String::from("lex_leading_dot_float"), String::from("out {\n  let a = .5\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 11));
+    v.push((String::from("lex_int_above_i32"), String::from("out {\n  let a = 2147483648\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 11));
+    v.push((String::from("lex_float_not_finite"), String::from("out {\n  let a = 1e39\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 11));
+    v.push((String::from("lex_keyword_as_name"), String::from("out {\n  let while = 1.0\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 7));
+    v.push((String::from("top_no_out"), String::from("fn g(a: f1) -> f1 { a }"), 1, 24));
+    v.push((String::from("top_two_out"), String::from("out {\n  f4(0.0, 0.0, 0.0, 1.0)\n}\nout {\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 4, 1));
+    v.push((String::from("top_statement"), String::from("let a = 1.0\nout {\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 1, 1));
+    v.push((String::from("top_dup_input"), String::from("input src\ninput src\nout {\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 7));
+    v.push((String::from("top_builtin_redefined"), String::from("fn sin(x: f1) -> f1 { x }\nout {\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 1, 4));
+}
+
+/// Invalid programs, part 1.
+fn bad_1(v: &mut Vec<(String, String, u32, u32)>) {
+    v.push((String::from("top_global_redefined"), String::from("param time: f1\nout {\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 1, 7));
+    v.push((String::from("top_fn_used_before_def"), String::from("out {\n  f4(later(0.5), 0.0, 0.0, 1.0)\n}\nfn later(x: f1) -> f1 { x }"), 2, 6));
+    v.push((String::from("top_fn_recursion"), String::from("fn f(x: f1) -> f1 {\n  f(x)\n}\nout {\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 3));
+    v.push((String::from("top_input_as_value"), String::from("input src\nout {\n  let a = src\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 3, 11));
+    v.push((String::from("top_17_inputs"), String::from("input a0; input a1; input a2; input a3; input a4; input a5; input a6; input a7; input a8; input a9; input a10; input a11; input a12; input a13; input a14; input a15; input a16\nout {\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 1, 173));
+    v.push((String::from("param_def_out_of_range"), String::from("param g: f1 = 5 in 0..4\nout {\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 1, 7));
+    v.push((String::from("param_comp_out_of_range"), String::from("param g: f2 = (0.5, 9) in 0..4\nout {\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 1, 7));
+    v.push((String::from("param_tuple_arity"), String::from("param g: f2 = (1, 2, 3)\nout {\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 1, 7));
+    v.push((String::from("param_bool_with_range"), String::from("param g: b1 = true in 0..1\nout {\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 1, 7));
+    v.push((String::from("param_unknown_type"), String::from("param g: f5 = 1.0\nout {\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 1, 10));
+}
+
+/// Invalid programs, part 2.
+fn bad_2(v: &mut Vec<(String, String, u32, u32)>) {
+    v.push((String::from("param_def_not_const"), String::from("param g: f1 = h\nout {\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 1, 15));
+    v.push((String::from("param_assign"), String::from("param g: f1 = 1.0\nout {\n  g = 2.0\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 3, 3));
+    v.push((String::from("fn_dup_param"), String::from("fn f(a: f1, a: f1) -> f1 { a }\nout {\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 1, 13));
+    v.push((String::from("fn_17_params"), String::from("fn f(a0: f1, a1: f1, a2: f1, a3: f1, a4: f1, a5: f1, a6: f1, a7: f1, a8: f1, a9: f1, a10: f1, a11: f1, a12: f1, a13: f1, a14: f1, a15: f1, a16: f1) -> f1 { a0 }\nout {\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 1, 140));
+    v.push((String::from("fn_no_arrow"), String::from("fn f(a: f1) { a }\nout {\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 1, 13));
+    v.push((String::from("fn_result_mismatch"), String::from("fn f(a: f1) -> f2 {\n  a\n}\nout {\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 3));
+    v.push((String::from("fn_no_value"), String::from("fn f(a: f1) -> f1 {\n  let b = a\n}\nout {\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 3, 1));
+    v.push((String::from("fn_param_assign"), String::from("fn f(a: f1) -> f1 {\n  a = 2.0\n  a\n}\nout {\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 3));
+    v.push((String::from("fn_arity"), String::from("fn f(a: f1, b: f1) -> f1 { a + b }\nout {\n  f4(f(1.0), 0.0, 0.0, 1.0)\n}"), 3, 6));
+    v.push((String::from("break_outside_loop"), String::from("out {\n  if true {\n    break\n  }\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 3, 5));
+}
+
+/// Invalid programs, part 3.
+fn bad_3(v: &mut Vec<(String, String, u32, u32)>) {
+    v.push((String::from("return_in_out"), String::from("out {\n  return f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 3));
+    v.push((String::from("stmt_after_return"), String::from("fn f(a: f1) -> f1 {\n  return a\n  let b = 1.0\n  b\n}\nout {\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 3, 3));
+    v.push((String::from("unused_value"), String::from("out {\n  1.0\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 3));
+    v.push((String::from("if_cond_f1"), String::from("out {\n  if 1.0 {\n    f4(0.0, 0.0, 0.0, 1.0)\n  } else {\n    f4(0.0, 0.0, 0.0, 1.0)\n  }\n}"), 2, 6));
+    v.push((String::from("if_cond_i1"), String::from("out {\n  if 1 {\n    f4(0.0, 0.0, 0.0, 1.0)\n  } else {\n    f4(0.0, 0.0, 0.0, 1.0)\n  }\n}"), 2, 6));
+    v.push((String::from("if_arm_join"), String::from("out {\n  let c = if uv.x > 0.5 { f4(1.0, 0.0, 0.0, 1.0) } else { 1.0 }\n  c\n}"), 2, 59));
+    v.push((String::from("if_value_no_else"), String::from("out {\n  let c = if uv.x > 0.5 { 1.0 }\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 11));
+    v.push((String::from("let_annotation"), String::from("out {\n  let a: f2 = 1.0\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 15));
+    v.push((String::from("unknown_name"), String::from("out {\n  let a = zz + 1.0\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 11));
+    v.push((String::from("assign_to_let"), String::from("out {\n  let a = 1.0\n  a = 2.0\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 3, 3));
+}
+
+/// Invalid programs, part 4.
+fn bad_4(v: &mut Vec<(String, String, u32, u32)>) {
+    v.push((String::from("assign_type"), String::from("out {\n  var a = 1.0\n  a = uv\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 3, 7));
+    v.push((String::from("opassign_type"), String::from("out {\n  var n = 1\n  n += 1.0\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 3, 8));
+    v.push((String::from("swizzle_assign_width"), String::from("out {\n  var v = uv\n  v.xyz = uv\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 3, 3));
+    v.push((String::from("swizzle_distinct"), String::from("out {\n  var v = uv\n  v.xx = 1.0\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 3, 5));
+    v.push((String::from("swizzle_mixed_sets"), String::from("out {\n  let v = uv\n  let w = v.xr\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 3, 13));
+    v.push((String::from("swizzle_too_long"), String::from("out {\n  let v = uv\n  let w = v.xyzwx\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 3, 13));
+    v.push((String::from("swizzle_on_scalar"), String::from("out {\n  let a = 1.0\n  let b = a.x\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 3, 13));
+    v.push((String::from("swizzle_missing_component"), String::from("out {\n  let v = uv\n  let w = v.z\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 3, 13));
+    v.push((String::from("for_float_bound"), String::from("out {\n  for i in 0.0..4.0 {\n    let k = 1.0\n  }\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 12));
+    v.push((String::from("for_var_assign"), String::from("out {\n  for i in 0..4 {\n    i = 2\n  }\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 3, 5));
+}
+
+/// Invalid programs, part 5.
+fn bad_5(v: &mut Vec<(String, String, u32, u32)>) {
+    v.push((String::from("while_cond_f1"), String::from("out {\n  while 1.5 {\n    break\n  }\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 9));
+    v.push((String::from("else_on_new_line"), String::from("out {\n  if true {\n    let a = 1.0\n  }\n  else {\n    let b = 2.0\n  }\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 5, 3));
+    v.push((String::from("else_no_block"), String::from("out {\n  let c = if true { 1.0 } else 1.0\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 32));
+    v.push((String::from("chained_comparison"), String::from("out {\n  let a = 1.0 < 2.0 < 3.0\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 21));
+    v.push((String::from("binary_vec_widths"), String::from("out {\n  let a = uv + f3(1.0, 2.0, 3.0)\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 14));
+    v.push((String::from("div_vec_widths"), String::from("out {\n  let a = uv / f3(1.0, 1.0, 1.0)\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 14));
+    v.push((String::from("intdiv_on_float"), String::from("out {\n  let a = 1.0 // 2.0\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 15));
+    v.push((String::from("lt_on_vec"), String::from("out {\n  let a = uv < uv\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 14));
+    v.push((String::from("eq_on_vec"), String::from("out {\n  let a = uv == uv\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 14));
+    v.push((String::from("and_on_float"), String::from("out {\n  let a = 1.0 and true\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 15));
+}
+
+/// Invalid programs, part 6.
+fn bad_6(v: &mut Vec<(String, String, u32, u32)>) {
+    v.push((String::from("not_on_float"), String::from("out {\n  let a = not 1.0\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 11));
+    v.push((String::from("add_on_bool"), String::from("out {\n  let a = true + true\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 16));
+    v.push((String::from("bool_from_vec"), String::from("out {\n  let a = b1(uv)\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 11));
+    v.push((String::from("float_from_vec"), String::from("out {\n  let a = f1(uv)\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 11));
+    v.push((String::from("vec3_from_vec2"), String::from("out {\n  let a = f3(uv)\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 11));
+    v.push((String::from("vec2_bool_arg"), String::from("out {\n  let a = f2(true, 1.0)\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 11));
+    v.push((String::from("vec2_no_args"), String::from("out {\n  let a = f2()\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 11));
+    v.push((String::from("unknown_function"), String::from("out {\n  let a = sinn(1.0)\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 11));
+    v.push((String::from("scalar_builtin_on_bool"), String::from("out {\n  let a = abs(true)\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 11));
+    v.push((String::from("broadcast_width_mismatch"), String::from("out {\n  let a = min(uv, f3(1.0, 1.0, 1.0))\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 11));
+}
+
+/// Invalid programs, part 7.
+fn bad_7(v: &mut Vec<(String, String, u32, u32)>) {
+    v.push((String::from("texel_float_coords"), String::from("input src\nout {\n  let a = texel(src, 1.0, 2)\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 3, 22));
+    v.push((String::from("input_call_arity"), String::from("input src\nout {\n  let a = src(uv, uv)\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 3, 11));
+    v.push((String::from("rot_second_arg"), String::from("out {\n  let a = rot(uv, uv)\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 11));
+    v.push((String::from("assign_global"), String::from("out {\n  time = 1.0\n  f4(0.0, 0.0, 0.0, 1.0)\n}"), 2, 3));
+    v.push((String::from("local_out_of_scope"), String::from("out {\n  if true {\n    let a = 1.0\n  }\n  f4(a, 0.0, 0.0, 1.0)\n}"), 5, 6));
+    v.push((String::from("fn_param_out_of_scope"), String::from("fn f(a: f1) -> f1 { a }\nout {\n  f4(a, 0.0, 0.0, 1.0)\n}"), 3, 6));
+}
