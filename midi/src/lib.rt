@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! MIDI 1.0 messages, Standard MIDI Files and the ALSA sequencer.
+//! This file is the whole public interface; modules implement it.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod event;
+mod ffi;
+mod msg;
+mod seq;
+mod smf;
+
+use std::fs::File;
+
+/// `code`: one of the `E_*` constants, or a negative errno from opening, reading
+/// or writing the sequencer. It is -1 if the kernel refused any other request,
+/// whatever the reason.
+#[derive(Drop)]
+pub struct Fail {
+    pub code: i32,
+    pub msg: String,
+}
+
+/// A value is out of its MIDI range.
+pub const E_RANGE: i32 = 1;
+/// Bytes don't follow the format.
+pub const E_FORMAT: i32 = 2;
+/// Bytes end early.
+pub const E_TRUNCATED: i32 = 3;
+/// A size or count limit is exceeded.
+pub const E_LIMIT: i32 = 4;
+
+/// One MIDI 1.0 message. `ch` 0..=15; other u8 data 0..=127.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Msg {
+    NoteOff { ch: u8, key: u8, vel: u8 },
+    /// `vel == 0` is kept as is; by MIDI 1.0 it means note off.
+    NoteOn { ch: u8, key: u8, vel: u8 },
+    KeyPressure { ch: u8, key: u8, val: u8 },
+    Control { ch: u8, ctl: u8, val: u8 },
+    Program { ch: u8, num: u8 },
+    ChannelPressure { ch: u8, val: u8 },
+    /// -8192..=8191, 0 is centre.
+    PitchBend { ch: u8, val: i16 },
+    /// Payload without the F0 and F7 bytes; each byte 0..=127.
+    SysEx(Vec<u8>),
+    /// 0..=127.
+    QuarterFrame(u8),
+    /// 0..=16383.
+    SongPosition(u16),
+    SongSelect(u8),
+    TuneRequest,
+    Clock,
+    Start,
+    Continue,
+    Stop,
+    ActiveSensing,
+    Reset,
+}
+
+/// Data bytes that follow `status`; 0 for SysEx, undefined and data bytes.
+pub fn data_len(status: u8) -> usize
+    ensures { result ≤ 2 }
+{
+    msg::data_len(status)
+}
+
+/// Appends the bytes of `m`, with its status byte. On `E_RANGE`, `out` is unchanged.
+pub fn encode(m: &Msg, out: &mut Vec<u8>) -> Result<(), Fail> {
+    msg::encode(m, out)
+}
+
+/// Exactly one complete message with its status byte.
+pub fn decode(b: &[u8]) -> Result<Msg, Fail> {
+    msg::decode(b)
+}
+
+/// Stream parser: running status, real-time bytes anywhere, malformed input skipped.
+pub struct Parser {
+    status: u8,
+    data: [u8; 2],
+    have: usize,
+    sysex: Vec<u8>,
+    in_sysex: bool,
+    max_sysex: usize,
+}
+
+impl Parser {
+    /// A SysEx payload longer than `max_sysex` is dropped whole.
+    pub fn new(max_sysex: usize) -> Parser {
+        msg::new_parser(max_sysex)
+    }
+
+    /// At most one message ends at each byte.
+    pub fn push(&mut self, byte: u8) -> Option<Msg> {
+        msg::push(self, byte)
+    }
+
+    pub fn feed(&mut self, b: &[u8]) -> Vec<Msg> {
+        msg::feed(self, b)
+    }
+}
+
+/// Time unit of a file's ticks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Division {
+    /// Ticks per quarter note, 1..=32767.
+    Ppq(u16),
+    /// `fps` is 24, 25, 29 (30 drop) or 30; `tpf` is ticks per frame, at least 1.
+    Smpte { fps: u8, tpf: u8 },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Body {
+    /// Channel messages, and a SysEx that one F0 event holds whole.
+    Midi(Msg),
+    /// Meta event except end-of-track. `kind` 0..=127.
+    Meta { kind: u8, data: Vec<u8> },
+    /// Any other F0 or F7 event: `status` and its bytes as stored.
+    Raw { status: u8, data: Vec<u8> },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ev {
+    /// Ticks from the track's start.
+    pub tick: u64,
+    pub body: Body,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Track {
+    /// In tick order.
+    pub events: Vec<Ev>,
+    /// Tick of end-of-track, at least the last event's.
+    pub end: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Smf {
+    /// 0, 1 or 2; format 0 has one track.
+    pub format: u16,
+    pub division: Division,
+    pub tracks: Vec<Track>,
+}
+
+/// Reads a whole file; skips unknown chunks.
+pub fn smf_read(b: &[u8]) -> Result<Smf, Fail> {
+    smf::read(b)
+}
+
+/// Writes without running status.
+pub fn smf_write(s: &Smf) -> Result<Vec<u8>, Fail> {
+    smf::write(s)
+}
+
+/// Messages with their times in microseconds, in play order. Formats 0 and 1
+/// merge all tracks and take tempo from any of them; format 2 plays `track`.
+/// Equal ticks keep track order, then file order.
+pub fn timeline(s: &Smf, track: usize) -> Result<Vec<(u64, Msg)>, Fail> {
+    smf::timeline(s, track)
+}
+
+/// An ALSA sequencer address.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Addr {
+    pub client: u8,
+    pub port: u8,
+}
+
+/// Direction of one of our ports, seen from this program.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Dir {
+    In,
+    Out,
+    Duplex,
+}
+
+/// Another client's port.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortInfo {
+    pub addr: Addr,
+    pub client_name: String,
+    pub name: String,
+    /// We can receive from it.
+    pub readable: bool,
+    /// We can send to it.
+    pub writable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Incoming {
+    pub from: Addr,
+    /// Our port.
+    pub to: u8,
+    pub msg: Msg,
+}
+
+/// An open, non-blocking client of the kernel's sequencer. Drop closes it.
+pub struct Seq {
+    /// `/dev/snd/seq`.
+    file: File,
+    /// Holds what the last read gave. `input[at..end]` is still to be decoded.
+    input: Vec<u8>,
+    at: usize,
+    end: usize,
+    /// SysEx that has come only in part, per source and port.
+    partial: Vec<(Addr, u8, Vec<u8>)>,
+}
+
+impl Seq {
+    /// `name` is the client name that others see; no NUL bytes.
+    pub fn open(name: &str) -> Result<Seq, Fail> {
+        seq::open(name)
+    }
+
+    pub fn client(&self) -> Result<u8, Fail> {
+        seq::client(self)
+    }
+
+    /// Creates a port that others may also connect to; returns its number.
+    pub fn port(&mut self, name: &str, dir: Dir) -> Result<u8, Fail> {
+        seq::port(self, name, dir)
+    }
+
+    /// Exported ports of other clients, the system client left out.
+    pub fn ports(&self) -> Result<Vec<PortInfo>, Fail> {
+        seq::ports(self)
+    }
+
+    pub fn connect_from(&mut self, mine: u8, src: Addr) -> Result<(), Fail> {
+        seq::connect_from(self, mine, src)
+    }
+
+    pub fn connect_to(&mut self, mine: u8, dst: Addr) -> Result<(), Fail> {
+        seq::connect_to(self, mine, dst)
+    }
+
+    pub fn disconnect_from(&mut self, mine: u8, src: Addr) -> Result<(), Fail> {
+        seq::disconnect_from(self, mine, src)
+    }
+
+    pub fn disconnect_to(&mut self, mine: u8, dst: Addr) -> Result<(), Fail> {
+        seq::disconnect_to(self, mine, dst)
+    }
+
+    /// Sends now, to every subscriber of `mine`.
+    pub fn send(&mut self, mine: u8, m: &Msg) -> Result<(), Fail> {
+        seq::send(self, mine, m)
+    }
+
+    /// `Ok(None)` when nothing waits. Events that are no `Msg` are skipped.
+    /// A lost input is `Err` with `code == -28` (ENOSPC); call again.
+    pub fn recv(&mut self) -> Result<Option<Incoming>, Fail> {
+        seq::recv(self)
+    }
+}
