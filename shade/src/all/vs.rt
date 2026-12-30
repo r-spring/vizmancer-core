@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The fullscreen triangle vertex shader.
+
+use super::asm::{self, Asm, Id};
+use super::ast::Kind;
+
+/// Vertices 0, 1, 2 get uv (0,0), (2,0), (0,2) and position `(uv*2-1, 0, 1)`; entry `main`.
+pub fn fullscreen_vs() -> Vec<u32> {
+    let mut a = Asm::new();
+    let void = a.ty(Kind::None);
+    let int = a.ty(Kind::I1);
+    let v2 = a.ty(Kind::F2);
+    let v4 = a.ty(Kind::F4);
+
+    let in_int = a.ty_ptr(asm::SC_INPUT, int);
+    let index = a.global(in_int, asm::SC_INPUT);
+    a.decorate(index, asm::DECO_BUILT_IN, &[asm::BUILTIN_VERTEX_INDEX]);
+    let out_v4 = a.ty_ptr(asm::SC_OUTPUT, v4);
+    let position = a.global(out_v4, asm::SC_OUTPUT);
+    a.decorate(position, asm::DECO_BUILT_IN, &[asm::BUILTIN_POSITION]);
+    let out_v2 = a.ty_ptr(asm::SC_OUTPUT, v2);
+    let uv_out = a.global(out_v2, asm::SC_OUTPUT);
+    a.decorate(uv_out, asm::DECO_LOCATION, &[0]);
+
+    let main = a.id();
+    a.begin_func(main, void, &[]);
+    let uv = emit_uv(&mut a, index);
+    a.stmt(asm::OP_STORE, &[uv_out, uv]);
+    let pos = emit_position(&mut a, uv);
+    a.stmt(asm::OP_STORE, &[position, pos]);
+    a.stmt(asm::OP_RETURN, &[]);
+    a.end_func();
+    a.finish(asm::MODEL_VERTEX, main, &[index, position, uv_out])
+}
+
+/// `(float((i << 1) & 2), float(i & 2))`.
+fn emit_uv(a: &mut Asm, index: Id) -> Id {
+    let int = a.ty(Kind::I1);
+    let f1 = a.ty(Kind::F1);
+    let v2 = a.ty(Kind::F2);
+    let one = a.i32c(1);
+    let two = a.i32c(2);
+    let i = a.op(asm::OP_LOAD, int, &[index]);
+    let shifted = a.op(asm::OP_SHIFT_LEFT_LOGICAL, int, &[i, one]);
+    let xi = a.op(asm::OP_BITWISE_AND, int, &[shifted, two]);
+    let yi = a.op(asm::OP_BITWISE_AND, int, &[i, two]);
+    let x = a.op(asm::OP_CONVERT_S_TO_F, f1, &[xi]);
+    let y = a.op(asm::OP_CONVERT_S_TO_F, f1, &[yi]);
+    a.op(asm::OP_COMPOSITE_CONSTRUCT, v2, &[x, y])
+}
+
+/// `(uv * 2 - 1, 0, 1)`.
+fn emit_position(a: &mut Asm, uv: Id) -> Id {
+    let v2 = a.ty(Kind::F2);
+    let v4 = a.ty(Kind::F4);
+    let zero = a.f32c(0.0);
+    let one = a.f32c(1.0);
+    let two = a.f32c(2.0);
+    let ones = a.constant(asm::OP_CONSTANT_COMPOSITE, v2, &[one, one]);
+    let scaled = a.op(asm::OP_VECTOR_TIMES_SCALAR, v2, &[uv, two]);
+    let xy = a.op(asm::OP_F_SUB, v2, &[scaled, ones]);
+    a.op(asm::OP_COMPOSITE_CONSTRUCT, v4, &[xy, zero, one])
+}

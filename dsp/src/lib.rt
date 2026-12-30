@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+//! dsp: window functions, biquad filters, resampler. pcm=&[f32] interleaved; frames=len/ch.
+//! normative sigs+contracts: this file + window.rt biquad.rt resample.rt
+
+mod biquad;
+mod resample;
+mod window;
+
+pub use biquad::{design, Biquad, Coeffs, Kind};
+pub use resample::{resample, Resampler};
+pub use window::{apply_window, window, Window};
+
+/// code: see E_*
+#[derive(Drop)]
+pub struct Fail {
+    pub code: i32,
+    pub msg: String,
+}
+
+/// parameter out of range or non-finite
+pub const E_PARAM: i32 = 1;
+/// ch==0, ch>MAX_CH, or len%ch!=0
+pub const E_SHAPE: i32 = 2;
+pub const MAX_CH: usize = 64;
+pub const MAX_RATE: u32 = 768000;
+
+fn fail(code: i32, msg: &str) -> Fail {
+    Fail { code, msg: String::from(msg) }
+}
+
+fn check_ch(len: usize, ch: usize) -> Result<(), Fail> {
+    if ch == 0 || ch > MAX_CH || len % ch != 0 {
+        return Err(fail(E_SHAPE, "bad channel count or length"));
+    }
+    Ok(())
+}

@@ -1,0 +1,460 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! CPU reader of the tile stream; reference for the shader
+#![dialect(Rust)]
+
+use crate::{Enc, Fail, fail, BAD_ARG};
+
+const TILE: usize = 16;
+/// same limit as scene::MAX_SIDE
+const MAX_SIDE: usize = 16384;
+
+/// linear premultiplied, row-major, px.len() == w*h
+pub struct Img {
+    pub w: u32,
+    pub h: u32,
+    pub px: Vec<[f32; 4]>,
+}
+
+/// bg must match the scene size; images fill slots 0.. ; missing slot or malformed stream -> Err(BAD_ARG)
+pub fn render(e: &Enc, bg: Option<&Img>, images: &[&Img]) -> Result<Img, Fail> {
+    if e.data.len() < 4 {
+        return fail(BAD_ARG, "stream has no header");
+    }
+    let head = fetch(e, 0);
+    let w = count(head[0], MAX_SIDE + 1);
+    let h = count(head[1], MAX_SIDE + 1);
+    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE || head[0] != w as f32 || head[1] != h as f32 {
+        return fail(BAD_ARG, "bad size in stream header");
+    }
+    let cols = (w + TILE - 1) / TILE;
+    let rows = (h + TILE - 1) / TILE;
+    if e.cols as usize != cols || e.rows as usize != rows || head[2] != cols as f32 || head[3] != rows as f32 {
+        return fail(BAD_ARG, "tile grid does not match the size");
+    }
+    if e.data.len() < 4 + cols * rows {
+        return fail(BAD_ARG, "tile table is cut short");
+    }
+    for n in 0..images.len() {
+        if !sized(images[n]) {
+            return fail(BAD_ARG, "image size does not match its pixels");
+        }
+    }
+    if let Some(b) = bg {
+        if b.w as usize != w || b.h as usize != h || !sized(b) {
+            return fail(BAD_ARG, "background does not match the scene size");
+        }
+    }
+    for t in 0..cols * rows {
+        if !tile_ok(e, 4 + t, images.len()) {
+            return fail(BAD_ARG, "malformed tile in stream");
+        }
+    }
+    let clear = fetch(e, 2);
+    let mut px: Vec<[f32; 4]> = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let d = match bg {
+                Some(b) => b.px[y * w + x],
+                None => clear,
+            };
+            px.push(pixel(e, x as u32, y as u32, d, images));
+        }
+    }
+    Ok(Img { w: w as u32, h: h as u32, px })
+}
+
+/// one pixel, same arithmetic as the shader; out-of-range stream reads give zeros
+pub fn pixel(e: &Enc, x: u32, y: u32, bg: [f32; 4], images: &[&Img]) -> [f32; 4] {
+    let len = e.data.len();
+    let head = fetch(e, 0);
+    let cols = count(head[2], MAX_SIDE);
+    let rows = count(head[3], MAX_SIDE);
+    let tx = x as usize / TILE;
+    let ty = y as usize / TILE;
+    let mut d = bg;
+    if tx >= cols || ty >= rows {
+        return d;
+    }
+    let i = x as usize % TILE;
+    let j = y as usize % TILE;
+    let tile = fetch(e, 4 + ty * cols + tx);
+    let first = count(tile[0], len);
+    let n_cmd = count(tile[1], (len - first) / 2);
+    let cx = x as f32 + 0.5;
+    let cy = y as f32 + 0.5;
+    let mut k: f32 = 1.0;
+    for c in 0..n_cmd {
+        let c0 = fetch(e, first + 2 * c);
+        let c1 = fetch(e, first + 2 * c + 1);
+        let op = c0[0];
+        if op == 4.0 {
+            k = 1.0;
+        } else if op == 1.0 || op == 2.0 || op == 3.0 {
+            let cov = coverage(e, c0, c1, i, j);
+            if op == 1.0 {
+                let p = count(c0[3], len);
+                let s = scale(paint(e, p, cx, cy, images), cov * k);
+                d = blend(fetch(e, p)[1], s, d);
+            } else if op == 2.0 {
+                k = cov;
+            } else {
+                k = k * cov;
+            }
+        }
+    }
+    d
+}
+
+/// un-premultiply, clamp to [0,1], optional sRGB transfer (IEC 61966-2-1), round to nearest
+pub fn to_img8(i: &Img, srgb: bool) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    for n in 0..i.px.len() {
+        let p = i.px[n];
+        for ch in 0..3 {
+            let mut c: f32 = 0.0;
+            if p[3] > 0.0 {
+                c = p[ch] / p[3];
+            }
+            c = c.clamp(0.0, 1.0);
+            if srgb {
+                c = to_srgb(c);
+            }
+            v.push(byte(c));
+        }
+        v.push(byte(p[3].clamp(0.0, 1.0)));
+    }
+    v
+}
+
+fn to_srgb(c: f32) -> f32 {
+    if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn byte(c: f32) -> u8 {
+    (c * 255.0 + 0.5) as u8
+}
+
+fn sized(i: &Img) -> bool {
+    i.w as usize <= MAX_SIDE && i.h as usize <= MAX_SIDE && i.px.len() == i.w as usize * i.h as usize
+}
+
+/// stream read; zeros past the end
+fn fetch(e: &Enc, i: usize) -> [f32; 4] {
+    if i < e.data.len() {
+        e.data[i]
+    } else {
+        [0.0; 4]
+    }
+}
+
+/// stored f32 -> index or count, capped at max (NaN and negative give 0)
+fn count(v: f32, max: usize) -> usize {
+    let n = v as usize;
+    if n < max {
+        n
+    } else {
+        max
+    }
+}
+
+/// true if [first, first + n * size) lies inside the stream
+fn in_data(e: &Enc, first: f32, n: f32, size: usize) -> bool {
+    let len = e.data.len();
+    if !(first >= 0.0 && n >= 0.0 && first <= len as f32 && n <= len as f32) {
+        return false;
+    }
+    let a = count(first, len);
+    count(n, len) <= (len - a) / size
+}
+
+/// every range a tile refers to is inside the stream and every image slot exists
+fn tile_ok(e: &Enc, at: usize, n_images: usize) -> bool {
+    let len = e.data.len();
+    let tile = fetch(e, at);
+    if !in_data(e, tile[0], tile[1], 2) {
+        return false;
+    }
+    let first = count(tile[0], len);
+    let n_cmd = count(tile[1], (len - first) / 2);
+    for c in 0..n_cmd {
+        let c0 = fetch(e, first + 2 * c);
+        let c1 = fetch(e, first + 2 * c + 1);
+        let op = c0[0];
+        if !(op == 1.0 || op == 2.0 || op == 3.0 || op == 4.0) {
+            return false;
+        }
+        if !in_data(e, c0[1], c0[2], 1) {
+            return false;
+        }
+        if c1[0] != 0.0 && !in_data(e, c1[0], 4.0, 1) {
+            return false;
+        }
+        if op == 1.0 && !paint_ok(e, c0[3], n_images) {
+            return false;
+        }
+    }
+    true
+}
+
+fn paint_ok(e: &Enc, at: f32, n_images: usize) -> bool {
+    if !in_data(e, at, 5.0, 1) {
+        return false;
+    }
+    let first = count(at, e.data.len());
+    let p0 = fetch(e, first);
+    let p3 = fetch(e, first + 3);
+    if p0[0] == 1.0 || p0[0] == 2.0 {
+        return p0[3] >= 1.0 && in_data(e, (first + 5) as f32, p0[3], 2);
+    }
+    if p0[0] == 3.0 {
+        return p3[0] >= 0.0 && count(p3[0], n_images) < n_images;
+    }
+    p0[0] == 0.0
+}
+
+/// winding of pixel (i,j) of the tile, folded by the fill rule
+fn coverage(e: &Enc, c0: [f32; 4], c1: [f32; 4], i: usize, j: usize) -> f32 {
+    let len = e.data.len();
+    let mut w = c1[1];
+    let cover_first = count(c1[0], len);
+    if cover_first != 0 {
+        let t = fetch(e, cover_first + j / 4);
+        w = w + t[j % 4];
+    }
+    let seg_first = count(c0[1], len);
+    let seg_n = count(c0[2], len - seg_first);
+    for n in 0..seg_n {
+        w = w + seg_area(fetch(e, seg_first + n), i, j);
+    }
+    if c1[2] == 1.0 {
+        even_odd(w)
+    } else {
+        non_zero(w)
+    }
+}
+
+/// S of one seg
+fn seg_area(s: [f32; 4], i: usize, j: usize) -> f32 {
+    let top = j as f32;
+    let bottom = top + 1.0;
+    let ya = s[1].clamp(top, bottom);
+    let yb = s[3].clamp(top, bottom);
+    let dy = yb - ya;
+    if dy == 0.0 {
+        return 0.0;
+    }
+    let xa = x_at(s, ya);
+    let xb = x_at(s, yb);
+    let right = i as f32 + 1.0;
+    let ua = right - xa;
+    let ub = right - xb;
+    dy * mean_cover(ua, ub)
+}
+
+/// x of the seg's line at height y; the seg is not horizontal
+fn x_at(s: [f32; 4], y: f32) -> f32 {
+    s[0] + (s[2] - s[0]) * ((y - s[1]) / (s[3] - s[1]))
+}
+
+/// m: mean of clamp(u,0,1) for u running from ua to ub
+fn mean_cover(ua: f32, ub: f32) -> f32 {
+    if ua >= 1.0 && ub >= 1.0 {
+        1.0
+    } else if ua <= 0.0 && ub <= 0.0 {
+        0.0
+    } else if (ub - ua).abs() < 1.0e-3 {
+        ((ua + ub) / 2.0).clamp(0.0, 1.0)
+    } else {
+        (area(ub) - area(ua)) / (ub - ua)
+    }
+}
+
+/// G
+fn area(u: f32) -> f32 {
+    if u <= 0.0 {
+        0.0
+    } else if u < 1.0 {
+        u * u / 2.0
+    } else {
+        u - 0.5
+    }
+}
+
+fn non_zero(w: f32) -> f32 {
+    w.abs().min(1.0)
+}
+
+fn even_odd(w: f32) -> f32 {
+    let a = w.abs();
+    let t = a - 2.0 * (a / 2.0).floor();
+    if t > 1.0 {
+        2.0 - t
+    } else {
+        t
+    }
+}
+
+/// premultiplied paint color at device point (px,py)
+fn paint(e: &Enc, first: usize, px: f32, py: f32, images: &[&Img]) -> [f32; 4] {
+    let p0 = fetch(e, first);
+    let p1 = fetch(e, first + 1);
+    let p2 = fetch(e, first + 2);
+    let p3 = fetch(e, first + 3);
+    let rgba = fetch(e, first + 4);
+    let kind = p0[0];
+    let qx = p1[0] * px + p1[2] * py + p2[0];
+    let qy = p1[1] * px + p1[3] * py + p2[1];
+    if kind == 1.0 {
+        let t = extend(p0[2], linear_t(p3, qx, qy));
+        mul(gradient(e, first + 5, p0[3], t), rgba)
+    } else if kind == 2.0 {
+        let t = extend(p0[2], radial_t(p3, qx, qy));
+        mul(gradient(e, first + 5, p0[3], t), rgba)
+    } else if kind == 3.0 {
+        mul(image(p3, qx, qy, images), rgba)
+    } else {
+        rgba
+    }
+}
+
+fn linear_t(p3: [f32; 4], qx: f32, qy: f32) -> f32 {
+    let dx = p3[2] - p3[0];
+    let dy = p3[3] - p3[1];
+    ((qx - p3[0]) * dx + (qy - p3[1]) * dy) / (dx * dx + dy * dy)
+}
+
+fn radial_t(p3: [f32; 4], qx: f32, qy: f32) -> f32 {
+    let dx = qx - p3[0];
+    let dy = qy - p3[1];
+    (dx * dx + dy * dy).sqrt() / p3[2]
+}
+
+fn extend(mode: f32, t: f32) -> f32 {
+    if mode == 1.0 {
+        t - t.floor()
+    } else if mode == 2.0 {
+        let u = t - 2.0 * (t / 2.0).floor();
+        if u > 1.0 {
+            2.0 - u
+        } else {
+            u
+        }
+    } else {
+        t
+    }
+}
+
+/// stops are (t,0,0,0),(premul rgba) pairs from texel `first`
+fn gradient(e: &Enc, first: usize, n_stops: f32, t: f32) -> [f32; 4] {
+    let len = e.data.len();
+    if first >= len {
+        return [0.0; 4];
+    }
+    let n = count(n_stops, (len - first) / 2);
+    if n == 0 {
+        return [0.0; 4];
+    }
+    if t <= fetch(e, first)[0] {
+        return fetch(e, first + 1);
+    }
+    let last = first + 2 * (n - 1);
+    if t >= fetch(e, last)[0] {
+        return fetch(e, last + 1);
+    }
+    for s in 0..n - 1 {
+        let t1 = fetch(e, first + 2 * s + 2)[0];
+        if t < t1 {
+            let t0 = fetch(e, first + 2 * s)[0];
+            let a = fetch(e, first + 2 * s + 1);
+            let b = fetch(e, first + 2 * s + 3);
+            return lerp(a, b, (t - t0) / (t1 - t0));
+        }
+    }
+    fetch(e, last + 1)
+}
+
+/// p3 = (slot,w,h,smooth); a missing or empty image reads as zeros
+fn image(p3: [f32; 4], qx: f32, qy: f32, images: &[&Img]) -> [f32; 4] {
+    let slot = count(p3[0], images.len());
+    if slot >= images.len() {
+        return [0.0; 4];
+    }
+    let img: &Img = images[slot];
+    let w = img.w as usize;
+    let h = img.h as usize;
+    if w == 0 || h == 0 {
+        return [0.0; 4];
+    }
+    let u = (qx / p3[1]).clamp(0.0, 1.0);
+    let v = (qy / p3[2]).clamp(0.0, 1.0);
+    let sx = u * w as f32;
+    let sy = v * h as f32;
+    if p3[3] == 0.0 {
+        return texel(img, count(sx.floor(), w - 1), count(sy.floor(), h - 1));
+    }
+    let gx = sx - 0.5;
+    let gy = sy - 0.5;
+    let lx = gx.floor();
+    let ly = gy.floor();
+    let fx = gx - lx;
+    let fy = gy - ly;
+    let x0 = count(lx, w - 1);
+    let y0 = count(ly, h - 1);
+    let x1 = count(lx + 1.0, w - 1);
+    let y1 = count(ly + 1.0, h - 1);
+    let top = lerp(texel(img, x0, y0), texel(img, x1, y0), fx);
+    let bottom = lerp(texel(img, x0, y1), texel(img, x1, y1), fx);
+    lerp(top, bottom, fy)
+}
+
+/// x < w <= MAX_SIDE and y < h; zeros if px is shorter than that
+fn texel(img: &Img, x: usize, y: usize) -> [f32; 4] {
+    let w = img.w as usize;
+    let n = img.px.len();
+    if x >= n || w > n || y > n / w {
+        return [0.0; 4];
+    }
+    let at = y * w + x;
+    if at < n {
+        img.px[at]
+    } else {
+        [0.0; 4]
+    }
+}
+
+fn lerp(a: [f32; 4], b: [f32; 4], f: f32) -> [f32; 4] {
+    let g = 1.0 - f;
+    [a[0] * g + b[0] * f, a[1] * g + b[1] * f, a[2] * g + b[2] * f, a[3] * g + b[3] * f]
+}
+
+fn scale(a: [f32; 4], f: f32) -> [f32; 4] {
+    [a[0] * f, a[1] * f, a[2] * f, a[3] * f]
+}
+
+fn mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]]
+}
+
+/// S over/add/multiply/screen D, all 4 channels
+fn blend(mode: f32, s: [f32; 4], d: [f32; 4]) -> [f32; 4] {
+    let mut r: [f32; 4] = [0.0; 4];
+    for c in 0..4 {
+        r[c] = if mode == 1.0 {
+            s[c] + d[c]
+        } else if mode == 2.0 {
+            s[c] * d[c] + s[c] * (1.0 - d[3]) + d[c] * (1.0 - s[3])
+        } else if mode == 3.0 {
+            s[c] + d[c] - s[c] * d[c]
+        } else {
+            s[c] + d[c] * (1.0 - s[3])
+        };
+    }
+    if mode == 1.0 {
+        r[3] = r[3].min(1.0);
+    }
+    r
+}
