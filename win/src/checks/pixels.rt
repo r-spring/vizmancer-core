@@ -1,0 +1,66 @@
+#![dialect(Rust)]
+
+use crate::pixels::{pack, stride, Layout};
+
+fn packed(l: &Layout, src_w: usize, src_h: usize, px: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut out = vec![9; 3];
+    pack(l, src_w, src_h, px, w, h, &mut out);
+    out
+}
+
+#[test]
+fn sixteen_bits_round_each_channel_to_nearest() {
+    let l = Layout::new(16, 32, false, 0xf800, 0x07e0, 0x001f).unwrap();
+    assert_eq!(stride(&l, 1), 4);
+    // 128 -> 16 of 31, 32 of 63, 16 of 31.
+    assert_eq!(packed(&l, 1, 1, &[128, 128, 128, 0], 1, 1), vec![0x10, 0x84, 0, 0]);
+    assert_eq!(packed(&l, 1, 1, &[255, 0, 0, 0], 1, 1), vec![0, 0xf8, 0, 0]);
+}
+
+#[test]
+fn twenty_four_bits_pad_every_row() {
+    let l = Layout::new(24, 32, false, 0xff0000, 0xff00, 0xff).unwrap();
+    let px = [1, 2, 3, 255, 4, 5, 6, 255];
+    assert_eq!(packed(&l, 1, 2, &px, 1, 2), vec![6, 5, 4, 0, 3, 2, 1, 0]);
+}
+
+#[test]
+fn thirty_two_bits_in_both_byte_orders() {
+    let px = [1, 2, 3, 77, 4, 5, 6, 88];
+    let le = Layout::new(32, 32, false, 0xff0000, 0xff00, 0xff).unwrap();
+    assert_eq!(packed(&le, 2, 1, &px, 2, 1), vec![3, 2, 1, 0, 6, 5, 4, 0]);
+    let be = Layout::new(32, 32, true, 0xff0000, 0xff00, 0xff).unwrap();
+    assert_eq!(packed(&be, 2, 1, &px, 2, 1), vec![0, 1, 2, 3, 0, 4, 5, 6]);
+}
+
+#[test]
+fn a_wider_source_is_clipped_and_a_short_one_reads_as_black() {
+    let l = Layout::new(32, 32, false, 0xff0000, 0xff00, 0xff).unwrap();
+    let px = [1, 1, 1, 0, 2, 2, 2, 0, 3, 3, 3, 0, 4, 4, 4, 0];
+    assert_eq!(packed(&l, 2, 2, &px, 1, 2), vec![3, 3, 3, 0, 1, 1, 1, 0]);
+    // The top row is the one that `px` lacks half of. Below the source there is nothing.
+    let want = vec![0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(packed(&l, 2, 2, &px[..10], 2, 3), want);
+    assert_eq!(packed(&l, 2, 2, &px, 2, 1), vec![3, 3, 3, 0, 4, 4, 4, 0]);
+    assert_eq!(packed(&l, 1, 1, &px, 2, 1), vec![1, 1, 1, 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn absurd_sizes_and_layouts_do_not_panic() {
+    let l = Layout::new(16, 8, true, 0xf800, 0x07e0, 0x001f).unwrap();
+    assert_eq!(packed(&l, usize::MAX, usize::MAX, &[1, 2, 3, 4], 1, 2).len(), 4);
+    assert_eq!(packed(&l, 1, 1, &[], usize::MAX, usize::MAX), Vec::<u8>::new());
+    assert_eq!(packed(&l, 1, 1, &[], 0, usize::MAX), Vec::<u8>::new());
+    let wild = Layout { bytes: 4, row_pad: 0, big_endian: false, red: 0, green: u32::MAX, blue: 1 << 31 };
+    assert_eq!(packed(&wild, 1, 1, &[255, 255, 255, 255], 1, 1).len(), 4);
+}
+
+#[test]
+fn layouts_the_server_cannot_mean_are_refused() {
+    assert_eq!(Layout::new(8, 32, false, 0xe0, 0x1c, 3), None);
+    assert_eq!(Layout::new(32, 24, false, 0xff0000, 0xff00, 0xff), None);
+    assert_eq!(Layout::new(32, 32, false, 0, 0xff00, 0xff), None);
+    assert_eq!(Layout::new(32, 32, false, 0xff00ff, 0xff00, 0xff), None);
+    assert_eq!(Layout::new(16, 32, false, 0xff0000, 0xff00, 0xff), None);
+    assert_eq!(Layout::new(32, 32, false, 0x1ffff, 0xff00, 0xff), None);
+}

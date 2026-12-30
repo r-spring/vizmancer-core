@@ -1,0 +1,83 @@
+//! MIT-MAGIC-COOKIE-1 from the Xauthority file. Source: Xsecurity and the Xau library's documented file format.
+
+#![dialect(Rust)]
+
+const FAMILY_LOCAL: u16 = 256;
+const FAMILY_WILD: u16 = 65535;
+
+/// One entry: a family, then four counted fields, all lengths big-endian.
+#[derive(Clone, Copy)]
+struct Entry<'a> {
+    family: u16,
+    address: &'a [u8],
+    number: &'a [u8],
+    name: &'a [u8],
+    data: &'a [u8],
+    /// Where the next entry starts.
+    end: usize,
+}
+
+fn big_u16(file: &[u8], at: usize) -> Option<u16> {
+    let high = *file.get(at)?;
+    let low = *file.get(at.checked_add(1)?)?;
+    Some(u16::from_be_bytes([high, low]))
+}
+
+/// The field at `at` and where it ends.
+fn counted(file: &[u8], at: usize) -> Option<(&[u8], usize)> {
+    let length = usize::from(big_u16(file, at)?);
+    let start = at.checked_add(2)?;
+    let end = start.checked_add(length)?;
+    Some((file.get(start..end)?, end))
+}
+
+fn entry(file: &[u8], at: usize) -> Option<Entry<'_>> {
+    let family = big_u16(file, at)?;
+    let (address, at) = counted(file, at.checked_add(2)?)?;
+    let (number, at) = counted(file, at)?;
+    let (name, at) = counted(file, at)?;
+    let (data, end) = counted(file, at)?;
+    Some(Entry { family, address, number, name, data, end })
+}
+
+/// The first local entry for this host and display, else the first wild one. A truncated entry ends the file.
+pub(crate) fn find_cookie(file: &[u8], host: &[u8], number: u32) -> Option<Vec<u8>> {
+    let digits = number.to_string();
+    let mut wild: Option<Vec<u8>> = None;
+    let mut at = 0;
+    while let Some(found) = entry(file, at) {
+        at = found.end;
+        if found.name != b"MIT-MAGIC-COOKIE-1".as_slice() {
+            continue;
+        }
+        if !found.number.is_empty() && found.number != digits.as_bytes() {
+            continue;
+        }
+        if found.family == FAMILY_LOCAL && found.address == host {
+            return Some(found.data.to_vec());
+        }
+        if found.family == FAMILY_WILD && wild.is_none() {
+            wild = Some(found.data.to_vec());
+        }
+    }
+    wild
+}
+
+/// The cookie for a local display, from $XAUTHORITY or else $HOME/.Xauthority.
+pub(crate) fn load_cookie(number: u32) -> Option<Vec<u8>> {
+    let path = match std::env::var_os("XAUTHORITY") {
+        Some(named) if !named.is_empty() => named,
+        _ => {
+            let mut home = std::env::var_os("HOME")?;
+            home.push("/.Xauthority");
+            home
+        }
+    };
+    let file = std::fs::read(path).ok()?;
+    let host = std::fs::read("/proc/sys/kernel/hostname").ok()?;
+    let host = match host.split_last() {
+        Some((&b'\n', name)) => name,
+        _ => host.as_slice(),
+    };
+    find_cookie(&file, host, number)
+}

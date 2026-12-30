@@ -1,0 +1,36 @@
+//! A window, a keyboard and a mouse, over the X11 wire protocol on a unix socket.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod auth;
+mod display;
+mod keys;
+mod legacy;
+mod link;
+mod measure;
+mod pixels;
+mod setup;
+mod window;
+mod wire;
+
+#[cfg(test)]
+mod checks;
+
+pub use window::{Event, Window};
+
+/// `code`: 1 no usable display, 2 the server broke the protocol or went away, 3 a bad argument, 100 + n X11 error n.
+#[derive(Debug)]
+pub struct Fail {
+    pub code: i32,
+    pub msg: String,
+}
+
+pub(crate) const NO_DISPLAY: i32 = 1;
+pub(crate) const BROKEN: i32 = 2;
+pub(crate) const BAD_ARGUMENT: i32 = 3;
+pub(crate) const X_ERROR: i32 = 100;
+
+pub(crate) fn fail<T>(code: i32, msg: &str) -> Result<T, Fail> {
+    Err(Fail { code, msg: msg.to_string() })
+}

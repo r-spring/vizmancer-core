@@ -1,0 +1,474 @@
+//! One window, its events and its picture.
+//! Sources: X11 protocol, sections 9 to 12 and Appendix B; ICCCM 4.1.2 and 4.2.8 (WM_* properties, WM_DELETE_WINDOW);
+//! EWMH (_NET_WM_NAME, _NET_WM_PING); XKB protocol (PerClientFlags, detectable autorepeat).
+
+#![dialect(Rust)]
+
+use std::os::unix::net::UnixStream;
+
+use crate::auth::load_cookie;
+use crate::display::parse_display;
+use crate::keys::{Keys, char_of};
+use crate::link::{Link, x_error};
+use crate::measure::{at_most, rows_that_fit};
+use crate::pixels::{pack, stride};
+use crate::setup::{Setup, parse_setup, refusal};
+use crate::wire::{i16_at, put_padded, put_u16, put_u32, put_zeros, u8_at, u16_at, u32_at};
+use crate::{BAD_ARGUMENT, BROKEN, Fail, NO_DISPLAY, fail};
+
+/// `Key.sym` is the keysym with the modifiers applied, 0 if the key has none. `mods` are those held before the event.
+/// A held key repeats `down: true`. `Text` follows its `Key`, and never holds a control character.
+/// `Wheel` is (right, up) in notches. A button above 7 keeps X11's number.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Event {
+    Close,
+    Resize(u32, u32),
+    Focus(bool),
+    Key { code: u32, sym: u32, down: bool, mods: u32 },
+    Text(char),
+    Move(f32, f32),
+    Button { n: u32, down: bool },
+    Wheel(f32, f32),
+}
+
+pub struct Window {
+    pub(crate) link: Link,
+    pub(crate) id: u32,
+    pub(crate) root: u32,
+    gc: u32,
+    setup: Setup,
+    keys: Keys,
+    w: u32,
+    h: u32,
+    protocols: u32,
+    delete: u32,
+    ping: u32,
+    /// The last picture as the server takes it, to paint again what was covered.
+    picture: Vec<u8>,
+    picture_w: u32,
+    picture_h: u32,
+    /// An error that `poll` returns once it has no events to give.
+    late: Option<Fail>,
+}
+
+const MAX_SIDE: u32 = 32767;
+const MAX_TITLE: usize = 4096;
+/// The bytes of PutImage before its data.
+const PUT_IMAGE_HEAD: usize = 24;
+
+// Atoms that every server has (Appendix B, "Predefined Atoms").
+const ATOM: u32 = 4;
+const STRING: u32 = 31;
+const WM_NAME: u32 = 39;
+const WM_CLASS: u32 = 67;
+
+/// KeyPress, KeyRelease, ButtonPress, ButtonRelease, PointerMotion, Exposure, StructureNotify, FocusChange.
+const EVENTS: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x40 | 0x8000 | 0x2_0000 | 0x20_0000;
+
+impl Window {
+    /// Opens a window on the local server that $DISPLAY names.
+    pub fn open(title: &str, w: u32, h: u32) -> Result<Window, Fail> {
+        let Ok(name) = std::env::var("DISPLAY") else {
+            return fail(NO_DISPLAY, "DISPLAY is not set");
+        };
+        let Some(display) = parse_display(&name) else {
+            return fail(NO_DISPLAY, &format!("DISPLAY {name:?} is not a local X server"));
+        };
+        let path = format!("/tmp/.X11-unix/X{}", display.number);
+        let stream = match UnixStream::connect(path.as_str()) {
+            Ok(stream) => stream,
+            Err(error) => return fail(NO_DISPLAY, &format!("cannot connect to {path}: {error}")),
+        };
+        let cookie = load_cookie(display.number).unwrap_or_default();
+        Window::over(stream, &cookie, display.screen, title, w, h)
+    }
+
+    pub(crate) fn over(
+        stream: UnixStream,
+        cookie: &[u8],
+        screen: u32,
+        title: &str,
+        w: u32,
+        h: u32,
+    ) -> Result<Window, Fail> {
+        if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
+            return fail(BAD_ARGUMENT, "a window's sides are 1 to 32767");
+        }
+        if title.len() > MAX_TITLE {
+            return fail(BAD_ARGUMENT, "the title is longer than 4096 bytes");
+        }
+        if cookie.len() > MAX_TITLE {
+            return fail(BAD_ARGUMENT, "the X cookie is longer than 4096 bytes");
+        }
+        let mut link = Link::new(stream)?;
+        let answer = link.start(cookie)?;
+        if u8_at(&answer, 0) != Some(1) {
+            return Err(refusal(&answer));
+        }
+        let setup = parse_setup(&answer, screen)?;
+        // Ids are the base plus any bits of the mask, whose lowest bit is the first step.
+        let step = setup.id_mask & setup.id_mask.wrapping_neg();
+        let id = setup.id_base | step;
+        let gc = setup.id_base | (step.wrapping_mul(2) & setup.id_mask);
+        if gc == setup.id_base {
+            return fail(BROKEN, "X server offers too few ids");
+        }
+
+        let sent = [
+            intern(&mut link, "WM_PROTOCOLS"),
+            intern(&mut link, "WM_DELETE_WINDOW"),
+            intern(&mut link, "_NET_WM_PING"),
+            intern(&mut link, "_NET_WM_NAME"),
+            intern(&mut link, "UTF8_STRING"),
+        ];
+        let mut atoms = [0; 5];
+        for (atom, sequence) in atoms.iter_mut().zip(sent) {
+            let reply = link.reply(sequence)?;
+            *atom = u32_at(&reply, 8).unwrap_or(0);
+        }
+        let [protocols, delete, ping, net_name, utf8] = atoms;
+        ask_for_plain_repeats(&mut link)?;
+        let keys = read_keys(&mut link, &setup)?;
+
+        let mut window = Window {
+            link,
+            id,
+            root: setup.root,
+            gc,
+            setup,
+            keys,
+            w,
+            h,
+            protocols,
+            delete,
+            ping,
+            picture: Vec::new(),
+            picture_w: 0,
+            picture_h: 0,
+            late: None,
+        };
+        window.create(title, net_name, utf8);
+        // A round trip, so that a refused window is an error here and not at some later poll.
+        let start = window.link.begin(43, 0);
+        let sequence = window.link.end(start);
+        window.link.reply(sequence)?;
+        let mut early = Vec::new();
+        while let Some(packet) = window.link.next() {
+            if u8_at(&packet, 0) == Some(0) {
+                return Err(x_error(&packet));
+            }
+            early.push(packet);
+        }
+        window.link.put_back(early);
+        Ok(window)
+    }
+
+    /// Queues CreateWindow, the properties, CreateGC and MapWindow.
+    fn create(&mut self, title: &str, net_name: u32, utf8: u32) {
+        let (id, setup) = (self.id, self.setup);
+        let start = self.link.begin(1, setup.depth);
+        let out = &mut self.link.out;
+        put_u32(out, id);
+        put_u32(out, setup.root);
+        put_u32(out, 0); // x, y
+        put_u16(out, self.w as u16);
+        put_u16(out, self.h as u16);
+        put_u16(out, 0); // border
+        put_u16(out, 1); // InputOutput
+        put_u32(out, setup.visual);
+        // background-pixel, bit-gravity NorthWest (a resize keeps the picture), event-mask
+        put_u32(out, 0x2 | 0x10 | 0x800);
+        put_u32(out, setup.black);
+        put_u32(out, 1);
+        put_u32(out, EVENTS);
+        self.link.end(start);
+
+        // Latin-1 for old window managers, and UTF-8 for the rest.
+        let mut latin = Vec::new();
+        for c in title.chars() {
+            latin.push(if (c as u32) < 256 { c as u32 as u8 } else { b'?' });
+        }
+        self.property(WM_NAME, STRING, 8, &latin);
+        self.property(net_name, utf8, 8, title.as_bytes());
+        self.property(WM_CLASS, STRING, 8, b"vizmancer\0Vizmancer\0");
+        let mut protocols = Vec::new();
+        put_u32(&mut protocols, self.delete);
+        put_u32(&mut protocols, self.ping);
+        self.property(self.protocols, ATOM, 32, &protocols);
+
+        let start = self.link.begin(55, 0);
+        let out = &mut self.link.out;
+        put_u32(out, self.gc);
+        put_u32(out, id);
+        put_u32(out, 0);
+        self.link.end(start);
+
+        let start = self.link.begin(8, 0);
+        put_u32(&mut self.link.out, id);
+        self.link.end(start);
+    }
+
+    /// ChangeProperty, replacing. `format` is 8 or 32 bits.
+    fn property(&mut self, name: u32, kind: u32, format: u8, value: &[u8]) {
+        let start = self.link.begin(18, 0);
+        let out = &mut self.link.out;
+        put_u32(out, self.id);
+        put_u32(out, name);
+        put_u32(out, kind);
+        out.push(format);
+        put_zeros(out, 3);
+        let units = if format == 32 { value.len() / 4 } else { value.len() };
+        put_u32(out, units as u32);
+        put_padded(out, value);
+        self.link.end(start);
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.w, self.h)
+    }
+
+    /// What has happened since the last call, without waiting. Moves and resizes in a row are merged into their last.
+    pub fn poll(&mut self) -> Result<Vec<Event>, Fail> {
+        // What came before the connection broke is still delivered, and the next poll fails.
+        let read = self.link.fill();
+        let mut events = Vec::new();
+        let mut repaint = false;
+        while let Some(packet) = self.link.next() {
+            if let Err(error) = self.take(&packet, &mut events, &mut repaint) {
+                self.late = Some(error);
+                break;
+            }
+        }
+        if repaint {
+            self.paint();
+        }
+        if read.is_ok() && !self.link.out.is_empty() {
+            if let Err(error) = self.link.flush() {
+                self.late = Some(error);
+            }
+        }
+        if events.is_empty() {
+            if let Some(error) = self.late.take() {
+                return Err(error);
+            }
+            read?;
+        }
+        Ok(events)
+    }
+
+    /// Handles one event or error.
+    fn take(&mut self, packet: &[u8], events: &mut Vec<Event>, repaint: &mut bool) -> Result<(), Fail> {
+        let Some(kind) = u8_at(packet, 0) else { return Ok(()) };
+        let detail = u8_at(packet, 1).unwrap_or(0);
+        // The top bit marks an event that another client sent.
+        match kind & 0x7f {
+            0 => return Err(x_error(packet)),
+            2 | 3 => {
+                let state = u16_at(packet, 28).unwrap_or(0);
+                let sym = self.keys.sym(detail, state);
+                let mods = self.keys.mods(state);
+                let down = kind & 0x7f == 2;
+                events.push(Event::Key { code: detail as u32, sym, down, mods });
+                // With Control, Alt or Super held, a key is a command and types nothing.
+                if down && mods & 0b1110 == 0 {
+                    if let Some(c) = char_of(sym) {
+                        events.push(Event::Text(c));
+                    }
+                }
+            }
+            4 | 5 => {
+                self.moved(packet, events);
+                let down = kind & 0x7f == 4;
+                // A notch of the wheel is a press and a release of button 4, 5, 6 or 7.
+                let turn = match detail {
+                    4 => Some((0.0, 1.0)),
+                    5 => Some((0.0, -1.0)),
+                    6 => Some((-1.0, 0.0)),
+                    7 => Some((1.0, 0.0)),
+                    _ => None,
+                };
+                match turn {
+                    Some((right, up)) => {
+                        if down {
+                            events.push(Event::Wheel(right, up));
+                        }
+                    }
+                    None => events.push(Event::Button { n: detail as u32, down }),
+                }
+            }
+            6 => self.moved(packet, events),
+            9 | 10 => {
+                // Modes 1 and 2 are a grab's, and details 5 to 7 are about the pointer or the root.
+                let mode = u8_at(packet, 8).unwrap_or(0);
+                if mode != 1 && mode != 2 && detail < 5 {
+                    events.push(Event::Focus(kind & 0x7f == 9));
+                }
+            }
+            12 => *repaint = true,
+            17 => {
+                if u32_at(packet, 8) == Some(self.id) {
+                    events.push(Event::Close);
+                }
+            }
+            22 => {
+                let w = u16_at(packet, 20).unwrap_or(0) as u32;
+                let h = u16_at(packet, 22).unwrap_or(0) as u32;
+                if w > 0 && h > 0 && (w, h) != (self.w, self.h) {
+                    self.w = w;
+                    self.h = h;
+                    if let Some(Event::Resize(_, _)) = events.last() {
+                        events.pop();
+                    }
+                    events.push(Event::Resize(w, h));
+                }
+            }
+            33 => self.message(packet, events),
+            // MappingNotify: request 2 is about the pointer's buttons.
+            34 => {
+                if u8_at(packet, 4) != Some(2) {
+                    self.keys = read_keys(&mut self.link, &self.setup)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The pointer's place, which each button event has too.
+    fn moved(&self, packet: &[u8], events: &mut Vec<Event>) {
+        let (Some(x), Some(y)) = (i16_at(packet, 24), i16_at(packet, 26)) else { return };
+        let place = Event::Move(x as f32, y as f32);
+        if let Some(Event::Move(_, _)) = events.last() {
+            events.pop();
+        }
+        events.push(place);
+    }
+
+    /// A ClientMessage from the window manager (ICCCM 4.2.8, EWMH _NET_WM_PING).
+    fn message(&mut self, packet: &[u8], events: &mut Vec<Event>) {
+        if u8_at(packet, 1) != Some(32) || u32_at(packet, 8) != Some(self.protocols) {
+            return;
+        }
+        let what = u32_at(packet, 12);
+        if what == Some(self.delete) {
+            events.push(Event::Close);
+        } else if what == Some(self.ping) {
+            // The answer is the same message, sent to the root.
+            let start = self.link.begin(25, 0);
+            let out = &mut self.link.out;
+            put_u32(out, self.root);
+            put_u32(out, 0x8_0000 | 0x10_0000); // SubstructureNotify, SubstructureRedirect
+            out.extend_from_slice(packet.get(..4).unwrap_or(&[]));
+            put_u32(out, self.root);
+            out.extend_from_slice(packet.get(8..32).unwrap_or(&[]));
+            self.link.end(start);
+        }
+    }
+
+    /// Shows an RGBA8 picture whose first row is the bottom one, with its top left at the window's.
+    /// Alpha is ignored. What doesn't fit the window is cut off, and what the picture doesn't cover stays.
+    pub fn present(&mut self, w: u32, h: u32, px: &[u8]) -> Result<(), Fail> {
+        // Two u32s and a factor of 4 can pass a u64, but not a u128.
+        if px.len() as u128 != w as u128 * h as u128 * 4 {
+            return fail(BAD_ARGUMENT, &format!("{} bytes aren't a {w} by {h} RGBA8 picture", px.len()));
+        }
+        self.picture_w = at_most(self.w, w);
+        self.picture_h = at_most(self.h, h);
+        let (wide, high) = (self.picture_w as usize, self.picture_h as usize);
+        pack(&self.setup.layout, w as usize, h as usize, px, wide, high, &mut self.picture);
+        if wide > 0 && high > 0 && self.picture.is_empty() {
+            return fail(BAD_ARGUMENT, "no memory for the picture");
+        }
+        self.paint();
+        self.link.flush()
+    }
+
+    /// Queues PutImage requests for the last picture, in strips that the server's limit allows.
+    fn paint(&mut self) {
+        let row = stride(&self.setup.layout, self.picture_w as usize);
+        // The length field has 16 bits, whatever the server says.
+        let limit = self.setup.max_request.min(65535 * 4).saturating_sub(PUT_IMAGE_HEAD);
+        let mut y = 0;
+        while y < self.picture_h {
+            let rows = rows_that_fit(limit, row, (self.picture_h - y) as usize);
+            let from = (y as usize).saturating_mul(row);
+            let to = from.saturating_add(rows.saturating_mul(row));
+            // No row fits only if the window is wider than any screen.
+            let Some(strip) = self.picture.get(from..to) else { return };
+            if rows == 0 {
+                return;
+            }
+            let start = self.link.begin(72, 2); // ZPixmap
+            let out = &mut self.link.out;
+            put_u32(out, self.id);
+            put_u32(out, self.gc);
+            put_u16(out, self.picture_w as u16);
+            put_u16(out, rows as u16);
+            put_u16(out, 0);
+            put_u16(out, y as u16);
+            out.push(0);
+            out.push(self.setup.depth);
+            put_u16(out, 0);
+            put_padded(out, strip);
+            self.link.end(start);
+            y += rows as u32;
+        }
+    }
+}
+
+/// InternAtom, which makes the atom if there is none.
+fn intern(link: &mut Link, name: &str) -> u16 {
+    let start = link.begin(16, 0);
+    put_u16(&mut link.out, name.len() as u16);
+    put_u16(&mut link.out, 0);
+    put_padded(&mut link.out, name.as_bytes());
+    link.end(start)
+}
+
+/// By default a held key sends a release before each repeat, which looks like quick typing.
+/// XKB's detectable autorepeat leaves those out. A server without XKB keeps sending them.
+fn ask_for_plain_repeats(link: &mut Link) -> Result<(), Fail> {
+    let name = b"XKEYBOARD";
+    let start = link.begin(98, 0);
+    put_u16(&mut link.out, name.len() as u16);
+    put_u16(&mut link.out, 0);
+    put_padded(&mut link.out, name);
+    let sequence = link.end(start);
+    let reply = link.reply(sequence)?;
+    let (Some(1), Some(xkb)) = (u8_at(&reply, 8), u8_at(&reply, 9)) else { return Ok(()) };
+
+    let start = link.begin(xkb, 0); // UseExtension, version 1.0
+    put_u16(&mut link.out, 1);
+    put_u16(&mut link.out, 0);
+    let sequence = link.end(start);
+    let reply = link.reply(sequence)?;
+    if u8_at(&reply, 1) != Some(1) {
+        return Ok(());
+    }
+
+    let start = link.begin(xkb, 21); // PerClientFlags
+    put_u16(&mut link.out, 0x100); // the core keyboard
+    put_u16(&mut link.out, 0);
+    put_u32(&mut link.out, 1); // which flags to change: DetectableAutoRepeat
+    put_u32(&mut link.out, 1);
+    put_zeros(&mut link.out, 12);
+    let sequence = link.end(start);
+    link.reply(sequence)?;
+    Ok(())
+}
+
+fn read_keys(link: &mut Link, setup: &Setup) -> Result<Keys, Fail> {
+    let start = link.begin(101, 0);
+    link.out.push(setup.min_key);
+    link.out.push(setup.max_key.saturating_sub(setup.min_key).saturating_add(1));
+    put_u16(&mut link.out, 0);
+    let mapping = link.end(start);
+    let start = link.begin(119, 0);
+    let modifiers = link.end(start);
+    let mapping = link.reply(mapping)?;
+    let modifiers = link.reply(modifiers)?;
+    match Keys::new(setup.min_key, &mapping, &modifiers) {
+        Some(keys) => Ok(keys),
+        None => fail(BROKEN, "X server sent a malformed keyboard map"),
+    }
+}

@@ -1,0 +1,196 @@
+//! The server's answer to connection setup: what a window and its pixels need.
+//! Source: X11 protocol, section 8 and Appendix B ("Connection Setup"), little-endian client.
+
+#![dialect(Rust)]
+
+use crate::measure::padding;
+use crate::pixels::Layout;
+use crate::wire::{u16_at, u32_at, u8_at};
+use crate::{fail, Fail, BROKEN, NO_DISPLAY};
+
+const FORMATS_FIXED: usize = 40;
+const FORMAT: usize = 8;
+const SCREEN: usize = 40;
+const DEPTH: usize = 8;
+const VISUAL: usize = 24;
+const TRUE_COLOR: u8 = 4;
+const DIRECT_COLOR: u8 = 5;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Setup {
+    pub(crate) id_base: u32,
+    pub(crate) id_mask: u32,
+    /// In bytes.
+    pub(crate) max_request: usize,
+    pub(crate) min_key: u8,
+    pub(crate) max_key: u8,
+    pub(crate) root: u32,
+    pub(crate) root_w: u16,
+    pub(crate) root_h: u16,
+    pub(crate) black: u32,
+    pub(crate) visual: u32,
+    pub(crate) depth: u8,
+    pub(crate) layout: Layout,
+}
+
+#[derive(Clone, Copy)]
+struct Visual {
+    class: u8,
+    red: u32,
+    green: u32,
+    blue: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Screen {
+    root: u32,
+    black: u32,
+    w: u16,
+    h: u16,
+    visual_id: u32,
+    depth: u8,
+    /// The root visual, if the screen lists it at its root depth.
+    visual: Option<Visual>,
+}
+
+/// `n` bytes from `at`; `None` if the reply ends first.
+fn record(reply: &[u8], at: usize, n: usize) -> Option<&[u8]> {
+    reply.get(at..at.checked_add(n)?)
+}
+
+/// Reads one screen with its depths and visuals; also returns where the next one starts.
+fn read_screen(reply: &[u8], start: usize) -> Option<(Screen, usize)> {
+    let s = record(reply, start, SCREEN)?;
+    let mut screen = Screen {
+        root: u32_at(s, 0)?,
+        black: u32_at(s, 12)?,
+        w: u16_at(s, 20)?,
+        h: u16_at(s, 22)?,
+        visual_id: u32_at(s, 32)?,
+        depth: u8_at(s, 38)?,
+        visual: None,
+    };
+    let depths = u8_at(s, 39)?;
+    let mut at = start.checked_add(SCREEN)?;
+    for _ in 0..depths {
+        let d = record(reply, at, DEPTH)?;
+        let depth = u8_at(d, 0)?;
+        let visuals = u16_at(d, 2)?;
+        at = at.checked_add(DEPTH)?;
+        for _ in 0..visuals {
+            let v = record(reply, at, VISUAL)?;
+            if depth == screen.depth && u32_at(v, 0)? == screen.visual_id {
+                screen.visual = Some(Visual {
+                    class: u8_at(v, 4)?,
+                    red: u32_at(v, 8)?,
+                    green: u32_at(v, 12)?,
+                    blue: u32_at(v, 16)?,
+                });
+            }
+            at = at.checked_add(VISUAL)?;
+        }
+    }
+    Some((screen, at))
+}
+
+fn cut_short<T>() -> Result<T, Fail> {
+    fail(BROKEN, "X server setup reply is cut short")
+}
+
+/// `reply` is the whole success reply from byte 0.
+pub(crate) fn parse_setup(reply: &[u8], screen: u32) -> Result<Setup, Fail> {
+    let Some(head) = record(reply, 0, FORMATS_FIXED) else { return cut_short() };
+    let (Some(id_base), Some(id_mask), Some(vendor), Some(units)) =
+        (u32_at(head, 12), u32_at(head, 16), u16_at(head, 24), u16_at(head, 26))
+    else {
+        return cut_short();
+    };
+    let (Some(status), Some(screens), Some(formats), Some(order), Some(min_key), Some(max_key)) =
+        (u8_at(head, 0), u8_at(head, 28), u8_at(head, 29), u8_at(head, 30), u8_at(head, 34), u8_at(head, 35))
+    else {
+        return cut_short();
+    };
+    if status != 1 {
+        return fail(BROKEN, "X server setup reply is not a success");
+    }
+    if id_mask == 0 {
+        return fail(BROKEN, "X server offers no resource ids");
+    }
+    if min_key > max_key {
+        return fail(BROKEN, "X server keycode range is inverted");
+    }
+    if order > 1 {
+        return fail(BROKEN, "X server image byte order is unknown");
+    }
+    let vendor = vendor as usize;
+    let first_format = FORMATS_FIXED.saturating_add(vendor).saturating_add(padding(vendor));
+    let format_bytes = (formats as usize).saturating_mul(FORMAT);
+    let Some(table) = record(reply, first_format, format_bytes) else { return cut_short() };
+
+    // Every screen is walked, so that a reply cut anywhere is refused.
+    let mut at = first_format.saturating_add(format_bytes);
+    let mut wanted = None;
+    for index in 0..screens {
+        let Some((found, next)) = read_screen(reply, at) else { return cut_short() };
+        if index as u32 == screen {
+            wanted = Some(found);
+        }
+        at = next;
+    }
+    let Some(found) = wanted else { return fail(NO_DISPLAY, "X server has no such screen") };
+    let Some(visual) = found.visual else {
+        return fail(NO_DISPLAY, "X screen does not list its root visual");
+    };
+    if visual.class != TRUE_COLOR && visual.class != DIRECT_COLOR {
+        return fail(NO_DISPLAY, "X screen's root visual is not TrueColor or DirectColor");
+    }
+
+    let mut layout = None;
+    for i in 0..formats as usize {
+        let Some(f) = record(table, i.saturating_mul(FORMAT), FORMAT) else { return cut_short() };
+        if u8_at(f, 0) == Some(found.depth) {
+            let (Some(bits), Some(pad)) = (u8_at(f, 1), u8_at(f, 2)) else { return cut_short() };
+            layout = Layout::new(bits, pad, order == 1, visual.red, visual.green, visual.blue);
+            break;
+        }
+    }
+    let Some(layout) = layout else {
+        return fail(NO_DISPLAY, "X screen's pixel format is not supported");
+    };
+    Ok(Setup {
+        id_base,
+        id_mask,
+        max_request: (units as usize).saturating_mul(4),
+        min_key,
+        max_key,
+        root: found.root,
+        root_w: found.w,
+        root_h: found.h,
+        black: found.black,
+        visual: found.visual_id,
+        depth: found.depth,
+        layout,
+    })
+}
+
+/// A Failed (0) or Authenticate (2) answer to connection setup.
+pub(crate) fn refusal(reply: &[u8]) -> Fail {
+    let body = reply.get(8..).unwrap_or(&[]);
+    let reason = match u8_at(reply, 0) {
+        Some(0) => {
+            let n = u8_at(reply, 1).unwrap_or(0) as usize;
+            body.get(..n).unwrap_or(body)
+        }
+        Some(2) => {
+            // Zeros only pad the text to a multiple of four.
+            let mut n = body.len();
+            while n > 0 && body.get(n.wrapping_sub(1)) == Some(&0) {
+                n = n.wrapping_sub(1);
+            }
+            body.get(..n).unwrap_or(body)
+        }
+        _ => return Fail { code: BROKEN, msg: "X server setup reply is malformed".to_string() },
+    };
+    let text = String::from_utf8_lossy(reason);
+    Fail { code: NO_DISPLAY, msg: format!("X server refused: {}", text) }
+}

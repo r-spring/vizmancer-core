@@ -30,6 +30,12 @@ net|HTTP/1.1 message syntax, framing, chunked|RFC 9112, RFC 9110|9112 sec 2-7; 9
 net|WebSocket handshake, framing, close|RFC 6455|sec 4-5, 7
 net|SHA-1|RFC 3174|sec 3-6
 net|base64|RFC 4648|sec 4
+win|requests,replies,events,setup,keysym rules,legacy keysym table|X Window System Protocol, X11R7 (X.Org)|x.org/releases/current/doc/xproto/x11protocol.html secs 1,5,8-12, app A,B; table values from x11proto keysymdef.h
+win|detectable autorepeat, group bits, ALPHABETIC shift/caps|X Keyboard Extension protocol (X.Org)|x.org/releases/current/doc/kbproto/xkbproto.html
+win|WM_NAME WM_CLASS WM_DELETE_WINDOW|ICCCM (X.Org)|secs 4.1.2,4.2.8
+win|_NET_WM_NAME _NET_WM_PING|EWMH (freedesktop.org)|specifications.freedesktop.org/wm-spec
+win|cookie file format|Xsecurity, Xau docs (X.Org)|x.org/releases/current/doc/man/man7/Xsecurity.7.xhtml
+win|fake input (tests only)|XTEST extension protocol (X.Org)|x.org/releases/current/doc/xextproto/xtest.html
 dsp|biquad coefficients|W3C Note Audio EQ Cookbook|https://www.w3.org/TR/audio-eq-cookbook/
 dsp|window functions (rect, Hann, Hamming, Blackman, 4-term Blackman-Harris)|F.J. Harris, "On the use of windows for harmonic analysis with the DFT", Proc. IEEE 66(1), 1978|DOI 10.1109/PROC.1978.10837
 dsp|resampler: band-limited reconstruction by Kaiser-windowed sinc|C.E. Shannon, "Communication in the presence of noise", Proc. IRE 37(1), 1949; J.F. Kaiser window as in Harris 1978|DOI 10.1109/JRPROC.1949.232969

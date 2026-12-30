@@ -1,0 +1,134 @@
+//! RGBA8 pixels to the server's ZPixmap rows.
+//! Source: X11 protocol, section 8 ("Server Information": image formats, visual masks).
+
+#![dialect(Rust)]
+
+/// How the server lays out one pixel and one row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Layout {
+    /// Per pixel: 2, 3 or 4.
+    pub(crate) bytes: usize,
+    /// Rows are a multiple of this: 1, 2 or 4.
+    pub(crate) row_pad: usize,
+    pub(crate) big_endian: bool,
+    pub(crate) red: u32,
+    pub(crate) green: u32,
+    pub(crate) blue: u32,
+}
+
+/// One contiguous run of 1 to 16 bits below `bits`.
+fn good_mask(mask: u32, bits: u8) -> bool {
+    if mask == 0 || mask.count_ones() > 16 {
+        return false;
+    }
+    if bits < 32 && mask.checked_shr(bits as u32) != Some(0) {
+        return false;
+    }
+    let run = mask.checked_shr(mask.trailing_zeros()).unwrap_or(0);
+    run & run.wrapping_add(1) == 0
+}
+
+impl Layout {
+    pub(crate) fn new(
+        bits_per_pixel: u8,
+        scanline_pad: u8,
+        big_endian: bool,
+        red: u32,
+        green: u32,
+        blue: u32,
+    ) -> Option<Layout> {
+        let bytes = match bits_per_pixel {
+            16 => 2,
+            24 => 3,
+            32 => 4,
+            _ => return None,
+        };
+        let row_pad = match scanline_pad {
+            8 => 1,
+            16 => 2,
+            32 => 4,
+            _ => return None,
+        };
+        if !good_mask(red, bits_per_pixel) || !good_mask(green, bits_per_pixel) || !good_mask(blue, bits_per_pixel) {
+            return None;
+        }
+        Some(Layout { bytes, row_pad, big_endian, red, green, blue })
+    }
+}
+
+/// Bytes in a row of `w` pixels, saturating.
+pub(crate) fn stride(l: &Layout, w: usize) -> usize {
+    let raw = w.saturating_mul(l.bytes);
+    let pad = if l.row_pad == 0 { 1 } else { l.row_pad };
+    let over = raw % pad;
+    if over == 0 { raw } else { raw.saturating_add(pad - over) }
+}
+
+/// Where a channel sits and its largest value.
+fn channel(mask: u32) -> (u32, u64) {
+    let shift = mask.trailing_zeros();
+    (shift, mask.checked_shr(shift).unwrap_or(0) as u64)
+}
+
+/// An 8-bit value scaled to the channel, rounded to nearest, in place.
+fn scaled(c: u8, to: (u32, u64)) -> u32 {
+    // At most 255 * u32::MAX + 127, so u64 holds it.
+    let value = (c as u64).wrapping_mul(to.1).wrapping_add(127) / 255;
+    (value as u32).checked_shl(to.0).unwrap_or(0)
+}
+
+/// Clears `out` and writes the top-left `w` by `h` of RGBA8 `px`, `src_w` by `src_h` with its bottom row first.
+/// The server's rows start at the top.
+/// Pixels that `px` lacks are 0. `out` stays empty if the image cannot be allocated.
+pub(crate) fn pack(l: &Layout, src_w: usize, src_h: usize, px: &[u8], w: usize, h: usize, out: &mut Vec<u8>) {
+    out.clear();
+    let stride = stride(l, w);
+    let Some(total) = stride.checked_mul(h) else { return };
+    if total == 0 || l.bytes == 0 || l.bytes > 4 || out.try_reserve_exact(total).is_err() {
+        return;
+    }
+    out.resize(total, 0);
+    let src_row = src_w.saturating_mul(4);
+    let take = if w < src_w { w } else { src_w };
+    let common = l.bytes == 4 && !l.big_endian && l.red == 0x00ff_0000 && l.green == 0x0000_ff00 && l.blue == 0x0000_00ff;
+    let red = channel(l.red);
+    let green = channel(l.green);
+    let blue = channel(l.blue);
+    let mut below = src_h;
+    for row in out.chunks_exact_mut(stride) {
+        if below == 0 {
+            break;
+        }
+        below = below.wrapping_sub(1);
+        let rest = px.get(below.saturating_mul(src_row)..).unwrap_or(&[]);
+        let n = take.saturating_mul(4);
+        let src = rest.get(..n).unwrap_or(rest);
+        if common {
+            // The usual server: only red and blue change places.
+            for (d, s) in row.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                if let ([db, dg, dr, _], &[r, g, b, _]) = (d, s) {
+                    *db = b;
+                    *dg = g;
+                    *dr = r;
+                }
+            }
+        } else {
+            for (d, s) in row.chunks_exact_mut(l.bytes).zip(src.chunks_exact(4)) {
+                if let &[r, g, b, _] = s {
+                    let value = scaled(r, red) | scaled(g, green) | scaled(b, blue);
+                    let le = value.to_le_bytes();
+                    let mut i = if l.big_endian { l.bytes } else { 0 };
+                    for o in d {
+                        if l.big_endian {
+                            i = i.wrapping_sub(1);
+                        }
+                        *o = le.get(i).copied().unwrap_or(0);
+                        if !l.big_endian {
+                            i = i.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

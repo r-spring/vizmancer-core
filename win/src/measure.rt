@@ -1,0 +1,39 @@
+//! Small sizes the wire code depends on, with contracts proved in proofs/Lib.antt.
+#![dialect(Rattle)]
+
+/// Bytes that pad `n` to a multiple of 4 (X11 protocol, "Request Format").
+#[total]
+pub(crate) fn padding(n: usize) -> usize
+    ensures aligned { (n + result) % 4 ≡ 0 }
+    ensures small { result < 4 }
+{
+    let over = n % 4;
+    let short = 4 - over;
+    short % 4
+}
+
+/// The smaller of what there is and what is wanted.
+#[total]
+pub(crate) fn at_most(have: u32, want: u32) -> u32
+    ensures in_have { result ≤ have }
+    ensures in_want { result ≤ want }
+    ensures either { (result ≡ have) ⊎ (result ≡ want) }
+{
+    if have < want { have } else { want }
+}
+
+/// How many rows of `stride` bytes fit in `limit` bytes, at most `left`. None if a row has no bytes.
+#[total]
+pub(crate) fn rows_that_fit(limit: usize, stride: usize, left: usize) -> usize
+    ensures in_left { result ≤ left }
+    ensures in_limit { result * stride ≤ limit }
+    ensures empty { stride ≡ 0 → result ≡ 0 }
+    ensures maximal { stride ≢ 0 → result < left → limit < (result + 1) * stride }
+{
+    if stride == 0 {
+        return 0;
+    }
+    let fit = limit / stride;
+    prove! { (fit * stride ≤ limit) × (left ≤ fit → left * stride ≤ limit) × (limit < (fit + 1) * stride) };
+    if fit < left { fit } else { left }
+}
