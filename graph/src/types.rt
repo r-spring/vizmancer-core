@@ -1,0 +1,22 @@
+// Type table, op.md. Signatures only: bodies are piece types.
+#![dialect(Rust)]
+use super::OpDef;
+use base::{Fail, UNSUPPORTED};
+
+pub struct Types {
+    defs: Vec<&'static OpDef>,
+}
+
+impl Types {
+    pub fn new() -> Types { Types { defs: Vec::new() } }
+
+    // refuses a double or malformed name, double parameter, default outside lo..hi, seq that is no Sequence
+    pub fn add(&mut self, _def: &'static OpDef) -> Result<(), Fail> {
+        Err(Fail { code: UNSUPPORTED, msg: String::from("not built") })
+    }
+
+    pub fn find(&self, _name: &str) -> Option<&'static OpDef> { None }
+
+    // sorted
+    pub fn names(&self) -> Vec<&'static str> { Vec::new() }
+}

@@ -88,3 +88,6 @@ base|continued fraction convergents and intermediate fractions|plain maths|Khinc
 base|to_pcm from_pcm, Pix/Store tables, flip_rows|user-supplied spec|docs/specs/core/values.md R10, docs/specs/tasks/core-1.md
 base|pixel pack/unpack, packed layouts A2B10G10R10_UNORM_PACK32 B10G11R11_UFLOAT_PACK32, small floats|Vulkan 1.3 spec; IEEE 754|Vulkan "Format Definition", "Unsigned 11/10-Bit Floating-Point Numbers", "16-Bit Floating-Point Numbers"
 build|in-crate tests: --tests build, harness, runner|rattle 3237c1496|rattle/tests/runner/README.md, rattle/bazel/{rules.bzl,harness/plain.rt,run_tests.sh}
+graph|data: families, Image/Dat/Handle/Data, empty data, sameness|user-supplied spec|docs/specs/core/values.md R4-R9 E1-E4, docs/specs/tasks/core-1.md
+graph|op: operator types, flags, Host, NONE defaults as public constants|user-supplied spec; rattle 3237c1496|docs/specs/tasks/op.md, docs/specs/core/network.md R17; rattle/compiler/proving/proof-terms/README.md "Constants and statics"
+graph|world, cmd, reads interfaces: noted changes as exact inverse, wires to In/Out operators by operator, restartable read list|own design over user-supplied spec|docs/specs/core/network.md R1-R4 R7-R10 R17-R20 R23 R24, docs/specs/core/cook.md R4 R7, docs/specs/tasks/op.md rules 5-9

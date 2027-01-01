@@ -1,0 +1,108 @@
+// op.md piece op: a made-up operator in a static, `..NONE` form, cooked over a made-up Host
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use base::{Id, Rate};
+use graph::*;
+use std::any::{Any, TypeId};
+
+fn cook(cx: &mut Cx) -> Result<(), Stop> {
+    if cx.def().name != "halfCHOP" { return Err(Stop::Ask); }
+    Err(Stop::Fail(String::from("made up")))
+}
+
+fn entries(_cx: &mut Cx, p: usize) -> Result<Vec<(String, String)>, Stop> {
+    if p == 1 { Ok(vec![(String::from("a"), String::from("A"))]) } else { Ok(Vec::new()) }
+}
+
+static COMMON: [ParDef; 1] = [ParDef { name: "rate", page: "Common", default: Def::F(60.0), lo: Some(0.0), ..ParDef::NONE }];
+
+static HALF: OpDef = OpDef {
+    name: "halfCHOP",
+    family: Family::Chop,
+    flags: &[Flag::Viewer],
+    ins: &[InDef { family: Family::Chop, need: true, label: "source" }],
+    many: true,
+    outs: &[Family::Chop],
+    pars: &[
+        ParDef { name: "gain", label: "Gain", kind: Kind::Float, default: Def::F(0.5), slider: (0.0, 2.0), ..ParDef::NONE },
+        ParDef { name: "mode", kind: Kind::Menu, default: Def::S("a"), menu: &[("a", "A"), ("b", "B")], ..ParDef::NONE },
+        ParDef { name: "const", kind: Kind::Sequence, default: Def::I(1), ..ParDef::NONE },
+        ParDef { name: "value", kind: Kind::Op(Some(Family::Dat)), default: Def::S(""), seq: Some(2), ..ParDef::NONE },
+    ],
+    shared: &COMMON,
+    root: Root::While(0),
+    entries: Some(entries),
+    cook,
+    ..OpDef::NONE
+};
+
+static BOX: OpDef = OpDef { name: "boxCOMP", base: "b", ..OpDef::NONE };
+
+struct Empty { frame: u64 }
+
+impl Host for Empty {
+    fn input(&mut self, _i: usize) -> Result<Option<Data>, Stop> { Ok(None) }
+    fn inputs(&mut self) -> Result<usize, Stop> { Ok(0) }
+    fn all(&mut self) -> Result<Vec<Option<Data>>, Stop> { Ok(Vec::new()) }
+    fn par(&mut self, _p: usize, _b: Option<usize>) -> Result<Val, Stop> { Ok(Val::F(0.0)) }
+    fn blocks(&mut self, _p: usize) -> Result<usize, Stop> { Ok(0) }
+    fn pulsed(&mut self, _p: usize) -> Result<bool, Stop> { Ok(false) }
+    fn find(&mut self, _p: usize) -> Result<Option<Op>, Stop> { Ok(None) }
+    fn finds(&mut self, _p: usize) -> Result<Vec<Op>, Stop> { Ok(Vec::new()) }
+    fn data(&mut self, _op: Op, _out: usize) -> Result<Option<Data>, Stop> { Ok(None) }
+    fn last(&mut self, _op: Op, _out: usize) -> Result<Option<Data>, Stop> { Ok(None) }
+    fn par_of(&mut self, _op: Op, _name: &str) -> Result<Option<Val>, Stop> { Ok(None) }
+    fn about(&mut self, _op: Op) -> Result<About, Stop> { Ok(About { name: String::from("x"), ..About::NONE }) }
+    fn frame(&mut self) -> u64 { self.frame }
+    fn time(&mut self) -> f64 { 0.0 }
+    fn step(&mut self) -> u32 { 0 }
+    fn timeline(&mut self, _op: Option<Op>) -> Result<Tl, Stop> { Ok(Tl::new(Op::new(Id::NONE))) }
+    fn tl(&mut self, _t: Tl, _part: TlPart) -> Result<TlVal, Stop> { Ok(TlVal::Frame(1)) }
+    fn slice(&mut self, _rate: Rate) -> Option<(i64, i64)> { None }
+    fn service(&mut self, t: TypeId) -> Option<&mut dyn Any> {
+        if t == TypeId::of::<u64>() { Some(&mut self.frame) } else { None }
+    }
+}
+
+fn bad(t: &str) -> u8 {
+    println!("{}", t);
+    1
+}
+
+fn main() -> u8 {
+    let defs: [&'static OpDef; 2] = [&HALF, &BOX];
+    let d = defs[0];
+    let mut host = Empty { frame: 7 };
+    match host.service(TypeId::of::<u64>()) {
+        Some(s) => match s.downcast_mut::<u64>() { Some(n) => *n = 8, None => return bad("service type") },
+        None => return bad("service"),
+    }
+    if host.frame() != 8 { return bad("service write"); }
+    let old = 3u64;
+    {
+        let mut cx = Cx::new(&mut host, Some(&old), d);
+        if (d.cook)(&mut cx) != Err(Stop::Fail(String::from("made up"))) { return bad("cook"); }
+        match d.entries { Some(f) => match f(&mut cx, 1) { Ok(v) => if v.len() != 1 { return bad("entries"); }, Err(_) => return bad("entries") }, None => return bad("no entries") }
+    }
+    let mut cx = Cx::new(&mut host, None, defs[1]);
+    if (defs[1].cook)(&mut cx) != Ok(()) { return bad("comp_cook"); }
+    if d.par_at("const") != Some(2) || d.par_at("rate") != Some(SHARED) || d.par_at("nix").is_some() || d.par(4).is_some()
+        || d.par(SHARED + 1).is_some() { return bad("par_at"); }
+    match (d.par(3), d.par(SHARED)) {
+        (Some(v), Some(r)) => if v.seq != Some(2) || v.kind != Kind::Op(Some(Family::Dat)) || r.default != Def::F(60.0) || r.page != "Common" { return bad("par"); },
+        _ => return bad("par"),
+    }
+    if BOX.family != Family::Comp || BOX.ins.len() != 0 || BOX.pars.len() != 0 || BOX.root != Root::No { return bad("NONE"); }
+    // N R17 T23
+    let mut on = 0;
+    for f in Flag::ALL.iter() {
+        if Flag::find(f.name()) != Some(*f) { return bad("flag name"); }
+        if f.start() { on += 1; }
+    }
+    if on != 3 || Flag::find("nix").is_some() || Flag::Pickable.on(Family::Chop) || !Flag::Pickable.on(Family::Comp)
+        || Flag::Export.on(Family::Comp) || !Flag::Export.on(Family::Dat) || !Flag::Compare.on(Family::Pop)
+        || Flag::Template.on(Family::Top) { return bad("flags"); }
+    let st: &dyn State = &old;
+    if st.any().downcast_ref::<u64>() != Some(&3) { return bad("state"); }
+    0
+}

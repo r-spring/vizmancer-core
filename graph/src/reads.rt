@@ -1,0 +1,112 @@
+// K R4 R7, op.md rules 5-9: what a cook read, and versions. Signatures only: bodies are piece reads.
+#![dialect(Rust)]
+use super::{About, Data, Op, Pin, Stop, Tl, TlPart, TlVal, Val};
+use base::Rate;
+
+// one call of a Host read; equal calls at the same place of a restart get the listed answer
+#[derive(Clone, Drop, PartialEq)]
+pub enum Call {
+    Input(usize),
+    Inputs,
+    All,
+    Par(usize, Option<usize>),
+    Blocks(usize),
+    Pulsed(usize),
+    Find(usize),
+    Finds(usize),
+    Data(Op, usize),
+    Last(Op, usize),
+    ParOf(Op, String),
+    About(Op),
+    Frame,
+    Time,
+    Step,
+    Timeline(Option<Op>),
+    Tl(Tl, TlPart),
+    Slice(Rate),
+}
+
+#[derive(Clone, Drop)]
+pub enum Answer {
+    Data(Option<Data>),
+    All(Vec<Option<Data>>),
+    Val(Option<Val>),
+    Count(usize),
+    Bool(bool),
+    Op(Option<Op>),
+    Ops(Vec<Op>),
+    About(About),
+    Frame(u64),
+    Time(f64),
+    Step(u32),
+    Timeline(Tl),
+    Tl(TlVal),
+    Slice(Option<(i64, i64)>),
+}
+
+// R4: one thing written down, with what it was. Versions are those of `Versions`.
+#[derive(Clone, Drop, PartialEq)]
+pub enum Seen {
+    // input connector of op -> what it is wired to
+    Wire(Op, Pin, Option<(Op, Pin)>),
+    Wires(Op, usize),
+    // path, seen from -> found
+    Path(String, Op, Option<Op>),
+    // operator asked, output -> operator whose data it is (the Out operator behind a COMP, R7), version
+    Data(Op, usize, Op, u64),
+    Par(Op, String, u64),
+    About(Op, u64),
+    Frame,
+    Time,
+    Timeline(Tl, TlPart, TlVal),
+    // file or device -> version
+    Outside(String, u64),
+}
+
+#[derive(Drop)]
+pub enum Next { Known(Answer), Work }
+
+#[derive(Drop)]
+pub enum End { Restart, Done, Fail(String) }
+
+// Reads of one cook, kept over its restarts.
+#[derive(Drop)]
+pub struct Reads {
+    pending: bool,
+}
+
+impl Reads {
+    // R6: a cook begins with an empty list
+    pub fn new() -> Reads { Reads { pending: false } }
+    // before each start: back to the first read, mark off; Fail `cook does not settle` after more than reads+2 starts
+    pub fn start(&mut self) -> Result<(), Stop> { Ok(()) }
+    // before each read. Known: give this answer. Work: the list is cut here, find the answer, then `done` or `wait`.
+    // Fail `read after service`
+    pub fn next(&mut self, _c: &Call) -> Result<Next, Stop> { Ok(Next::Work) }
+    // the answer, with all that was seen for it, in order; a ring gives [Seen::Frame] (R12)
+    pub fn done(&mut self, _c: Call, _a: Answer, _seen: Vec<Seen>) {}
+    // sets the mark; the caller then returns Err(Stop::Ask)
+    pub fn wait(&mut self) { self.pending = true; }
+    // the operator took a service: no reads from here
+    pub fn close(&mut self) {}
+    // after each start. Mark set: Restart whatever was returned; Ask without mark: Fail `ask without read`
+    pub fn end(&self, _r: &Result<(), Stop>) -> End { End::Done }
+    // for the up-to-date test, in the order written down (R5)
+    pub fn seen(&self) -> &[Seen] { &[] }
+    // pulse parameters read: taken when the cook ends
+    pub fn pulses(&self) -> Vec<usize> { Vec::new() }
+}
+
+// R7: only ever goes up, also over delete and undo; 0: never cooked
+pub struct Versions {
+    top: u64,
+}
+
+impl Versions {
+    pub fn new() -> Versions { Versions { top: 0 } }
+    pub fn data(&self, _op: Op) -> u64 { self.top }
+    // after each cook; `same`: operator is selective and its new data are the same, version stays
+    pub fn cooked(&mut self, _op: Op, _same: bool) -> u64 { self.top }
+    // version of a parameter that now has this value; goes up only when it differs from the one before
+    pub fn par(&mut self, _op: Op, _name: &str, _v: &Val) -> u64 { self.top }
+}

@@ -1,0 +1,18 @@
+// Cx over Host, op.md. Only its shape: the reads, conversions and throw-away are piece cx.
+#![dialect(Rust)]
+use super::{Host, OpDef, State};
+
+pub struct Cx<'a> {
+    host: &'a mut dyn Host,
+    old: Option<&'a dyn State>,
+    def: &'static OpDef,
+}
+
+impl<'a> Cx<'a> {
+    // for one start of a cook; old = state at the end of the last cooked frame (K R14)
+    pub fn new(host: &'a mut dyn Host, old: Option<&'a dyn State>, def: &'static OpDef) -> Cx<'a> {
+        Cx { host: host, old: old, def: def }
+    }
+
+    pub fn def(&self) -> &'static OpDef { self.def }
+}
