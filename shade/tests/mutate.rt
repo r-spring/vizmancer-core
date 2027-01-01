@@ -26,8 +26,10 @@ fn next(state: &mut u32) -> usize {
 }
 
 fn pieces() -> Vec<String> {
-    let text = "( ) { } [ ] , : ; . .. = += -> == < - not and if else for in while break return out fn let var \
-                f1 f2 f4 i1 b1 1 0.5 99999999999 1e99 true uv.xy .r time a c src(uv) texel(src,0,0) # é";
+    let text = "( ) { } [ ] , : ; . ? = += - == < && || ^ ~ ++ -- if else for while do switch case default break \
+                continue return discard const inout out in uniform struct void float vec2 vec3 ivec2 uvec3 bool mat2 mat3 \
+                1 0.5 7u 0x1F 99999999999 1e99 true uv.xy .x time color main() texture(tex,uv) vec3(1) f(1) a[2] \
+                #define #if #endif #else ## X(1) // /* */ é \\";
     let mut list = Vec::new();
     for word in text.split(' ') {
         list.push(format!(" {} ", word));

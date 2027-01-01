@@ -6,6 +6,7 @@
 #      std:* lines appear only while std is (re)proved. exit 0=no FAIL, 1=FAIL, 2=setup refused
 # crate: NAME/CRATE.txt keys deps clibs axioms; src/{lib,main}.{rt,rs}; optional specs/ proofs/ lemmas/ (*.antt only); main => out/bin/NAME
 # test: NAME/tests/T.rt (not common.rt) has `fn main() -> u8`; crate name t_NAME_T; optional tests/T/{specs,proofs,lemmas}/; cwd=repo root; stdout `SKIP why`+exit 0 = SKIP
+#       #[test] functions in NAME/src: shown as `inner`, proved as a 2nd build of the crate, 1 process each; no `io` clauses; stdout `SKIP why` is counted
 # env: RATTLE=compiler RATTLE_SRC=checkout of anthropics/rattle at toolchain.src (else ~/.cache/vizmancer/rattle-src-*, else fetched)
 #      VZ_MEM_GB=memory to plan with  VZ_TEST_TIMEOUT=secs(120)  CC=cc  RATTLE_FORMAT=formatter executable for fmt
 # pins: PREBUILT below | toolchain.sha256 (self-built compiler) | toolchain.src (source commit)
@@ -191,7 +192,9 @@ visit() {
 }
 
 # The path of a crate's files, less their extensions.
-art() { if is_std "$1"; then echo "$STD/$1"; else echo "$OUT/crate/$1/$1"; fi; }
+# INNER is a crate that this unit builds again with its #[test] functions, beside the real one.
+INNER=''
+art() { if [[ $1 == "$INNER" ]]; then echo "$OUT/test/$1/_inner/$1"; elif is_std "$1"; then echo "$STD/$1"; else echo "$OUT/crate/$1/$1"; fi; }
 root_of() { local it; for it in "$1.rt" "$1.rs"; do [[ ! -f $it ]] || { echo "$it"; return 0; }; done; return 1; }
 
 ## steps: tokens are GB of memory
@@ -263,8 +266,9 @@ prove_logic() {
 # Verdicts link .theorem of std and bin, .typed of lib. BASE has specs/ proofs/ lemmas/.
 prove_crate() {
   local kind=$1 name=$2 root=$3 base=$4 p=${5:?} it names option=--antt heavy=5 less=2 type=2
-  local own=(--crate-name "$2") library=() faces=() direct=() all=() specs=() proofs=() depth=() open=() sliced=()
+  local own=(--crate-name "$2") tests=() library=() faces=() direct=() all=() specs=() proofs=() depth=() open=() sliced=()
   shift 5
+  [[ $name != "$INNER" ]] || tests=(--tests)
   load_logic
   mkdir -p "${p%/*}"
   local prove=("${LOGIC[@]}" --checked-logic "$STD/logic")
@@ -299,17 +303,17 @@ prove_crate() {
   fi
 
   rm -f -- "${p:?}.rtc" "${p:?}.typed"
-  rt 2 interface "$p.rti" "${own[@]}" --codegen-output "$p.rtc" "${faces[@]}" "$root" || return 1
-  rt 1 bodies "$p.rtb" "${own[@]}" "${faces[@]}" "$root" || return 1
-  rt 1 object "$p.o" "${own[@]}" --baseline "${faces[@]}" "$root" || return 1
+  rt 2 interface "$p.rti" "${own[@]}" "${tests[@]}" --codegen-output "$p.rtc" "${faces[@]}" "$root" || return 1
+  rt 1 bodies "$p.rtb" "${own[@]}" "${tests[@]}" "${faces[@]}" "$root" || return 1
+  rt 1 object "$p.o" "${own[@]}" "${tests[@]}" --baseline "${faces[@]}" "$root" || return 1
   if [[ $kind == bin ]]; then
     rt "$heavy" theorem "$p.theorem" "${own[@]}" "${prove[@]}" "${faces[@]}" "${direct[@]}" "${specs[@]}" "${proofs[@]}" "$root"
     return
   fi
   names=$(IFS=,; echo "${library[*]}")
-  rt "$less" contracts "$p.contracts" --crate-name "$name" --library-crates "$names" "${prove[@]}" "${depth[@]}" \
+  rt "$less" contracts "$p.contracts" --crate-name "$name" --library-crates "$names" "${tests[@]}" "${prove[@]}" "${depth[@]}" \
     "${faces[@]}" "${direct[@]}" "${specs[@]}" "$root" || return 1
-  rt "$heavy" theorem "$p.theorem" "${own[@]}" "${prove[@]}" "${depth[@]}" "${faces[@]}" "${direct[@]}" --contracts "$p.contracts" \
+  rt "$heavy" theorem "$p.theorem" "${own[@]}" "${tests[@]}" "${prove[@]}" "${depth[@]}" "${faces[@]}" "${direct[@]}" --contracts "$p.contracts" \
     "${open[@]}" "${sliced[@]}" "${proofs[@]}" "$root" || return 1
   rt "$type" typing "$p.typed" "${own[@]}" "${prove[@]}" "${all[@]}" "${sliced[@]}" "$p.theorem"
 }
@@ -342,7 +346,7 @@ prove_program() {
   mkdir -p "${output%/*}" && install -m 755 "$p.verdict" "$output"
 }
 
-## units: s:STD-CRATE c:CRATE t:CRATE:TEST, each in its own process
+## units: s:STD-CRATE c:CRATE t:CRATE:TEST i:CRATE(its #[test] functions), each in its own process
 
 result() { printf '%s\n' "$1|$2|$SECONDS|$LOG|${3:-}" > "$RES/.$UNIT" && mv "$RES/.$UNIT" "$RES/$UNIT"; }
 
@@ -365,11 +369,12 @@ run_unit() {
   case $kind in
     s) for it in ${STD_DEPS[$name]:-}; do all+=("s:$it"); done ;;
     c) for it in "${STD_CRATES[@]}"; do all+=("s:$it"); done; for it in ${DEPS[$name]}; do all+=("c:$it"); done ;;
-    t) all=("c:${name%%:*}") ;;
+    t | i) all=("c:${name%%:*}") ;;
   esac
   [[ $name == logic ]] || needs "${all[@]}" || {
     SECONDS=0
     [[ $kind != t ]] || STEP=test:${name#*:}/$STEP
+    [[ $kind != i ]] || STEP=inner/$STEP
     result FAIL "$STEP"
     return
   }
@@ -406,8 +411,60 @@ unit_c() {
   result ok "$did"
 }
 
+# run_limited CRATE FOLDER COMMAND..: runs a test with FOLDER/tmp as its TMPDIR. Writes FOLDER/stdout and LOG.
+run_limited() {
+  local folder=$2 it status space=4000000
+  # A test that never stops allocating may not kill the builds beside it. Drivers map more than they use.
+  closure "$1"
+  for it in "${BELOW[@]}"; do [[ ${CLIBS[$it]:-} != *vulkan* ]] || space=16000000; done
+  mkdir -p "$folder/tmp"
+  take 1
+  (cd "$ROOT" && ulimit -s 8192 && ulimit -v "$space" && TMPDIR=$folder/tmp exec "${@:3}") \
+    > "$folder/stdout" 2> "$LOG" < /dev/null 9>&- 7>&- &
+  CHILD=$!
+  wait "$CHILD"
+  status=$?
+  CHILD=''
+  give 1
+  { echo '--- stdout'; cat "$folder/stdout"; } >> "$LOG"
+  return "$status"
+}
+
+# Proves the crate again with its tests, as rattle/bazel's rattle_test does, and runs each in a process of its own.
+# Tests with `io` clauses would need a second harness: with this one they fail.
+unit_i() {
+  local base=$ROOT/$1 folder=$OUT/test/$1/_inner root faces=() it status skips why
+  INNER=$1
+  mkdir -p "$folder"
+  root=$(root_of "$base/src/lib") || { result FAIL inner 'only a library can have #[test] functions'; return; }
+  # shellcheck disable=SC2046
+  prove_crate lib "$1" "$root" "$base" "$(art "$1")" $(deps_of "$1") || { result FAIL "inner/$STEP"; return; }
+  for it in $(deps_of "$1"); do faces+=(--interface "$(art "$it").rti"); done
+  rt 1 test-list "$folder/list" --crate-name "$1" --tests "${faces[@]}" "$root" || { result FAIL "inner/$STEP"; return; }
+  # shellcheck disable=SC2046
+  prove_program "${1}_harness" "$SRC/rattle/bazel/harness/plain.rt" "$folder/none" "$folder/${1}_harness" "$folder/run" \
+    $(deps_of "$1") "$1" || { result FAIL "inner/$STEP"; return; }
+  # It is asked for the tests that the harness lacks.
+  printf '#!/bin/sh\nexit 52\n' > "$folder/io" && chmod +x "$folder/io"
+
+  LOG=$LOGS/$UNIT.run.log
+  run_limited "$1" "$folder" bash "$SRC/rattle/bazel/run_tests.sh" "$folder/run" "$folder/io" "$folder/list" "${VZ_TEST_TIMEOUT:-120}"
+  status=$?
+  why=$(tail -n 1 "$folder/stdout")
+  skips=$(grep -ac '^SKIP ' "$folder/stdout")
+  [[ $skips == 0 ]] || why+=", $skips of them skipped"
+  if [[ $status != 0 ]]; then
+    grep -a '^FAILED ' "$folder/stdout" >> "$LOG"
+    result FAIL inner/run "$why"
+  elif [[ $skips != 0 && $why == "$skips passed,"* ]]; then
+    result SKIP inner "$why"
+  else
+    result ok inner "$why"
+  fi
+}
+
 unit_t() {
-  local crate=${1%%:*} test=${1#*:} folder status why space=4000000
+  local crate=${1%%:*} test=${1#*:} folder status why
   root_of "$ROOT/$crate/src/main" > /dev/null && { result FAIL "test:$test" 'a program has no API to test'; return; }
   folder=$OUT/test/$crate/$test
   mkdir -p "$folder/tmp"
@@ -416,18 +473,8 @@ unit_t() {
     $(deps_of "$crate") "$crate" || { result FAIL "test:$test/$STEP"; return; }
 
   LOG=$LOGS/$UNIT.run.log
-  # A test that never stops allocating may not kill the builds beside it. Drivers map more than they use.
-  closure "$crate"
-  for why in "${BELOW[@]}"; do [[ ${CLIBS[$why]:-} != *vulkan* ]] || space=16000000; done
-  take 1
-  (cd "$ROOT" && ulimit -s 8192 && ulimit -v "$space" && TMPDIR=$folder/tmp exec timeout -k 5 "${VZ_TEST_TIMEOUT:-120}" "$folder/run") \
-    > "$folder/stdout" 2> "$LOG" < /dev/null 9>&- 7>&- &
-  CHILD=$!
-  wait "$CHILD"
+  run_limited "$crate" "$folder" timeout -k 5 "${VZ_TEST_TIMEOUT:-120}" "$folder/run"
   status=$?
-  CHILD=''
-  give 1
-  { echo '--- stdout'; cat "$folder/stdout"; } >> "$LOG"
   if [[ $status != 0 ]]; then
     why="exit $status"
     [[ $status != 124 && $status != 137 ]] || why+=' (timeout or killed)'
@@ -470,7 +517,7 @@ run_units() {
   TOKENS=$((TOKENS > 4 * THREADS ? 4 * THREADS : TOKENS))
   TOKENS=$((TOKENS < 1 ? 1 : TOKENS))
   mkdir -p "$RES" "$LOGS"
-  rm -f -- "${RES:?}"/[sct]:* "${RES:?}/.tokens"
+  rm -f -- "${RES:?}"/[scti]:* "${RES:?}/.tokens"
   mkfifo "$RES/.tokens"
   exec 9<> "$RES/.tokens"
   give "$TOKENS"
@@ -559,6 +606,7 @@ build() {
       fits "$file" || die "bad test name $it/tests/$file.rt"
       units+=("t:$it:$file")
     done
+    [[ -z $(grep -rlE --include='*.rt' '^[[:space:]]*#\[test\]' -- "$ROOT/$it/src") ]] || units+=("i:$it")
   done
   run_units "${units[@]}"
   finish

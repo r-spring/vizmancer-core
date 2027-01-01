@@ -1,361 +1,808 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The functions and values that every program can use without defining them.
+//! The library functions (GLSL 4.60 section 8) for the subset's types: which overload a call means and what it
+//! compiles to.
+//!
+//! An overload is chosen as in section 6.1: an exact match of an argument is better than a converted one, and the
+//! overload that is at least as good in every argument and better in one, than every other that fits, wins.
+//!
+//! Notes for the emitter:
+//! - `matrixCompMult` is `Core(OpFMul)` on matrices: there is no such instruction, so multiply column by column.
+//! - `dot` of two `float`s is `Core(OpFMul)`, because `OpDot` takes vectors only.
+//! - `bitCount`, `findLSB` and `findMSB` give `int` for `uint` operands too. SPIR-V allows that: `OpBitCount`,
+//!   `FindILsb` and `FindUMsb` take a result of another signedness than the operand, with as many components of the
+//!   same width.
+//! - `bitfieldExtract` and `bitfieldInsert` take one `int` offset and one `int` count, also for vectors.
+//! - `Fine` and `Coarse` derivatives are the plain ones, so no capability is needed.
+//! - `Fetch` with three arguments is `texelFetchOffset`: sampler, `ivec2` place and `ivec2` offset to be added to it.
 
-use super::ast::Kind;
+use super::asm;
+use super::ir::{Builtin, Scalar, Type};
 
-/// How a call is carried out once its arguments are converted.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Op {
-    /// An instruction of the GLSL.std.450 set.
-    Ext(u32),
-    /// `OpDPdx` or `OpDPdy`.
-    DxDy(u32),
-    /// Of two `f1` it is their product.
-    Dot,
-    Sat,
-    Rot,
-    Luma,
-    /// Joins the arguments' components into one vector.
-    Ctor,
-    /// One `f1` in every component.
-    Splat,
-    ToF1,
-    ToI1,
-    ToB1,
-    /// The argument itself.
-    Same,
-}
+// Instructions that `asm` has no name for.
+const GL_ASINH: u32 = 22;
+const GL_ACOSH: u32 = 23;
+const GL_ATANH: u32 = 24;
+const GL_DETERMINANT: u32 = 33;
+const GL_MATRIX_INVERSE: u32 = 34;
+const GL_FMA: u32 = 50;
+const GL_LDEXP: u32 = 53;
+const GL_PACK_SNORM_4X8: u32 = 54;
+const GL_PACK_UNORM_4X8: u32 = 55;
+const GL_PACK_SNORM_2X16: u32 = 56;
+const GL_PACK_UNORM_2X16: u32 = 57;
+const GL_PACK_HALF_2X16: u32 = 58;
+const GL_UNPACK_SNORM_2X16: u32 = 60;
+const GL_UNPACK_UNORM_2X16: u32 = 61;
+const GL_UNPACK_HALF_2X16: u32 = 62;
+const GL_UNPACK_SNORM_4X8: u32 = 63;
+const GL_UNPACK_UNORM_4X8: u32 = 64;
+const GL_FACE_FORWARD: u32 = 70;
+const GL_FIND_I_LSB: u32 = 73;
+const GL_FIND_S_MSB: u32 = 74;
+const GL_FIND_U_MSB: u32 = 75;
+const OP_TRANSPOSE: u32 = 84;
+const OP_OUTER_PRODUCT: u32 = 147;
+const OP_BIT_FIELD_INSERT: u32 = 201;
+const OP_BIT_FIELD_S_EXTRACT: u32 = 202;
+const OP_BIT_FIELD_U_EXTRACT: u32 = 203;
+const OP_BIT_REVERSE: u32 = 204;
+const OP_BIT_COUNT: u32 = 205;
 
-/// `params` holds the kind that each argument is converted to: `i1` to `f1`, and `f1` to every component of a vector.
-#[derive(Clone, Debug, PartialEq)]
+/// A chosen overload.
+#[derive(Clone, Debug)]
 pub struct Sig {
-    pub op: Op,
-    pub params: Vec<Kind>,
-    pub ret: Kind,
+    pub op: Builtin,
+    /// The type each argument is converted to. A scalar argument for a vector here is also spread.
+    pub params: Vec<Type>,
+    /// Arguments that are written: they need a place of exactly that type.
+    pub outs: Vec<bool>,
+    pub ret: Type,
+    /// Which arguments `op` takes, in order. The others are still evaluated.
+    pub args: Vec<usize>,
 }
 
-/// The spelling of a type in the language.
-pub fn spell(kind: Kind) -> &'static str {
-    match kind {
-        Kind::F1 => "f1",
-        Kind::F2 => "f2",
-        Kind::F3 => "f3",
-        Kind::F4 => "f4",
-        Kind::I1 => "i1",
-        Kind::B1 => "b1",
-        Kind::None | Kind::Never => "no value",
+/// An overload as GLSL declares it, and as it is compiled.
+struct Cand {
+    formal: Vec<Type>,
+    sig: Sig,
+}
+
+fn float() -> Type {
+    Type::Scalar(Scalar::Float)
+}
+
+fn int() -> Type {
+    Type::Scalar(Scalar::Int)
+}
+
+fn uint() -> Type {
+    Type::Scalar(Scalar::Uint)
+}
+
+/// A scalar if `n` is 1, else a vector.
+fn gen_ty(s: Scalar, n: u32) -> Type {
+    if n == 1 {
+        Type::Scalar(s)
+    } else {
+        Type::Vector(s, n)
     }
 }
 
-/// Number of components, 0 without a value.
-pub fn width(kind: Kind) -> usize {
-    match kind {
-        Kind::F1 | Kind::I1 | Kind::B1 => 1,
-        Kind::F2 => 2,
-        Kind::F3 => 3,
-        Kind::F4 => 4,
-        Kind::None | Kind::Never => 0,
-    }
+fn fvec(n: u32) -> Type {
+    gen_ty(Scalar::Float, n)
 }
 
-/// The float type with `n` components.
-pub fn float_of(n: usize) -> Option<Kind> {
-    match n {
-        1 => Some(Kind::F1),
-        2 => Some(Kind::F2),
-        3 => Some(Kind::F3),
-        4 => Some(Kind::F4),
-        _ => None,
-    }
+fn ivec(n: u32) -> Type {
+    gen_ty(Scalar::Int, n)
 }
 
-/// The float type that a number is used as where a float is wanted.
-pub fn as_float(kind: Kind) -> Option<Kind> {
-    match kind {
-        Kind::I1 => Some(Kind::F1),
-        Kind::F1 | Kind::F2 | Kind::F3 | Kind::F4 => Some(kind),
-        _ => None,
+/// Adds an overload whose arguments all go to `op` as declared.
+fn add(out: &mut Vec<Cand>, op: Builtin, formal: Vec<Type>, ret: Type) {
+    let mut outs = Vec::new();
+    let mut args = Vec::new();
+    for i in 0..formal.len() {
+        outs.push(false);
+        args.push(i);
     }
+    let params = formal.clone();
+    out.push(Cand { formal, sig: Sig { op, params, outs, ret, args } });
 }
 
-/// The type that `name` spells.
-pub fn type_named(name: &str) -> Option<Kind> {
+/// Adds an overload whose scalar arguments are spread to `n` components for `op`.
+fn add_spread(out: &mut Vec<Cand>, op: Builtin, formal: Vec<Type>, n: u32) {
+    let mut params = Vec::new();
+    let mut outs = Vec::new();
+    let mut args = Vec::new();
+    for i in 0..formal.len() {
+        let p = match formal[i] {
+            Type::Scalar(s) => gen_ty(s, n),
+            other => other,
+        };
+        params.push(p);
+        outs.push(false);
+        args.push(i);
+    }
+    let ret = params[params.len() - 1];
+    out.push(Cand { formal, sig: Sig { op, params, outs, ret, args } });
+}
+
+/// Adds an overload of which `op` takes only the arguments `args`.
+fn add_picked(out: &mut Vec<Cand>, op: Builtin, formal: Vec<Type>, args: Vec<usize>, ret: Type) {
+    let mut outs = Vec::new();
+    for _i in 0..formal.len() {
+        outs.push(false);
+    }
+    let params = formal.clone();
+    out.push(Cand { formal, sig: Sig { op, params, outs, ret, args } });
+}
+
+/// GLSL.std.450 number of a function from `float`s of one size to that size, and how many it takes.
+fn float_ext(name: &str) -> Option<(u32, usize)> {
+    let found = match name {
+        "radians" => (asm::GL_RADIANS, 1),
+        "degrees" => (asm::GL_DEGREES, 1),
+        "sin" => (asm::GL_SIN, 1),
+        "cos" => (asm::GL_COS, 1),
+        "tan" => (asm::GL_TAN, 1),
+        "asin" => (asm::GL_ASIN, 1),
+        "acos" => (asm::GL_ACOS, 1),
+        "sinh" => (asm::GL_SINH, 1),
+        "cosh" => (asm::GL_COSH, 1),
+        "tanh" => (asm::GL_TANH, 1),
+        "asinh" => (GL_ASINH, 1),
+        "acosh" => (GL_ACOSH, 1),
+        "atanh" => (GL_ATANH, 1),
+        "pow" => (asm::GL_POW, 2),
+        "exp" => (asm::GL_EXP, 1),
+        "log" => (asm::GL_LOG, 1),
+        "exp2" => (asm::GL_EXP2, 1),
+        "log2" => (asm::GL_LOG2, 1),
+        "sqrt" => (asm::GL_SQRT, 1),
+        "inversesqrt" => (asm::GL_INVERSE_SQRT, 1),
+        "floor" => (asm::GL_FLOOR, 1),
+        "trunc" => (asm::GL_TRUNC, 1),
+        "round" => (asm::GL_ROUND, 1),
+        "roundEven" => (asm::GL_ROUND_EVEN, 1),
+        "ceil" => (asm::GL_CEIL, 1),
+        "fract" => (asm::GL_FRACT, 1),
+        "fma" => (GL_FMA, 3),
+        "normalize" => (asm::GL_NORMALIZE, 1),
+        "faceforward" => (GL_FACE_FORWARD, 3),
+        "reflect" => (asm::GL_REFLECT, 2),
+        _ => return None,
+    };
+    Some(found)
+}
+
+fn derivative(name: &str) -> Option<u32> {
     match name {
-        "f1" => Some(Kind::F1),
-        "f2" => Some(Kind::F2),
-        "f3" => Some(Kind::F3),
-        "f4" => Some(Kind::F4),
-        "i1" => Some(Kind::I1),
-        "b1" => Some(Kind::B1),
+        "dFdx" | "dFdxFine" | "dFdxCoarse" => Some(asm::OP_DPDX),
+        "dFdy" | "dFdyFine" | "dFdyCoarse" => Some(asm::OP_DPDY),
+        "fwidth" | "fwidthFine" | "fwidthCoarse" => Some(asm::OP_FWIDTH),
         _ => None,
     }
 }
 
-pub fn global(name: &str) -> Option<Kind> {
+/// Functions that work component by component on `float`s only.
+fn float_family(name: &str, out: &mut Vec<Cand>) {
+    for n in 1..5u32 {
+        let v = fvec(n);
+        if let Some((number, count)) = float_ext(name) {
+            let mut formal = Vec::new();
+            for _i in 0..count {
+                formal.push(v);
+            }
+            add(out, Builtin::Ext(number), formal, v);
+        }
+        if let Some(op) = derivative(name) {
+            add(out, Builtin::Core(op), vec![v], v);
+        }
+        match name {
+            "atan" => {
+                add(out, Builtin::Ext(asm::GL_ATAN), vec![v], v);
+                add(out, Builtin::Ext(asm::GL_ATAN2), vec![v, v], v);
+            }
+            "isnan" => add(out, Builtin::Core(asm::OP_IS_NAN), vec![v], gen_ty(Scalar::Bool, n)),
+            "isinf" => add(out, Builtin::Core(asm::OP_IS_INF), vec![v], gen_ty(Scalar::Bool, n)),
+            "modf" => add_out(out, Builtin::Modf, v, v),
+            "frexp" => add_out(out, Builtin::Frexp, v, ivec(n)),
+            "ldexp" => add(out, Builtin::Ext(GL_LDEXP), vec![v, ivec(n)], v),
+            _ => {}
+        }
+    }
+}
+
+/// `f(value, out other)`.
+fn add_out(out: &mut Vec<Cand>, op: Builtin, value: Type, other: Type) {
+    let sig = Sig {
+        op,
+        params: vec![value, other],
+        outs: vec![false, true],
+        ret: value,
+        args: vec![0, 1],
+    };
+    out.push(Cand { formal: vec![value, other], sig });
+}
+
+/// `abs`, `sign`, `min`, `max` and `clamp`.
+fn order_family(name: &str, out: &mut Vec<Cand>) {
+    for n in 1..5u32 {
+        let f = fvec(n);
+        let i = ivec(n);
+        let u = gen_ty(Scalar::Uint, n);
+        match name {
+            "abs" => {
+                add(out, Builtin::Ext(asm::GL_FABS), vec![f], f);
+                add(out, Builtin::Ext(asm::GL_SABS), vec![i], i);
+            }
+            "sign" => {
+                add(out, Builtin::Ext(asm::GL_FSIGN), vec![f], f);
+                add(out, Builtin::Ext(asm::GL_SSIGN), vec![i], i);
+            }
+            "min" => {
+                two_of(out, asm::GL_NMIN, f, n);
+                two_of(out, asm::GL_SMIN, i, n);
+                two_of(out, asm::GL_UMIN, u, n);
+            }
+            "max" => {
+                two_of(out, asm::GL_NMAX, f, n);
+                two_of(out, asm::GL_SMAX, i, n);
+                two_of(out, asm::GL_UMAX, u, n);
+            }
+            _ => {
+                clamp_of(out, asm::GL_NCLAMP, f, n);
+                clamp_of(out, asm::GL_SCLAMP, i, n);
+                clamp_of(out, asm::GL_UCLAMP, u, n);
+            }
+        }
+    }
+}
+
+fn element(v: Type) -> Type {
+    match v {
+        Type::Vector(s, _) => Type::Scalar(s),
+        other => other,
+    }
+}
+
+/// `(v, v)` and `(v, scalar)`.
+fn two_of(out: &mut Vec<Cand>, number: u32, v: Type, n: u32) {
+    add(out, Builtin::Ext(number), vec![v, v], v);
+    if n > 1 {
+        add_spread(out, Builtin::Ext(number), vec![v, element(v)], n);
+    }
+}
+
+/// `(v, v, v)` and `(v, scalar, scalar)`.
+fn clamp_of(out: &mut Vec<Cand>, number: u32, v: Type, n: u32) {
+    add(out, Builtin::Ext(number), vec![v, v, v], v);
+    if n > 1 {
+        add_spread(out, Builtin::Ext(number), vec![v, element(v), element(v)], n);
+    }
+}
+
+/// `mod`, `step`, `smoothstep` and `mix`.
+fn blend_family(name: &str, out: &mut Vec<Cand>) {
+    for n in 1..5u32 {
+        let v = fvec(n);
+        let s = float();
+        match name {
+            "mod" => {
+                add(out, Builtin::Mod, vec![v, v], v);
+                if n > 1 {
+                    add_spread(out, Builtin::Mod, vec![v, s], n);
+                }
+            }
+            "step" => {
+                add(out, Builtin::Ext(asm::GL_STEP), vec![v, v], v);
+                if n > 1 {
+                    add_spread(out, Builtin::Ext(asm::GL_STEP), vec![s, v], n);
+                }
+            }
+            "smoothstep" => {
+                add(out, Builtin::SmoothStep, vec![v, v, v], v);
+                if n > 1 {
+                    add_spread(out, Builtin::SmoothStep, vec![s, s, v], n);
+                }
+            }
+            _ => mix_of(out, n),
+        }
+    }
+}
+
+fn mix_of(out: &mut Vec<Cand>, n: u32) {
+    let v = fvec(n);
+    add(out, Builtin::Ext(asm::GL_FMIX), vec![v, v, v], v);
+    if n > 1 {
+        add_spread(out, Builtin::Ext(asm::GL_FMIX), vec![v, v, float()], n);
+    }
+    let selector = gen_ty(Scalar::Bool, n);
+    add(out, Builtin::Pick, vec![v, v, selector], v);
+    let i = ivec(n);
+    add(out, Builtin::Pick, vec![i, i, selector], i);
+    let u = gen_ty(Scalar::Uint, n);
+    add(out, Builtin::Pick, vec![u, u, selector], u);
+    add(out, Builtin::Pick, vec![selector, selector, selector], selector);
+}
+
+/// Lengths, products and directions.
+fn geometry_family(name: &str, out: &mut Vec<Cand>) {
+    if name == "cross" {
+        let v = fvec(3);
+        add(out, Builtin::Ext(asm::GL_CROSS), vec![v, v], v);
+        return;
+    }
+    for n in 1..5u32 {
+        let v = fvec(n);
+        match name {
+            "length" => add(out, Builtin::Ext(asm::GL_LENGTH), vec![v], float()),
+            "distance" => add(out, Builtin::Ext(asm::GL_DISTANCE), vec![v, v], float()),
+            "dot" => {
+                let op = if n == 1 { asm::OP_F_MUL } else { asm::OP_DOT };
+                add(out, Builtin::Core(op), vec![v, v], float());
+            }
+            _ => add(out, Builtin::Ext(asm::GL_REFRACT), vec![v, v, float()], v),
+        }
+    }
+}
+
+fn matrix_family(name: &str, out: &mut Vec<Cand>) {
+    for c in 2..5u32 {
+        for r in 2..5u32 {
+            let m = Type::Matrix(c, r);
+            match name {
+                "matrixCompMult" => add(out, Builtin::Core(asm::OP_F_MUL), vec![m, m], m),
+                "outerProduct" => {
+                    add(out, Builtin::Core(OP_OUTER_PRODUCT), vec![fvec(r), fvec(c)], m);
+                }
+                "transpose" => {
+                    add(out, Builtin::Core(OP_TRANSPOSE), vec![m], Type::Matrix(r, c));
+                }
+                "determinant" if c == r => {
+                    add(out, Builtin::Ext(GL_DETERMINANT), vec![m], float());
+                }
+                "inverse" if c == r => add(out, Builtin::Ext(GL_MATRIX_INVERSE), vec![m], m),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Opcodes of a comparison for `float`, `int` and `uint`.
+fn compare_ops(name: &str) -> (u32, u32, u32) {
     match name {
-        "uv" | "res" => Some(Kind::F2),
-        "time" | "dt" | "pi" | "tau" => Some(Kind::F1),
-        "frame" => Some(Kind::I1),
-        _ => None,
+        "lessThan" => (asm::OP_F_ORD_LESS_THAN, asm::OP_S_LESS_THAN, asm::OP_U_LESS_THAN),
+        "lessThanEqual" => (
+            asm::OP_F_ORD_LESS_THAN_EQUAL,
+            asm::OP_S_LESS_THAN_EQUAL,
+            asm::OP_U_LESS_THAN_EQUAL,
+        ),
+        "greaterThan" => (asm::OP_F_ORD_GREATER_THAN, asm::OP_S_GREATER_THAN, asm::OP_U_GREATER_THAN),
+        "greaterThanEqual" => (
+            asm::OP_F_ORD_GREATER_THAN_EQUAL,
+            asm::OP_S_GREATER_THAN_EQUAL,
+            asm::OP_U_GREATER_THAN_EQUAL,
+        ),
+        "equal" => (asm::OP_F_ORD_EQUAL, asm::OP_I_EQUAL, asm::OP_I_EQUAL),
+        _ => (asm::OP_F_UNORD_NOT_EQUAL, asm::OP_I_NOT_EQUAL, asm::OP_I_NOT_EQUAL),
     }
 }
 
-/// Is `name` a function of the language? This includes the type names, `texel` and `size`.
+/// Comparisons of vectors, `any`, `all` and `not`.
+fn relation_family(name: &str, out: &mut Vec<Cand>) {
+    for n in 2..5u32 {
+        let b = Type::Vector(Scalar::Bool, n);
+        match name {
+            "any" => add(out, Builtin::Core(asm::OP_ANY), vec![b], Type::Scalar(Scalar::Bool)),
+            "all" => add(out, Builtin::Core(asm::OP_ALL), vec![b], Type::Scalar(Scalar::Bool)),
+            "not" => add(out, Builtin::Core(asm::OP_LOGICAL_NOT), vec![b], b),
+            _ => {
+                let (f, i, u) = compare_ops(name);
+                let fv = fvec(n);
+                let iv = ivec(n);
+                let uv = Type::Vector(Scalar::Uint, n);
+                add(out, Builtin::Core(f), vec![fv, fv], b);
+                add(out, Builtin::Core(i), vec![iv, iv], b);
+                add(out, Builtin::Core(u), vec![uv, uv], b);
+                if name == "equal" {
+                    add(out, Builtin::SameBool, vec![b, b], b);
+                }
+                if name == "notEqual" {
+                    add(out, Builtin::DifferBool, vec![b, b], b);
+                }
+            }
+        }
+    }
+}
+
+/// Work on the bits of numbers.
+fn bit_family(name: &str, out: &mut Vec<Cand>) {
+    for n in 1..5u32 {
+        let f = fvec(n);
+        let i = ivec(n);
+        let u = gen_ty(Scalar::Uint, n);
+        match name {
+            "floatBitsToInt" => add(out, Builtin::Bits, vec![f], i),
+            "floatBitsToUint" => add(out, Builtin::Bits, vec![f], u),
+            "intBitsToFloat" => add(out, Builtin::Bits, vec![i], f),
+            "uintBitsToFloat" => add(out, Builtin::Bits, vec![u], f),
+            "bitCount" => {
+                add(out, Builtin::Core(OP_BIT_COUNT), vec![i], i);
+                add(out, Builtin::Core(OP_BIT_COUNT), vec![u], i);
+            }
+            "findLSB" => {
+                add(out, Builtin::Ext(GL_FIND_I_LSB), vec![i], i);
+                add(out, Builtin::Ext(GL_FIND_I_LSB), vec![u], i);
+            }
+            "findMSB" => {
+                add(out, Builtin::Ext(GL_FIND_S_MSB), vec![i], i);
+                add(out, Builtin::Ext(GL_FIND_U_MSB), vec![u], i);
+            }
+            "bitfieldReverse" => {
+                add(out, Builtin::Core(OP_BIT_REVERSE), vec![i], i);
+                add(out, Builtin::Core(OP_BIT_REVERSE), vec![u], u);
+            }
+            "bitfieldExtract" => {
+                add(out, Builtin::Core(OP_BIT_FIELD_S_EXTRACT), vec![i, int(), int()], i);
+                add(out, Builtin::Core(OP_BIT_FIELD_U_EXTRACT), vec![u, int(), int()], u);
+            }
+            _ => {
+                add(out, Builtin::Core(OP_BIT_FIELD_INSERT), vec![i, i, int(), int()], i);
+                add(out, Builtin::Core(OP_BIT_FIELD_INSERT), vec![u, u, int(), int()], u);
+            }
+        }
+    }
+}
+
+fn pack_family(name: &str, out: &mut Vec<Cand>) {
+    let (number, vector, packs) = match name {
+        "packSnorm4x8" => (GL_PACK_SNORM_4X8, 4, true),
+        "packUnorm4x8" => (GL_PACK_UNORM_4X8, 4, true),
+        "packSnorm2x16" => (GL_PACK_SNORM_2X16, 2, true),
+        "packUnorm2x16" => (GL_PACK_UNORM_2X16, 2, true),
+        "packHalf2x16" => (GL_PACK_HALF_2X16, 2, true),
+        "unpackSnorm2x16" => (GL_UNPACK_SNORM_2X16, 2, false),
+        "unpackUnorm2x16" => (GL_UNPACK_UNORM_2X16, 2, false),
+        "unpackHalf2x16" => (GL_UNPACK_HALF_2X16, 2, false),
+        "unpackSnorm4x8" => (GL_UNPACK_SNORM_4X8, 4, false),
+        _ => (GL_UNPACK_UNORM_4X8, 4, false),
+    };
+    if packs {
+        add(out, Builtin::Ext(number), vec![fvec(vector)], uint());
+    } else {
+        add(out, Builtin::Ext(number), vec![uint()], fvec(vector));
+    }
+}
+
+/// `texture` and the others that read with filtering. Level arguments are left out: there is level 0 only.
+fn sample_family(name: &str, out: &mut Vec<Cand>) {
+    let s = Type::Sampler;
+    let p = fvec(2);
+    let size = ivec(2);
+    let bias = float();
+    match name {
+        "texture" | "texture2D" => {
+            add_picked(out, Builtin::Sample, vec![s, p], vec![0, 1], fvec(4));
+            add_picked(out, Builtin::Sample, vec![s, p, bias], vec![0, 1], fvec(4));
+        }
+        "textureProj" | "texture2DProj" => {
+            for n in 3..5u32 {
+                add_picked(out, Builtin::Sample, vec![s, fvec(n)], vec![0, 1], fvec(4));
+                add_picked(out, Builtin::Sample, vec![s, fvec(n), bias], vec![0, 1], fvec(4));
+            }
+        }
+        "textureLod" | "texture2DLod" => {
+            add_picked(out, Builtin::Sample, vec![s, p, float()], vec![0, 1], fvec(4));
+        }
+        "textureGrad" => {
+            add_picked(out, Builtin::Sample, vec![s, p, p, p], vec![0, 1], fvec(4));
+        }
+        "textureOffset" => {
+            add_picked(out, Builtin::SampleOffset, vec![s, p, size], vec![0, 1, 2], fvec(4));
+            add_picked(out, Builtin::SampleOffset, vec![s, p, size, bias], vec![0, 1, 2], fvec(4));
+        }
+        _ => {
+            let formal = vec![s, p, float(), size];
+            add_picked(out, Builtin::SampleOffset, formal, vec![0, 1, 3], fvec(4));
+        }
+    }
+}
+
+/// `texelFetch`, `texelFetchOffset` and `textureSize`.
+fn texel_family(name: &str, out: &mut Vec<Cand>) {
+    let s = Type::Sampler;
+    let p = ivec(2);
+    match name {
+        "texelFetch" => add_picked(out, Builtin::Fetch, vec![s, p, int()], vec![0, 1], fvec(4)),
+        "texelFetchOffset" => {
+            add_picked(out, Builtin::Fetch, vec![s, p, int(), p], vec![0, 1, 3], fvec(4));
+        }
+        _ => add_picked(out, Builtin::Size, vec![s, int()], vec![0], p),
+    }
+}
+
+/// All overloads of `name`, none if it is not a library function.
+fn candidates(name: &str) -> Vec<Cand> {
+    let mut out = Vec::new();
+    if float_ext(name).is_some() || derivative(name).is_some() {
+        float_family(name, &mut out);
+        return out;
+    }
+    match name {
+        "atan" | "isnan" | "isinf" | "modf" | "frexp" | "ldexp" => float_family(name, &mut out),
+        "abs" | "sign" | "min" | "max" | "clamp" => order_family(name, &mut out),
+        "mod" | "step" | "smoothstep" | "mix" => blend_family(name, &mut out),
+        "length" | "distance" | "dot" | "cross" | "refract" => geometry_family(name, &mut out),
+        "matrixCompMult" | "outerProduct" | "transpose" | "determinant" | "inverse" => {
+            matrix_family(name, &mut out);
+        }
+        "lessThan" | "lessThanEqual" | "greaterThan" | "greaterThanEqual" | "equal" | "notEqual"
+        | "any" | "all" | "not" => relation_family(name, &mut out),
+        "floatBitsToInt" | "floatBitsToUint" | "intBitsToFloat" | "uintBitsToFloat" | "bitCount"
+        | "bitfieldReverse" | "bitfieldExtract" | "bitfieldInsert" | "findLSB" | "findMSB" => {
+            bit_family(name, &mut out);
+        }
+        "packUnorm2x16" | "packSnorm2x16" | "packUnorm4x8" | "packSnorm4x8" | "packHalf2x16"
+        | "unpackUnorm2x16" | "unpackSnorm2x16" | "unpackUnorm4x8" | "unpackSnorm4x8"
+        | "unpackHalf2x16" => pack_family(name, &mut out),
+        "texture" | "texture2D" | "textureProj" | "texture2DProj" | "textureLod" | "texture2DLod"
+        | "textureGrad" | "textureOffset" | "textureLodOffset" => sample_family(name, &mut out),
+        "texelFetch" | "texelFetchOffset" | "textureSize" => texel_family(name, &mut out),
+        _ => {}
+    }
+    out
+}
+
+/// Is `name` a library function?
 pub fn is_builtin(name: &str) -> bool {
-    if type_named(name).is_some() || unary(name).is_some() || spread(name).is_some() {
-        return true;
-    }
-    match name {
-        "len" | "dist" | "dot" | "cross" | "reflect" | "refract" | "rot" | "luma" => true,
-        "texel" | "size" => true,
+    !candidates(name).is_empty()
+}
+
+/// May a value of type `from` be used where `to` is wanted (section 4.1.10)?
+fn converts(from: Type, to: Type) -> bool {
+    match (from, to) {
+        (Type::Scalar(a), Type::Scalar(b)) => promotes(a, b),
+        (Type::Vector(a, n), Type::Vector(b, m)) => n == m && promotes(a, b),
         _ => false,
     }
 }
 
-/// Functions from one float type to the same type.
-fn unary(name: &str) -> Option<Op> {
-    let op = match name {
-        "round" => Op::Ext(2),
-        "trunc" => Op::Ext(3),
-        "abs" => Op::Ext(4),
-        "sign" => Op::Ext(6),
-        "floor" => Op::Ext(8),
-        "ceil" => Op::Ext(9),
-        "fract" => Op::Ext(10),
-        "radians" => Op::Ext(11),
-        "degrees" => Op::Ext(12),
-        "sin" => Op::Ext(13),
-        "cos" => Op::Ext(14),
-        "tan" => Op::Ext(15),
-        "asin" => Op::Ext(16),
-        "acos" => Op::Ext(17),
-        "atan" => Op::Ext(18),
-        "sinh" => Op::Ext(19),
-        "cosh" => Op::Ext(20),
-        "tanh" => Op::Ext(21),
-        "exp" => Op::Ext(27),
-        "log" => Op::Ext(28),
-        "exp2" => Op::Ext(29),
-        "log2" => Op::Ext(30),
-        "sqrt" => Op::Ext(31),
-        "invsqrt" => Op::Ext(32),
-        "norm" => Op::Ext(69),
-        "dx" => Op::DxDy(207),
-        "dy" => Op::DxDy(208),
-        "sat" => Op::Sat,
-        _ => return None,
-    };
-    Some(op)
-}
-
-/// Functions whose `f1` arguments spread to the widest one: argument count, float and `i1` instruction (0 if none).
-fn spread(name: &str) -> Option<(usize, u32, u32)> {
-    match name {
-        "atan2" => Some((2, 25, 0)),
-        "pow" => Some((2, 26, 0)),
-        "step" => Some((2, 48, 0)),
-        "min" => Some((2, 79, 39)),
-        "max" => Some((2, 80, 42)),
-        "clamp" => Some((3, 81, 45)),
-        "mix" => Some((3, 46, 0)),
-        "smoothstep" => Some((3, 49, 0)),
-        _ => None,
+fn promotes(from: Scalar, to: Scalar) -> bool {
+    match (from, to) {
+        (Scalar::Int, Scalar::Uint) => true,
+        (Scalar::Int, Scalar::Float) => true,
+        (Scalar::Uint, Scalar::Float) => true,
+        _ => false,
     }
 }
 
-/// Finds how to call `name` with arguments of these kinds. `texel` and `size` are not handled here.
-pub fn resolve(name: &str, args: &[Kind]) -> Result<Sig, String> {
-    if let Some(ty) = type_named(name) {
-        return convert(name, ty, args);
+fn fits(cand: &Cand, args: &[Type]) -> bool {
+    if cand.formal.len() != args.len() {
+        return false;
     }
-    if let Some(op) = unary(name) {
-        return resolve_unary(name, op, args);
-    }
-    if let Some((count, float_op, int_op)) = spread(name) {
-        return resolve_spread(name, count, float_op, int_op, args);
-    }
-    resolve_other(name, args)
-}
-
-fn sig(op: Op, params: Vec<Kind>, ret: Kind) -> Result<Sig, String> {
-    Ok(Sig { op, params, ret })
-}
-
-/// `f2, i1`
-fn list(args: &[Kind]) -> String {
-    let mut text = String::new();
-    for k in args {
-        if !text.is_empty() {
-            text.push_str(", ");
+    for i in 0..args.len() {
+        if args[i] == cand.formal[i] {
+            continue;
         }
-        text.push_str(spell(*k));
+        if cand.sig.outs[i] || !converts(args[i], cand.formal[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Is `a` a better match than `b` (section 6.1)?
+fn better(a: &Cand, b: &Cand, args: &[Type]) -> bool {
+    let mut some = false;
+    for i in 0..args.len() {
+        let in_a = a.formal[i] == args[i];
+        let in_b = b.formal[i] == args[i];
+        if in_b && !in_a {
+            return false;
+        }
+        if in_a && !in_b {
+            some = true;
+        }
+    }
+    some
+}
+
+/// The overload of `name` that a call with arguments of these types means, or why there is none.
+pub fn resolve(name: &str, args: &[Type]) -> Result<Sig, String> {
+    let cands = candidates(name);
+    if cands.is_empty() {
+        return Err(format!("unknown function `{}`", name));
+    }
+    let mut viable: Vec<usize> = Vec::new();
+    for i in 0..cands.len() {
+        if fits(&cands[i], args) {
+            viable.push(i);
+        }
+    }
+    if viable.is_empty() {
+        return Err(refusal(name, &cands, args));
+    }
+    for i in 0..viable.len() {
+        let mut wins = true;
+        for j in 0..viable.len() {
+            if i != j && !better(&cands[viable[i]], &cands[viable[j]], args) {
+                wins = false;
+            }
+        }
+        if wins {
+            return Ok(cands[viable[i]].sig.clone());
+        }
+    }
+    Err(format!(
+        "`{}` could mean more than one thing with {}: convert the arguments to one type, for example with `float(..)`",
+        name,
+        got(args)
+    ))
+}
+
+fn type_name(ty: Type) -> String {
+    match ty {
+        Type::Array(_) => "an array".to_string(),
+        Type::Struct(_) => "a struct".to_string(),
+        Type::Void => "nothing (`void`)".to_string(),
+        other => format!("`{}`", super::ir::Types::new().spell(other)),
+    }
+}
+
+/// "`vec3` and `vec2`"
+fn got(args: &[Type]) -> String {
+    let mut text = String::new();
+    if args.is_empty() {
+        text.push_str("no arguments");
+    }
+    for i in 0..args.len() {
+        if i > 0 {
+            let last = i + 1 == args.len();
+            text.push_str(if last { " and " } else { ", " });
+        }
+        text.push_str(type_name(args[i]).as_str());
     }
     text
 }
 
-fn need_count(name: &str, want: usize, args: &[Kind]) -> Result<(), String> {
-    if args.len() == want {
-        return Ok(());
-    }
-    Err(count_msg(name, want, args.len()))
-}
-
-pub fn count_msg(name: &str, want: usize, got: usize) -> String {
-    let plural = if want == 1 { "" } else { "s" };
-    format!("`{}` takes {} argument{}, got {}", name, want, plural, got)
-}
-
-fn mismatch(name: &str, want: &str, args: &[Kind]) -> Result<Sig, String> {
-    Err(format!("`{}` takes {}, got {}", name, want, list(args)))
-}
-
-fn resolve_unary(name: &str, op: Op, args: &[Kind]) -> Result<Sig, String> {
-    need_count(name, 1, args)?;
-    let arg = args[0];
-    if arg == Kind::I1 && name == "abs" {
-        return sig(Op::Ext(5), vec![Kind::I1], Kind::I1);
-    }
-    if arg == Kind::I1 && name == "sign" {
-        return sig(Op::Ext(7), vec![Kind::I1], Kind::I1);
-    }
-    match as_float(arg) {
-        Some(k) => sig(op, vec![k], k),
-        None => mismatch(name, "a number or a vector", args),
-    }
-}
-
-fn resolve_spread(
-    name: &str,
-    count: usize,
-    float_op: u32,
-    int_op: u32,
-    args: &[Kind],
-) -> Result<Sig, String> {
-    need_count(name, count, args)?;
-    let mut all_int = true;
-    let mut widest = Kind::F1;
-    for a in args {
-        if *a != Kind::I1 {
-            all_int = false;
-        }
-        let k = match as_float(*a) {
-            Some(k) => k,
-            None => return mismatch(name, "numbers or vectors", args),
-        };
-        if k == Kind::F1 || k == widest {
-            continue;
-        }
-        if widest != Kind::F1 {
-            return mismatch(name, "vectors of one size, or f1 beside them", args);
-        }
-        widest = k;
-    }
-    if all_int && int_op != 0 {
-        return sig(Op::Ext(int_op), vec![Kind::I1; count], Kind::I1);
-    }
-    sig(Op::Ext(float_op), vec![widest; count], widest)
-}
-
-fn resolve_other(name: &str, args: &[Kind]) -> Result<Sig, String> {
+/// How a call is written and what its arguments are, in plain words.
+fn usage(name: &str) -> &'static str {
     match name {
-        "len" => {
-            need_count(name, 1, args)?;
-            match as_float(args[0]) {
-                Some(k) => sig(Op::Ext(66), vec![k], Kind::F1),
-                None => mismatch(name, "a number or a vector", args),
-            }
+        "atan" => "`atan(slope)` or `atan(y, x)`: numbers or vectors of one size",
+        "pow" => "`pow(x, y)`: two numbers, or two vectors of one size",
+        "mod" => "`mod(x, y)`: y is the same size as x, or one number",
+        "min" | "max" => "two values of one size, or a vector and then one number",
+        "clamp" => "`clamp(x, low, high)`: low and high are both the size of x, or both one number",
+        "mix" => "`mix(from, to, t)`: from and to of one size, t that size or one number (or `bool`s of that size)",
+        "step" => "`step(edge, x)`: edge is the same size as x, or one number",
+        "smoothstep" => "`smoothstep(low, high, x)`: low and high are both the size of x, or both one number",
+        "fma" => "`fma(a, b, c)`: numbers or vectors of one size",
+        "length" | "normalize" => "one number or vector",
+        "distance" | "dot" => "two vectors of one size",
+        "cross" => "two `vec3`s",
+        "reflect" => "`reflect(direction, normal)`: two vectors of one size",
+        "refract" => "`refract(direction, normal, ratio)`: two vectors of one size and one number",
+        "faceforward" => "`faceforward(n, i, nref)`: three vectors of one size",
+        "modf" => "`modf(x, whole)`: whole is a variable of the same type as x, which receives the whole part",
+        "frexp" => "`frexp(x, exponent)`: exponent is an `int` or `ivec` variable of the size of x",
+        "ldexp" => "`ldexp(x, exponent)`: exponent is an `int` or `ivec` of the size of x",
+        "matrixCompMult" => "two matrices of one size",
+        "outerProduct" => "two vectors",
+        "transpose" => "one matrix",
+        "determinant" | "inverse" => "one square matrix (`mat2`, `mat3` or `mat4`)",
+        "lessThan" | "lessThanEqual" | "greaterThan" | "greaterThanEqual" => {
+            "two number vectors of one size (for single numbers use `<`, `<=`, `>`, `>=`)"
         }
-        "dist" => pair(name, Op::Ext(67), true, args),
-        "dot" => pair(name, Op::Dot, true, args),
-        "reflect" => pair(name, Op::Ext(71), false, args),
-        "refract" => refract(name, args),
-        "cross" => fixed(name, Op::Ext(68), &[Kind::F3, Kind::F3], Kind::F3, args),
-        "rot" => fixed(name, Op::Rot, &[Kind::F2, Kind::F1], Kind::F2, args),
-        "luma" => fixed(name, Op::Luma, &[Kind::F3], Kind::F1, args),
-        _ => Err(format!("unknown function `{}`", name)),
+        "equal" | "notEqual" => "two vectors of one size (for single values use `==` or `!=`)",
+        "any" | "all" | "not" => "one `bvec` (for a single `bool` no function is needed; `!` negates it)",
+        _ => usage_rest(name),
     }
 }
 
-/// The float type that both arguments share.
-fn shared(a: Kind, b: Kind) -> Option<Kind> {
-    let k = as_float(a)?;
-    if as_float(b)? == k {
-        Some(k)
-    } else {
-        None
+fn usage_rest(name: &str) -> &'static str {
+    match name {
+        "floatBitsToInt" | "floatBitsToUint" => "one `float` or `vec`",
+        "intBitsToFloat" => "one `int` or `ivec`",
+        "uintBitsToFloat" => "one `uint` or `uvec`",
+        "bitCount" | "bitfieldReverse" | "findLSB" | "findMSB" => "one whole number or vector of them",
+        "bitfieldExtract" => "`bitfieldExtract(value, offset, bits)`: a whole value and two `int`s",
+        "bitfieldInsert" => "`bitfieldInsert(base, insert, offset, bits)`: two whole values of one type and two `int`s",
+        "packUnorm2x16" | "packSnorm2x16" | "packHalf2x16" => "one `vec2`",
+        "packUnorm4x8" | "packSnorm4x8" => "one `vec4`",
+        "unpackUnorm2x16" | "unpackSnorm2x16" | "unpackHalf2x16" | "unpackUnorm4x8"
+        | "unpackSnorm4x8" => "one `uint`",
+        "texture" | "texture2D" => "a sampler and a `vec2` position (then an optional number)",
+        "textureProj" | "texture2DProj" => "a sampler and a `vec3` or `vec4` (then an optional number)",
+        "textureLod" | "texture2DLod" => "a sampler, a `vec2` position and a level number",
+        "textureGrad" => "a sampler and three `vec2`s: position, x gradient, y gradient",
+        "textureOffset" => "a sampler, a `vec2` position and an `ivec2` offset (then an optional number)",
+        "textureLodOffset" => "a sampler, a `vec2` position, a level number and an `ivec2` offset",
+        "texelFetch" => "a sampler, an `ivec2` pixel position and an `int` level",
+        "texelFetchOffset" => "a sampler, an `ivec2` pixel position, an `int` level and an `ivec2` offset",
+        "textureSize" => "a sampler and an `int` level, as in `textureSize(image, 0)`",
+        _ => "one number or vector",
     }
 }
 
-fn pair(name: &str, op: Op, to_f1: bool, args: &[Kind]) -> Result<Sig, String> {
-    need_count(name, 2, args)?;
-    match shared(args[0], args[1]) {
-        Some(k) => sig(op, vec![k, k], if to_f1 { Kind::F1 } else { k }),
-        None => mismatch(name, "two values of one size", args),
-    }
-}
-
-fn refract(name: &str, args: &[Kind]) -> Result<Sig, String> {
-    need_count(name, 3, args)?;
-    let eta = as_float(args[2]) == Some(Kind::F1);
-    match shared(args[0], args[1]) {
-        Some(k) if eta => sig(Op::Ext(72), vec![k, k, Kind::F1], k),
-        _ => mismatch(name, "two values of one size and f1", args),
-    }
-}
-
-fn fixed(name: &str, op: Op, want: &[Kind], ret: Kind, args: &[Kind]) -> Result<Sig, String> {
-    need_count(name, want.len(), args)?;
-    for i in 0..want.len() {
-        if as_float(args[i]) != Some(want[i]) {
-            return mismatch(name, &list(want), args);
+fn refusal(name: &str, cands: &[Cand], args: &[Type]) -> String {
+    let mut text = format!("`{}` takes {}; got {}", name, usage(name), got(args));
+    let mut counted = false;
+    for c in cands {
+        if c.formal.len() == args.len() {
+            counted = true;
         }
     }
-    sig(op, want.to_vec(), ret)
+    let hint = if counted { hint(name, args) } else { "check the number of arguments".to_string() };
+    if !hint.is_empty() {
+        text.push_str(". Hint: ");
+        text.push_str(hint.as_str());
+    }
+    text
 }
 
-/// Calls of a type name.
-fn convert(name: &str, ty: Kind, args: &[Kind]) -> Result<Sig, String> {
-    let n = width(ty);
-    if n > 1 {
-        return build(name, ty, n, args);
+fn size_of(ty: Type) -> u32 {
+    match ty {
+        Type::Scalar(_) => 1,
+        Type::Vector(_, n) => n,
+        _ => 0,
     }
-    need_count(name, 1, args)?;
-    let arg = args[0];
-    if width(arg) != 1 {
-        return mismatch(name, "f1, i1 or b1", args);
-    }
-    let op = if arg == ty {
-        Op::Same
-    } else if ty == Kind::F1 {
-        Op::ToF1
-    } else if ty == Kind::I1 {
-        Op::ToI1
-    } else {
-        Op::ToB1
-    };
-    sig(op, vec![arg], ty)
 }
 
-fn build(name: &str, ty: Kind, n: usize, args: &[Kind]) -> Result<Sig, String> {
-    let mut params: Vec<Kind> = Vec::new();
-    let mut have: usize = 0;
+/// Advice for a common slip, or nothing. The count of the arguments is one that `name` takes.
+fn hint(name: &str, args: &[Type]) -> String {
+    if name.starts_with("tex") {
+        return texture_hint(name, args);
+    }
+    let mut widest = 0;
+    let mut narrow = 0;
     for a in args {
-        match as_float(*a) {
-            Some(k) => {
-                have = have.saturating_add(width(k));
-                params.push(k);
-            }
-            None => return mismatch(name, "numbers and vectors", args),
+        let n = size_of(*a);
+        if n > widest {
+            widest = n;
+        }
+        if n > 1 && (narrow == 0 || n < narrow) {
+            narrow = n;
         }
     }
-    if params.len() == 1 && have == 1 {
-        return sig(Op::Splat, params, ty);
+    match name {
+        "cross" if widest > 3 || narrow == 2 => {
+            "`cross` works in 3D only: use `.xyz`, or `vec3(v, 0.0)` for a `vec2`".to_string()
+        }
+        "pow" | "atan" if widest > 1 && narrow == widest => {
+            format!("write a single number as a vector, for example `vec{}(2.0)`", widest)
+        }
+        "modf" | "frexp" => "the second argument must be a variable of exactly that type".to_string(),
+        "min" | "max" if size_of(args[0]) == 1 && widest > 1 => {
+            "put the vector first and the single number second".to_string()
+        }
+        _ => {
+            if widest > 1 && narrow != widest {
+                let part = if narrow == 2 { ".xy" } else { ".xyz" };
+                format!("the vectors differ in size: take part of the longer one, such as `{}`", part)
+            } else {
+                String::new()
+            }
+        }
     }
-    if have != n {
-        return Err(format!("`{}` needs {} components, got {}", name, n, have));
+}
+
+fn texture_hint(name: &str, args: &[Type]) -> String {
+    if args.is_empty() || args[0] != Type::Sampler {
+        return "the first argument is the image, a `uniform sampler2D`".to_string();
     }
-    if params.len() == 1 {
-        return sig(Op::Same, params, ty);
+    if args.len() < 2 || name == "textureSize" {
+        return String::new();
     }
-    sig(Op::Ctor, params, ty)
+    let n = size_of(args[1]);
+    let projected = name.ends_with("Proj");
+    if name.starts_with("texelFetch") && n >= 2 {
+        return "pixel positions are whole numbers: write `ivec2(position.xy)`".to_string();
+    }
+    if !projected && n > 2 {
+        return "use `.xy` of your coordinate".to_string();
+    }
+    if n == 1 {
+        return "the position has two parts: write `vec2(x, y)`".to_string();
+    }
+    String::new()
 }

@@ -1,0 +1,576 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Characters to preprocessor tokens: line continuation, comments, range comments and number literals.
+
+use super::{Kind, PTok, Punct, Tok};
+use super::super::ast::{fail, Pos};
+use super::super::Diag;
+use std::collections::HashMap;
+
+/// Longest name or number.
+pub(super) const MAX_NAME: usize = 1024;
+
+/// Interned texts.
+pub(super) struct Names {
+    map: HashMap<String, u32>,
+    list: Vec<String>,
+}
+
+impl Names {
+    pub(super) fn new() -> Names {
+        Names { map: HashMap::new(), list: Vec::new() }
+    }
+
+    pub(super) fn id(&mut self, s: &str) -> u32 {
+        match self.map.get(s) {
+            Some(id) => return *id,
+            Option::None => {}
+        }
+        let id = self.list.len() as u32;
+        self.list.push(String::from(s));
+        self.map.insert(String::from(s), id);
+        id
+    }
+
+    pub(super) fn text(&self, id: u32) -> String {
+        let i = id as usize;
+        if i < self.list.len() {
+            self.list[i].clone()
+        } else {
+            String::new()
+        }
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.list.len()
+    }
+}
+
+/// The source with the line continuations removed, and the place of each byte that is left.
+struct Text {
+    bytes: Vec<u8>,
+    pos: Vec<Pos>,
+    end: Pos,
+}
+
+fn byte_at(b: &[u8], i: usize) -> u8 {
+    if i < b.len() {
+        b[i]
+    } else {
+        0
+    }
+}
+
+/// The length of the line end at `i`, or 0. CR LF is one.
+fn line_end(b: &[u8], i: usize) -> usize {
+    let c = byte_at(b, i);
+    if c == b'\r' && byte_at(b, i + 1) == b'\n' {
+        2
+    } else if c == b'\n' || c == b'\r' {
+        1
+    } else {
+        0
+    }
+}
+
+fn splice(src: &str) -> Text {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut bytes = Vec::new();
+    let mut pos = Vec::new();
+    let mut at = Pos { line: 1, col: 1 };
+    let mut i = 0;
+    if n >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf {
+        i = 3;
+        at.col = 4;
+    }
+    while i < n {
+        let joined = if b[i] == b'\\' { line_end(b, i + 1) } else { 0 };
+        if joined > 0 {
+            i += 1 + joined;
+            at = Pos { line: at.line.saturating_add(1), col: 1 };
+            continue;
+        }
+        let len = line_end(b, i);
+        if len > 0 {
+            bytes.push(b'\n');
+            pos.push(at);
+            i += len;
+            at = Pos { line: at.line.saturating_add(1), col: 1 };
+        } else {
+            bytes.push(b[i]);
+            pos.push(at);
+            i += 1;
+            at.col = at.col.saturating_add(1);
+        }
+    }
+    Text { bytes, pos, end: at }
+}
+
+fn is_name_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+/// The bytes `b[from..to]` as a string; they are all ASCII where this is used.
+fn ascii(b: &[u8], from: usize, to: usize) -> String {
+    let mut s = String::new();
+    for i in from..to {
+        if i < b.len() {
+            s.push(b[i] as char);
+        }
+    }
+    s
+}
+
+/// The end of the number that starts at `i`: digits, letters, points and the sign of an exponent.
+fn number_end(b: &[u8], i: usize) -> usize {
+    let hex = byte_at(b, i) == b'0' && (byte_at(b, i + 1) == b'x' || byte_at(b, i + 1) == b'X');
+    let mut j = i;
+    let mut point = false;
+    while j < b.len() {
+        let c = b[j];
+        // A second point before a letter selects from the number, as in `1.0.x`.
+        if c == b'.' {
+            let d = byte_at(b, j + 1);
+            if point && (d.is_ascii_alphabetic() || d == b'_') {
+                break;
+            }
+            point = true;
+        }
+        let exp = !hex && (c == b'e' || c == b'E');
+        if exp && (byte_at(b, j + 1) == b'+' || byte_at(b, j + 1) == b'-') {
+            j += 2;
+        } else if is_name_byte(c) || c == b'.' {
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    j
+}
+
+/// The character at `i` and its length in bytes. A broken one counts as one byte.
+fn char_at(b: &[u8], i: usize) -> (u32, usize) {
+    let c = byte_at(b, i) as u32;
+    let (mut value, len) = if c < 0x80 {
+        (c, 1)
+    } else if c >= 0xf0 {
+        (c & 7, 4)
+    } else if c >= 0xe0 {
+        (c & 15, 3)
+    } else {
+        (c & 31, 2)
+    };
+    let mut k = 1;
+    while k < len {
+        let d = byte_at(b, i + k) as u32;
+        value = value.wrapping_mul(64).wrapping_add(d & 63);
+        k += 1;
+    }
+    (value, len)
+}
+
+/// The token that starts at `i`, which is no space and no comment, and its length.
+pub(super) fn one(b: &[u8], i: usize, names: &mut Names) -> (Kind, usize) {
+    let c = byte_at(b, i);
+    let d = byte_at(b, i + 1);
+    if c.is_ascii_digit() || (c == b'.' && d.is_ascii_digit()) {
+        let j = number_end(b, i);
+        let text = ascii(b, i, j);
+        return (Kind::Num(names.id(text.as_str())), j - i);
+    }
+    if is_name_byte(c) {
+        let mut j = i;
+        while is_name_byte(byte_at(b, j)) {
+            j += 1;
+        }
+        let text = ascii(b, i, j);
+        return (Kind::Ident(names.id(text.as_str())), j - i);
+    }
+    if c == b'#' {
+        return if d == b'#' { (Kind::Paste, 2) } else { (Kind::Hash, 1) };
+    }
+    if let Some(p) = three(c, d, byte_at(b, i + 2)) {
+        return (Kind::Punct(p), 3);
+    }
+    if let Some(p) = two(c, d) {
+        return (Kind::Punct(p), 2);
+    }
+    if let Some(p) = single(c) {
+        return (Kind::Punct(p), 1);
+    }
+    let (value, len) = char_at(b, i);
+    (Kind::Other(value), len)
+}
+
+fn three(c: u8, d: u8, e: u8) -> Option<Punct> {
+    match (c, d, e) {
+        (b'<', b'<', b'=') => Some(Punct::ShlEq),
+        (b'>', b'>', b'=') => Some(Punct::ShrEq),
+        _ => Option::None,
+    }
+}
+
+fn two(c: u8, d: u8) -> Option<Punct> {
+    let p = match (c, d) {
+        (b'+', b'+') => Punct::Inc,
+        (b'-', b'-') => Punct::Dec,
+        (b'<', b'<') => Punct::Shl,
+        (b'>', b'>') => Punct::Shr,
+        (b'<', b'=') => Punct::Le,
+        (b'>', b'=') => Punct::Ge,
+        (b'=', b'=') => Punct::EqEq,
+        (b'!', b'=') => Punct::Ne,
+        (b'&', b'&') => Punct::AndAnd,
+        (b'^', b'^') => Punct::XorXor,
+        (b'|', b'|') => Punct::OrOr,
+        (b'+', b'=') => Punct::PlusEq,
+        (b'-', b'=') => Punct::MinusEq,
+        (b'*', b'=') => Punct::StarEq,
+        (b'/', b'=') => Punct::SlashEq,
+        (b'%', b'=') => Punct::PercentEq,
+        (b'&', b'=') => Punct::AndEq,
+        (b'^', b'=') => Punct::XorEq,
+        (b'|', b'=') => Punct::OrEq,
+        _ => return Option::None,
+    };
+    Some(p)
+}
+
+fn single(c: u8) -> Option<Punct> {
+    let p = match c {
+        b'(' => Punct::LParen,
+        b')' => Punct::RParen,
+        b'[' => Punct::LBracket,
+        b']' => Punct::RBracket,
+        b'{' => Punct::LBrace,
+        b'}' => Punct::RBrace,
+        b'.' => Punct::Dot,
+        b',' => Punct::Comma,
+        b':' => Punct::Colon,
+        b';' => Punct::Semi,
+        b'?' => Punct::Question,
+        b'+' => Punct::Plus,
+        b'-' => Punct::Minus,
+        b'*' => Punct::Star,
+        b'/' => Punct::Slash,
+        b'%' => Punct::Percent,
+        b'<' => Punct::Lt,
+        b'>' => Punct::Gt,
+        b'&' => Punct::Amp,
+        b'^' => Punct::Caret,
+        b'|' => Punct::Pipe,
+        b'!' => Punct::Bang,
+        b'~' => Punct::Tilde,
+        b'=' => Punct::Eq,
+        _ => return Option::None,
+    };
+    Some(p)
+}
+
+/// The message for a character that starts no token.
+pub(super) fn stray(c: u32) -> String {
+    if c == 34 || c == 39 {
+        return String::from("GLSL has no text in quotes; remove the quote");
+    }
+    if c == 92 {
+        return String::from("a `\\` can only be the last thing on a line, to continue it");
+    }
+    match char::from_u32(c) {
+        Some(ch) => {
+            if c < 32 || c == 127 {
+                format!("stray control character {}; delete it", c)
+            } else if c > 127 {
+                format!("stray character `{}`; only comments can hold characters outside ASCII", ch)
+            } else {
+                format!("stray character `{}`; delete it", ch)
+            }
+        }
+        Option::None => String::from("stray character; delete it"),
+    }
+}
+
+struct Scanner {
+    i: usize,
+    out: Vec<PTok>,
+    bol: bool,
+    space: bool,
+    /// The `;` that a range comment would belong to.
+    semi: Option<usize>,
+}
+
+impl Scanner {
+    /// Passes a comment that starts at `i`.
+    fn comment(&mut self, t: &Text) -> Result<(), Diag> {
+        let b = &t.bytes;
+        let start = self.i;
+        let line = byte_at(b, start + 1) == b'/';
+        let mut j = start + 2;
+        if line {
+            while j < b.len() && b[j] != b'\n' {
+                j += 1;
+            }
+        } else {
+            while j < b.len() && !(b[j] == b'*' && byte_at(b, j + 1) == b'/') {
+                j += 1;
+            }
+            if j >= b.len() {
+                return fail(t.pos[start], String::from("this `/*` comment is never closed; add `*/`"));
+            }
+        }
+        if let Some(k) = self.semi {
+            if self.out[k].at.line == t.pos[start].line {
+                if let Some(r) = range(b, start + 2, j) {
+                    self.out[k].range = Some(r);
+                    self.semi = Option::None;
+                }
+            }
+        }
+        self.i = if line { j } else { j + 2 };
+        self.space = true;
+        Ok(())
+    }
+
+    fn token(&mut self, t: &Text, names: &mut Names) -> Result<(), Diag> {
+        let (kind, len) = one(&t.bytes, self.i, names);
+        let at = t.pos[self.i];
+        if len > MAX_NAME {
+            return fail(at, String::from("this name or number is longer than 1024 characters"));
+        }
+        self.semi = if kind == Kind::Punct(Punct::Semi) { Some(self.out.len()) } else { Option::None };
+        self.out.push(PTok { kind, at, space: self.space, bol: self.bol, painted: false, range: Option::None });
+        self.bol = false;
+        self.space = false;
+        self.i += len;
+        Ok(())
+    }
+}
+
+/// The preprocessor tokens of a source, and the place one past its last byte.
+pub(super) fn scan(src: &str, names: &mut Names) -> Result<(Vec<PTok>, Pos), Diag> {
+    let t = splice(src);
+    let mut s = Scanner { i: 0, out: Vec::new(), bol: true, space: false, semi: Option::None };
+    let n = t.bytes.len();
+    while s.i < n {
+        let c = t.bytes[s.i];
+        let d = byte_at(&t.bytes, s.i + 1);
+        if c == b' ' || c == b'\t' || c == 11 || c == 12 {
+            s.i += 1;
+            s.space = true;
+        } else if c == b'\n' {
+            s.i += 1;
+            s.bol = true;
+            s.semi = Option::None;
+        } else if c == b'/' && (d == b'/' || d == b'*') {
+            s.comment(&t)?;
+        } else {
+            s.token(&t, names)?;
+        }
+    }
+    Ok((s.out, t.end))
+}
+
+fn skip_blank(b: &[u8], mut i: usize, end: usize) -> usize {
+    while i < end && (byte_at(b, i) == b' ' || byte_at(b, i) == b'\t') {
+        i += 1;
+    }
+    i
+}
+
+fn skip_digits(b: &[u8], mut i: usize, end: usize) -> usize {
+    while i < end && byte_at(b, i).is_ascii_digit() {
+        i += 1;
+    }
+    i
+}
+
+/// A signed number of a range comment that starts at `i`, and where it ends.
+fn bound(b: &[u8], mut i: usize, end: usize) -> Option<(f32, usize)> {
+    let mut negative = false;
+    if byte_at(b, i) == b'-' || byte_at(b, i) == b'+' {
+        negative = byte_at(b, i) == b'-';
+        i += 1;
+    }
+    let start = i;
+    let mut j = skip_digits(b, i, end);
+    let mut digits = j > start;
+    // A point belongs to the number unless it is the first of the `..` that follows.
+    if j < end && byte_at(b, j) == b'.' && (byte_at(b, j + 1) != b'.' || byte_at(b, j + 2) == b'.') {
+        let k = skip_digits(b, j + 1, end);
+        digits = digits || k > j + 1;
+        j = k;
+    }
+    if !digits {
+        return Option::None;
+    }
+    if byte_at(b, j) == b'e' || byte_at(b, j) == b'E' {
+        let mut k = j + 1;
+        if byte_at(b, k) == b'-' || byte_at(b, k) == b'+' {
+            k += 1;
+        }
+        let m = skip_digits(b, k, end);
+        if m > k {
+            j = m;
+        }
+    }
+    let text = ascii(b, start, j);
+    let value = match text.parse::<f32>() {
+        Ok(v) => v,
+        Err(_) => return Option::None,
+    };
+    if byte_at(b, j) == b'f' || byte_at(b, j) == b'F' {
+        j += 1;
+    }
+    if !value.is_finite() {
+        return Option::None;
+    }
+    Some((if negative { -value } else { value }, j))
+}
+
+/// `LO..HI` or `LO to HI` at the start of the comment text `b[from..end]`.
+fn range(b: &[u8], from: usize, end: usize) -> Option<(f32, f32)> {
+    let i = skip_blank(b, from, end);
+    let (lo, mut j) = match bound(b, i, end) {
+        Some(v) => v,
+        Option::None => return Option::None,
+    };
+    j = skip_blank(b, j, end);
+    let dots = byte_at(b, j) == b'.' && byte_at(b, j + 1) == b'.';
+    let word = byte_at(b, j) == b't' && byte_at(b, j + 1) == b'o' && !byte_at(b, j + 2).is_ascii_alphabetic();
+    if j + 2 > end || !(dots || word) {
+        return Option::None;
+    }
+    j = skip_blank(b, j + 2, end);
+    let (hi, k) = match bound(b, j, end) {
+        Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if k < end && is_name_byte(byte_at(b, k)) {
+        return Option::None;
+    }
+    Some((lo, hi))
+}
+
+/// The value of a digit in a base up to 16.
+fn digit(c: u8, base: u32) -> Option<u32> {
+    let v = match c {
+        b'0'..=b'9' => (c - b'0') as u32,
+        b'a'..=b'f' => (c - b'a') as u32 + 10,
+        b'A'..=b'F' => (c - b'A') as u32 + 10,
+        _ => return Option::None,
+    };
+    if v < base {
+        Some(v)
+    } else {
+        Option::None
+    }
+}
+
+fn integer(text: &str, at: Pos) -> Result<Tok, Diag> {
+    let b = text.as_bytes();
+    let mut end = b.len();
+    let mut unsigned = false;
+    if end > 0 && (b[end - 1] == b'u' || b[end - 1] == b'U') {
+        unsigned = true;
+        end -= 1;
+    }
+    let mut base = 10;
+    let mut i = 0;
+    if end > 1 && b[0] == b'0' {
+        base = 8;
+        i = 1;
+        if b[1] == b'x' || b[1] == b'X' {
+            base = 16;
+            i = 2;
+        }
+    }
+    if i >= end {
+        return fail(at, format!("`{}` is not a number", text));
+    }
+    let mut v: u32 = 0;
+    while i < end {
+        let d = match digit(b[i], base) {
+            Some(d) => d,
+            Option::None => return fail(at, bad_number(text, base)),
+        };
+        v = match v.checked_mul(base) {
+            Some(m) => match m.checked_add(d) {
+                Some(s) => s,
+                Option::None => return fail(at, format!("`{}` does not fit in 32 bits", text)),
+            },
+            Option::None => return fail(at, format!("`{}` does not fit in 32 bits", text)),
+        };
+        i += 1;
+    }
+    Ok(if unsigned { Tok::Uint(v) } else { Tok::Int(v as i32) })
+}
+
+fn bad_number(text: &str, base: u32) -> String {
+    let b = text.as_bytes();
+    let last = if b.len() > 0 { b[b.len() - 1] } else { 0 };
+    if base != 16 && (last == b'f' || last == b'F') {
+        format!("`{}`: a float needs a point, such as `1.0`", text)
+    } else if base == 8 {
+        format!("`{}`: a number that starts with `0` is octal; drop the leading zero", text)
+    } else {
+        format!("`{}` is not a number", text)
+    }
+}
+
+fn floating(text: &str, at: Pos) -> Result<Tok, Diag> {
+    let b = text.as_bytes();
+    let mut end = b.len();
+    if end > 2 && (b[end - 2] == b'l' || b[end - 2] == b'L') && (b[end - 1] == b'f' || b[end - 1] == b'F') {
+        return fail(at, format!("`{}`: double is not supported; remove the `lf`", text));
+    }
+    if end > 0 && (b[end - 1] == b'f' || b[end - 1] == b'F') {
+        end -= 1;
+    }
+    let mut j = skip_digits(b, 0, end);
+    let mut digits = j;
+    if byte_at(b, j) == b'.' && j < end {
+        let k = skip_digits(b, j + 1, end);
+        digits += k - j - 1;
+        j = k;
+    }
+    if j < end && (b[j] == b'e' || b[j] == b'E') {
+        let mut k = j + 1;
+        if byte_at(b, k) == b'+' || byte_at(b, k) == b'-' {
+            k += 1;
+        }
+        let m = skip_digits(b, k, end);
+        if m > k {
+            j = m;
+        }
+    }
+    if digits == 0 || j != end {
+        return fail(at, format!("`{}` is not a number", text));
+    }
+    let body = ascii(b, 0, end);
+    match body.parse::<f32>() {
+        Ok(v) => {
+            if v.is_finite() {
+                Ok(Tok::Float(v))
+            } else {
+                fail(at, format!("`{}` is too large for a float", text))
+            }
+        }
+        Err(_) => fail(at, format!("`{}` is not a number", text)),
+    }
+}
+
+/// The value of a number literal (GLSL S4.1.3 and S4.1.4).
+pub(super) fn number(text: &str, at: Pos) -> Result<Tok, Diag> {
+    let b = text.as_bytes();
+    let hex = b.len() > 1 && b[0] == b'0' && (b[1] == b'x' || b[1] == b'X');
+    let mut float = false;
+    for &c in b {
+        if !hex && (c == b'.' || c == b'e' || c == b'E') {
+            float = true;
+        }
+    }
+    if float {
+        floating(text, at)
+    } else {
+        integer(text, at)
+    }
+}

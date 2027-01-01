@@ -1,0 +1,491 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Declarations: qualifiers, types, variables, structs and functions.
+
+use super::{words, Parser};
+use super::super::ast::{
+    fail, Declarator, ExprId, FnParam, Func, Item, Pass, Pos, Storage, StructDecl, TypeRef, VarDecl,
+};
+use super::super::pre::{Punct, Tok};
+use super::super::Diag;
+
+/// Most array dimensions of one name.
+const MAX_DIMS: usize = 32;
+/// Deepest nesting of struct and array types.
+const MAX_TYPE_DEPTH: u32 = 100;
+
+/// The qualifiers before a type, in any order.
+pub(super) struct Quals {
+    pub(super) is_const: bool,
+    /// `in`, `out`, `inout`, `uniform` or `varying`, and its place.
+    pub(super) storage: String,
+    pub(super) storage_at: Pos,
+    pub(super) any: bool,
+    /// Are there only `invariant` and `precise`.
+    pub(super) requalify: bool,
+}
+
+/// A qualifier that changes nothing here.
+fn is_ignored(w: &str) -> bool {
+    match w {
+        "lowp" | "mediump" | "highp" | "flat" | "smooth" | "noperspective" | "centroid" => true,
+        "invariant" | "precise" => true,
+        _ => false,
+    }
+}
+
+fn is_storage(w: &str) -> bool {
+    match w {
+        "in" | "out" | "inout" | "uniform" | "varying" => true,
+        _ => false,
+    }
+}
+
+/// Can `w` start a qualified declaration.
+pub(super) fn is_qualifier(w: &str) -> bool {
+    w == "const" || w == "layout" || is_ignored(w) || is_storage(w)
+}
+
+fn is_refused_qualifier(w: &str) -> bool {
+    match w {
+        "attribute" | "buffer" | "shared" | "coherent" | "volatile" | "restrict" | "readonly" => true,
+        "writeonly" | "patch" | "sample" | "subroutine" => true,
+        _ => false,
+    }
+}
+
+fn outside_functions(at: Pos) -> Result<(), Diag> {
+    fail(at, String::from("code must be inside a function such as `void main()`"))
+}
+
+impl Parser {
+    pub(super) fn qualifiers(&mut self) -> Result<Quals, Diag> {
+        let mut q = Quals { is_const: false, storage: String::new(), storage_at: self.pos(), any: false, requalify: true };
+        loop {
+            let w = self.word();
+            if is_refused_qualifier(w.as_str()) {
+                if let Some(msg) = words::refusal(w.as_str()) {
+                    return fail(self.pos(), msg);
+                }
+            }
+            if !is_qualifier(w.as_str()) {
+                return Ok(q);
+            }
+            if w.as_str() != "invariant" && w.as_str() != "precise" {
+                q.requalify = false;
+            }
+            q.any = true;
+            if w.as_str() == "layout" {
+                self.layout()?;
+                continue;
+            }
+            if w.as_str() == "const" {
+                q.is_const = true;
+            } else if is_storage(w.as_str()) {
+                if q.storage.len() > 0 {
+                    return fail(self.pos(), format!("`{}` after `{}`; keep only one of them", w, q.storage));
+                }
+                q.storage_at = self.pos();
+                q.storage = w;
+            }
+            self.bump();
+        }
+    }
+
+    /// `layout(..)`; what is inside is ignored.
+    fn layout(&mut self) -> Result<(), Diag> {
+        self.bump();
+        self.expect(Punct::LParen)?;
+        if self.is(Punct::RParen) {
+            return self.found("a layout name such as `location`");
+        }
+        let mut open: usize = 0;
+        loop {
+            match self.punct() {
+                Some(Punct::LParen) => open += 1,
+                Some(Punct::RParen) => {
+                    if open == 0 {
+                        self.bump();
+                        return Ok(());
+                    }
+                    open -= 1;
+                }
+                Some(Punct::Semi) | Some(Punct::LBrace) | Some(Punct::RBrace) => return self.found("`)`"),
+                _ => {
+                    if self.toks[self.index(0)].tok == Tok::Eof {
+                        return self.found("`)`");
+                    }
+                }
+            }
+            self.bump();
+        }
+    }
+
+    /// `precision mediump float;`
+    pub(super) fn precision(&mut self) -> Result<(), Diag> {
+        self.bump();
+        let w = self.word();
+        if w.as_str() != "lowp" && w.as_str() != "mediump" && w.as_str() != "highp" {
+            return self.found("`lowp`, `mediump` or `highp`");
+        }
+        self.bump();
+        if self.word().len() == 0 {
+            return self.found("a type");
+        }
+        self.bump();
+        self.expect(Punct::Semi)?;
+        Ok(())
+    }
+
+    /// Does a declaration without qualifiers start here: two names in a row, or a type that no `(` follows.
+    pub(super) fn starts_declaration(&self) -> bool {
+        let w = self.word();
+        if w.len() == 0 {
+            return false;
+        }
+        if w.as_str() == "struct" {
+            return true;
+        }
+        let j = self.after_dims(self.index(1));
+        if self.word_at(j).len() > 0 {
+            return true;
+        }
+        let p = self.punct_at(j);
+        self.is_type(w.as_str()) && p != Some(Punct::LParen) && p != Some(Punct::Dot)
+    }
+
+    /// The `[..]` after a type or a name; `None` for `[]`.
+    pub(super) fn dims(&mut self) -> Result<Vec<Option<ExprId>>, Diag> {
+        let mut dims = Vec::new();
+        while self.is(Punct::LBracket) {
+            if dims.len() >= MAX_DIMS {
+                return fail(self.pos(), String::from("too many array dimensions"));
+            }
+            self.bump();
+            if self.eat(Punct::RBracket) {
+                dims.push(Option::None);
+                continue;
+            }
+            let size = self.conditional()?.0;
+            self.expect(Punct::RBracket)?;
+            dims.push(Some(size));
+        }
+        Ok(dims)
+    }
+
+    pub(super) fn type_ref(&mut self) -> Result<TypeRef, Diag> {
+        let at = self.pos();
+        let name = self.word();
+        if name.len() == 0 {
+            return self.found("a type");
+        }
+        if let Some(msg) = words::refusal(name.as_str()) {
+            return fail(at, msg);
+        }
+        if name.as_str() == "struct" {
+            return fail(at, String::from("declare this struct on its own, before using it"));
+        }
+        if !words::is_type(name.as_str()) && words::is_reserved(name.as_str()) {
+            return self.found("a type");
+        }
+        self.bump();
+        let dims = self.dims()?;
+        Ok(TypeRef { at, name, dims })
+    }
+
+    /// `struct S { .. }`; returns its number. An anonymous one gets a name that no source can spell.
+    pub(super) fn struct_specifier(&mut self) -> Result<usize, Diag> {
+        let mut at = self.pos();
+        self.bump();
+        let mut name = String::new();
+        if !self.is(Punct::LBrace) {
+            let named = self.name("the struct's name")?;
+            name = named.0;
+            at = named.1;
+        }
+        self.expect(Punct::LBrace)?;
+        let mut fields = Vec::new();
+        let mut depth = 0;
+        while !self.eat(Punct::RBrace) {
+            let deep = self.field_line(&mut fields)?;
+            if deep > depth {
+                depth = deep;
+            }
+        }
+        if fields.len() == 0 {
+            return fail(at, String::from("a struct needs at least one field"));
+        }
+        if depth >= MAX_TYPE_DEPTH {
+            return fail(at, String::from("structs are nested too deeply (over 100 levels)"));
+        }
+        if name.len() == 0 {
+            name = format!("struct#{}", self.structs.len());
+        }
+        self.declare(name.as_str(), depth + 1);
+        self.structs.push(StructDecl { at, name, fields });
+        Ok(self.structs.len() - 1)
+    }
+
+    /// One line of fields. Returns how deeply their type is nested.
+    fn field_line(&mut self, fields: &mut Vec<Declarator>) -> Result<u32, Diag> {
+        let q = self.qualifiers()?;
+        if q.is_const || q.storage.len() > 0 {
+            return fail(q.storage_at, String::from("a struct's field takes no `const`, `in`, `out` or `uniform`"));
+        }
+        let ty = self.type_ref()?;
+        let inner = self.struct_depth(ty.name.as_str());
+        let mut deepest = 0;
+        loop {
+            let (name, at) = self.name("a field name")?;
+            let full = self.full_type(&ty)?;
+            let deep = inner + full.dims.len() as u32;
+            if deep > deepest {
+                deepest = deep;
+            }
+            if self.is(Punct::Eq) {
+                return fail(self.pos(), String::from("a struct's field can't have a value; set it where the struct is made"));
+            }
+            fields.push(Declarator { at, name, ty: full, init: Option::None });
+            if !self.eat(Punct::Comma) {
+                break;
+            }
+        }
+        self.expect(Punct::Semi)?;
+        Ok(deepest)
+    }
+
+    /// The type of a declared name: the dimensions after the name, then those of `ty`.
+    fn full_type(&mut self, ty: &TypeRef) -> Result<TypeRef, Diag> {
+        let mut dims = self.dims()?;
+        for d in &ty.dims {
+            dims.push(*d);
+        }
+        if dims.len() > MAX_DIMS {
+            return fail(ty.at, String::from("too many array dimensions"));
+        }
+        Ok(TypeRef { at: ty.at, name: ty.name.clone(), dims })
+    }
+
+    /// The names after a type, up to and with the `;`. `first` is a name already read.
+    pub(super) fn declarators(&mut self, storage: Storage, ty: &TypeRef, first: Option<(String, Pos)>) -> Result<VarDecl, Diag> {
+        let mut names = Vec::new();
+        let mut next = first;
+        loop {
+            let (name, at) = match next {
+                Some(n) => n,
+                Option::None => self.name("a variable name")?,
+            };
+            next = Option::None;
+            let full = self.full_type(ty)?;
+            let mut init = Option::None;
+            if self.eat(Punct::Eq) {
+                init = Some(self.initializer()?);
+            }
+            self.declare(name.as_str(), 0);
+            names.push(Declarator { at, name, ty: full, init });
+            if !self.eat(Punct::Comma) {
+                break;
+            }
+        }
+        let range = self.toks[self.index(0)].range;
+        if !self.is(Punct::Semi) {
+            return self.found("`;`");
+        }
+        self.bump();
+        Ok(VarDecl { storage, names, range })
+    }
+
+    fn global_storage(&self, q: &Quals) -> Result<Storage, Diag> {
+        let storage = match q.storage.as_str() {
+            "in" | "varying" => Storage::In,
+            "out" => Storage::Out,
+            "uniform" => Storage::Uniform,
+            "inout" => return fail(q.storage_at, String::from("`inout` is only for function parameters; use `in` or `out`")),
+            _ => Storage::Plain,
+        };
+        if q.is_const {
+            if storage != Storage::Plain {
+                return fail(q.storage_at, format!("`const` can't be used with `{}`", q.storage));
+            }
+            return Ok(Storage::Const);
+        }
+        Ok(storage)
+    }
+
+    /// One thing outside every function.
+    pub(super) fn item(&mut self) -> Result<(), Diag> {
+        if self.eat(Punct::Semi) {
+            return Ok(());
+        }
+        if self.word().as_str() == "precision" {
+            return self.precision();
+        }
+        let start = self.pos();
+        let q = self.qualifiers()?;
+        // `layout(..) in;` and the like.
+        if q.any && self.eat(Punct::Semi) {
+            return Ok(());
+        }
+        if q.requalify && q.any && self.requalification()? {
+            return Ok(());
+        }
+        let w = self.word();
+        if q.storage.len() > 0 && w.len() > 0 && self.punct_at(self.index(1)) == Some(Punct::LBrace) {
+            if !words::is_reserved(w.as_str()) {
+                return fail(start, format!("`{} {} {{ }}` blocks are not supported; declare each value on its own", q.storage, w));
+            }
+        }
+        if let Some(msg) = words::refusal(w.as_str()) {
+            return fail(self.pos(), msg);
+        }
+        if w.as_str() == "struct" {
+            return self.global_struct(&q);
+        }
+        if !self.starts_global(w.as_str()) {
+            if q.any {
+                return self.found("a type");
+            }
+            return outside_functions(self.pos());
+        }
+        self.global_typed(&q)
+    }
+
+    fn starts_global(&self, w: &str) -> bool {
+        if w.len() == 0 || !words::is_type(w) && words::is_reserved(w) {
+            return false;
+        }
+        let j = self.after_dims(self.index(1));
+        self.word_at(j).len() > 0 || self.is_type(w) && self.punct_at(j) != Some(Punct::LParen) && self.punct_at(j) != Some(Punct::Eq)
+    }
+
+    /// `invariant name, name;`
+    pub(super) fn requalification(&mut self) -> Result<bool, Diag> {
+        let next = self.punct_at(self.index(1));
+        if self.word().len() == 0 || next != Some(Punct::Comma) && next != Some(Punct::Semi) {
+            return Ok(false);
+        }
+        loop {
+            if self.word().len() == 0 {
+                return self.found("a name");
+            }
+            self.bump();
+            if !self.eat(Punct::Comma) {
+                break;
+            }
+        }
+        self.expect(Punct::Semi)?;
+        Ok(true)
+    }
+
+    fn global_struct(&mut self, q: &Quals) -> Result<(), Diag> {
+        let storage = self.global_storage(q)?;
+        let anonymous = self.punct_at(self.index(1)) == Some(Punct::LBrace);
+        let n = self.struct_specifier()?;
+        self.items.push(Item::Struct(n));
+        if !anonymous && self.eat(Punct::Semi) {
+            return Ok(());
+        }
+        let ty = self.struct_type(n)?;
+        let decl = self.declarators(storage, &ty, Option::None)?;
+        self.items.push(Item::Var(decl));
+        Ok(())
+    }
+
+    /// The type of the variables declared right after struct `n`.
+    pub(super) fn struct_type(&mut self, n: usize) -> Result<TypeRef, Diag> {
+        let at = self.structs[n].at;
+        let name = self.structs[n].name.clone();
+        let dims = self.dims()?;
+        Ok(TypeRef { at, name, dims })
+    }
+
+    /// A global variable or a function, whose type starts here.
+    fn global_typed(&mut self, q: &Quals) -> Result<(), Diag> {
+        let ty = self.type_ref()?;
+        if self.eat(Punct::Semi) {
+            return Ok(());
+        }
+        let first = self.name("a name")?;
+        if self.is(Punct::LParen) {
+            if q.is_const || q.storage.len() > 0 {
+                return fail(q.storage_at, String::from("a function's result takes no `const`, `in`, `out` or `uniform`"));
+            }
+            return self.function(ty, first.0, first.1);
+        }
+        let storage = self.global_storage(q)?;
+        let decl = self.declarators(storage, &ty, Some(first))?;
+        self.items.push(Item::Var(decl));
+        Ok(())
+    }
+
+    /// A function's parameters and body, from the `(`.
+    fn function(&mut self, ret: TypeRef, name: String, at: Pos) -> Result<(), Diag> {
+        self.expect(Punct::LParen)?;
+        let mark = self.scope();
+        let params = self.parameters()?;
+        let mut body = Option::None;
+        let end;
+        if self.is(Punct::Semi) {
+            end = self.pos();
+            self.bump();
+        } else if self.is(Punct::LBrace) {
+            let (id, close) = self.block()?;
+            body = Some(id);
+            end = close;
+        } else {
+            return self.found("`{` or `;`");
+        }
+        self.end_scope(mark);
+        self.funcs.push(Func { at, name, ret, params, body, end });
+        self.items.push(Item::Func(self.funcs.len() - 1));
+        Ok(())
+    }
+
+    /// The parameters, up to and with the `)`.
+    fn parameters(&mut self) -> Result<Vec<FnParam>, Diag> {
+        let mut params = Vec::new();
+        if self.word().as_str() == "void" && self.punct_at(self.index(1)) == Some(Punct::RParen) {
+            self.bump();
+        }
+        if self.eat(Punct::RParen) {
+            return Ok(params);
+        }
+        loop {
+            params.push(self.parameter()?);
+            if self.eat(Punct::RParen) {
+                return Ok(params);
+            }
+            if !self.eat(Punct::Comma) {
+                return self.found("`,` or `)`");
+            }
+        }
+    }
+
+    fn parameter(&mut self) -> Result<FnParam, Diag> {
+        let start = self.pos();
+        let q = self.qualifiers()?;
+        let pass = match q.storage.as_str() {
+            "out" => Pass::Out,
+            "inout" => Pass::InOut,
+            "in" | "" => Pass::In,
+            _ => return fail(q.storage_at, format!("a parameter can't be `{}`; use `in`, `out` or `inout`", q.storage)),
+        };
+        if q.is_const && pass != Pass::In {
+            return fail(q.storage_at, format!("a `const` parameter can't be `{}`", q.storage));
+        }
+        let ty = self.type_ref()?;
+        if ty.name.as_str() == "void" {
+            return fail(ty.at, String::from("a parameter can't be `void`; write `()` for no parameters"));
+        }
+        let mut name = String::new();
+        let mut at = start;
+        let mut full = ty;
+        if self.word().len() > 0 {
+            let named = self.name("a parameter name")?;
+            name = named.0;
+            at = named.1;
+            full = self.full_type(&full)?;
+        }
+        self.declare(name.as_str(), 0);
+        Ok(FnParam { at, name, ty: full, pass, is_const: q.is_const })
+    }
+}

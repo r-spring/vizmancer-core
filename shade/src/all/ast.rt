@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Syntax tree. Nodes live in flat vectors and refer to each other by index.
+//! Syntax tree of a shader. Nodes live in flat vectors and refer to each other by index.
+//! No name is resolved and no type is checked here.
 
 use super::Diag;
 
@@ -14,18 +15,8 @@ pub fn fail<T>(at: Pos, msg: String) -> Result<T, Diag> {
     Err(Diag { line: at.line, col: at.col, msg })
 }
 
-/// A type of the language. `None` is "no value"; `Never` ends in return, break or continue.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Kind {
-    F1,
-    F2,
-    F3,
-    F4,
-    I1,
-    B1,
-    None,
-    Never,
-}
+pub type ExprId = usize;
+pub type StmtId = usize;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BinOp {
@@ -33,8 +24,12 @@ pub enum BinOp {
     Sub,
     Mul,
     Div,
-    IntDiv,
     Mod,
+    Shl,
+    Shr,
+    BitAnd,
+    BitOr,
+    BitXor,
     Eq,
     Ne,
     Lt,
@@ -43,31 +38,94 @@ pub enum BinOp {
     Ge,
     And,
     Or,
+    Xor,
 }
 
-/// `kind`'s indices point into `Ast::exprs` (`ExprId`) and `Ast::blocks` (`BlockId`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UnOp {
+    Neg,
+    Plus,
+    Not,
+    BitNot,
+}
+
+/// `at` is where an error about the node is reported: the operator of a binary node or an assignment,
+/// the name after the dot of a field, the function's name of a call, else the node's first token.
 #[derive(Clone, Debug)]
 pub struct Expr {
     pub at: Pos,
     pub kind: ExprKind,
 }
 
-pub type ExprId = usize;
-pub type BlockId = usize;
-
 #[derive(Clone, Debug)]
 pub enum ExprKind {
     Int(i32),
+    Uint(u32),
     Float(f32),
     Bool(bool),
     Name(String),
-    Call(String, Vec<ExprId>),
-    Swizzle(ExprId, Vec<u32>),
-    Neg(ExprId),
-    Not(ExprId),
+    Un(UnOp, ExprId),
     Bin(BinOp, ExprId, ExprId),
-    /// Condition, then, else. An `else if` is a block that holds one expression.
-    If(ExprId, BlockId, Option<BlockId>),
+    /// Target, operator of `op=`, value.
+    Assign(ExprId, Option<BinOp>, ExprId),
+    /// Target, is it `++`, does it stand before the target.
+    Step(ExprId, bool, bool),
+    Cond(ExprId, ExprId, ExprId),
+    /// A function, a struct's constructor, or a macro-free name: `f(a, b)`. `f(void)` has no arguments.
+    Call(String, Vec<ExprId>),
+    /// Constructor of a type that is a keyword or has array dimensions: `vec3(..)`, `float[](..)`, `S[2](..)`.
+    Make(TypeRef, Vec<ExprId>),
+    /// `a.name`: a field or a swizzle.
+    Field(ExprId, String),
+    Index(ExprId, ExprId),
+    /// `a.length()`
+    Length(ExprId),
+    Comma(ExprId, ExprId),
+    /// `{ a, b }` as an initializer.
+    List(Vec<ExprId>),
+}
+
+/// A type as written. `name` is a keyword such as `vec3` or a struct's name. Each dimension is `None` if it is `[]`.
+/// Outermost dimension first, also for `float[2] a[3]`, which is an array of 3 arrays of 2.
+#[derive(Clone, Debug)]
+pub struct TypeRef {
+    pub at: Pos,
+    pub name: String,
+    pub dims: Vec<Option<ExprId>>,
+}
+
+/// Where a variable comes from. `varying` is `In`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Storage {
+    Plain,
+    Const,
+    In,
+    Out,
+    Uniform,
+}
+
+/// One declared name. Its type has the dimensions of both the type and the name.
+#[derive(Clone, Debug)]
+pub struct Declarator {
+    pub at: Pos,
+    pub name: String,
+    pub ty: TypeRef,
+    pub init: Option<ExprId>,
+}
+
+/// `range` is that of a comment such as `// 0..4` on the line where the declaration ends.
+#[derive(Clone, Debug)]
+pub struct VarDecl {
+    pub storage: Storage,
+    pub names: Vec<Declarator>,
+    pub range: Option<(f32, f32)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructDecl {
+    pub at: Pos,
+    pub name: String,
+    pub fields: Vec<Declarator>,
 }
 
 #[derive(Clone, Debug)]
@@ -78,61 +136,75 @@ pub struct Stmt {
 
 #[derive(Clone, Debug)]
 pub enum StmtKind {
-    /// Is it `var`, its name, its written type, its value.
-    Bind(bool, String, Option<Kind>, ExprId),
-    /// Name, component indices (empty for the whole variable), operator of `op=`, value.
-    Assign(String, Vec<u32>, Option<BinOp>, ExprId),
-    /// Variable, first, end, body.
-    For(String, ExprId, ExprId, BlockId),
-    While(ExprId, BlockId),
+    Empty,
+    Block(Vec<StmtId>),
+    Var(VarDecl),
+    /// Index in `Ast::structs`, for a struct declared in a function. Its variables follow as a `Var` in a `Group`.
+    Struct(usize),
+    /// Statements that share the scope around them.
+    Group(Vec<StmtId>),
+    Expr(ExprId),
+    If(ExprId, StmtId, Option<StmtId>),
+    /// First statement (`Empty` if none), condition, step, body.
+    For(StmtId, Option<ExprId>, Option<ExprId>, StmtId),
+    While(ExprId, StmtId),
+    Do(StmtId, ExprId),
+    /// Selector and body, whose statements include the labels.
+    Switch(ExprId, Vec<StmtId>),
+    Case(ExprId),
+    Default,
     Break,
     Continue,
-    Return(ExprId),
-    Expr(ExprId),
+    Return(Option<ExprId>),
+    Discard,
 }
 
-/// `end` is the place of the closing brace.
-#[derive(Clone, Debug)]
-pub struct Block {
-    pub stmts: Vec<Stmt>,
-    pub end: Pos,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pass {
+    In,
+    Out,
+    InOut,
 }
 
+/// A parameter. Its name is empty if it has none.
 #[derive(Clone, Debug)]
-pub struct Input {
+pub struct FnParam {
     pub at: Pos,
     pub name: String,
+    pub ty: TypeRef,
+    pub pass: Pass,
+    pub is_const: bool,
 }
 
-/// `def` is the default as written: 0 numbers if omitted, else 1 to 4. A `bool` is 0 or 1 and sets `def_is_bool`.
-#[derive(Clone, Debug)]
-pub struct ParamDecl {
-    pub at: Pos,
-    pub name: String,
-    pub ty: Kind,
-    pub def: Vec<f32>,
-    pub def_is_bool: bool,
-    pub range: Option<(f32, f32)>,
-    /// Every number written in `def` and `range` is an `int`.
-    pub all_int: bool,
-}
-
+/// `body` is `None` for a prototype. `at` is the place of the name.
 #[derive(Clone, Debug)]
 pub struct Func {
     pub at: Pos,
     pub name: String,
-    pub params: Vec<(Pos, String, Kind)>,
-    pub ret: Kind,
-    pub body: BlockId,
+    pub ret: TypeRef,
+    pub params: Vec<FnParam>,
+    pub body: Option<StmtId>,
+    /// The closing brace, or the `;` of a prototype.
+    pub end: Pos,
 }
 
-/// `inputs`, `params` and `funcs` keep source order. `out` is the output block.
+#[derive(Clone, Debug)]
+pub enum Item {
+    Var(VarDecl),
+    /// Index in `Ast::structs`.
+    Struct(usize),
+    /// Index in `Ast::funcs`.
+    Func(usize),
+}
+
 #[derive(Debug)]
 pub struct Ast {
     pub exprs: Vec<Expr>,
-    pub blocks: Vec<Block>,
-    pub inputs: Vec<Input>,
-    pub params: Vec<ParamDecl>,
+    pub stmts: Vec<Stmt>,
+    pub structs: Vec<StructDecl>,
     pub funcs: Vec<Func>,
-    pub out: BlockId,
+    /// In source order.
+    pub items: Vec<Item>,
+    /// One past the last byte.
+    pub end: Pos,
 }

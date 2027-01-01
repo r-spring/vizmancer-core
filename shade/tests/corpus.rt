@@ -68,7 +68,7 @@ fn good() -> u32 {
 
 fn bad() -> u32 {
     let mut failed = 0;
-    for (name, src, line, col) in &corpus::bad() {
+    for (name, src, line, col, word) in &corpus::bad() {
         match compile(src.as_str()) {
             Ok(_) => {
                 println!("FAIL bad {}: accepted, wanted an error at {}:{}", name, line, col);
@@ -77,6 +77,9 @@ fn bad() -> u32 {
             Err(d) => {
                 if d.line != *line || d.col != *col {
                     println!("FAIL bad {}: error at {}:{}, wanted {}:{}: {}", name, d.line, d.col, line, col, d.msg);
+                    failed += 1;
+                } else if !d.msg.contains(word.as_str()) {
+                    println!("FAIL bad {}: the message lacks `{}`: {}", name, word, d.msg);
                     failed += 1;
                 }
             }

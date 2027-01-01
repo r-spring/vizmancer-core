@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Declared variables, also those of functions, and functions (S4.3, S6.1).
+
+use super::super::ast::{fail, Ast, Declarator, FnParam, Func, Pass, Storage, VarDecl};
+use super::super::fold;
+use super::super::ir;
+use super::super::ir::{Type, VarId, VarKind};
+use super::super::Diag;
+use super::{expr, make, scope, stmt, types, variable, Access, FnInfo, State, What};
+
+/// The type and the checked initializer of a declared variable.
+pub fn declared(ast: &Ast, st: &mut State, d: &Declarator, storage: Storage) -> Result<(Type, Option<ir::ExprId>), Diag> {
+    let name = d.name.as_str();
+    let elem = types::base(ast, st, d.ty.at, d.ty.name.as_str())?;
+    if elem == Type::Void {
+        return fail(d.at, format!("`{}` can't be `void`, because a variable needs a type such as `float`", name));
+    }
+    if elem == Type::Sampler {
+        let msg = format!("the sampler `{}` must be declared at the top as `uniform sampler2D {};`", name, name);
+        return fail(d.at, msg);
+    }
+    if storage == Storage::Const && d.init.is_none() {
+        return fail(d.at, format!("`{}` is `const`, so it needs a value here", name));
+    }
+    let dims = types::dimensions(ast, st, &d.ty)?;
+    let who = format!("`{}`", name);
+    let mut sizes = Vec::new();
+    for n in &dims {
+        if let Some(n) = n {
+            sizes.push(*n);
+        }
+    }
+    if sizes.len() == dims.len() {
+        let ty = types::array_of(st, d.at, elem, &sizes)?;
+        let init = match d.init {
+            Some(e) => Some(make::initializer(ast, st, d.at, e, ty, who.as_str())?),
+            None => None,
+        };
+        return Ok((ty, init));
+    }
+    let e = match d.init {
+        Some(e) => e,
+        None => return fail(d.at, format!("the array `{}` needs a size, such as `{}[4]`, or a value", name, name)),
+    };
+    if expr::is_list(ast, e) {
+        let sizes = types::infer(ast, st, d.at, &dims, e, None)?;
+        let ty = types::array_of(st, d.at, elem, &sizes)?;
+        let init = make::initializer(ast, st, d.at, e, ty, who.as_str())?;
+        return Ok((ty, Some(init)));
+    }
+    let v = expr::value(ast, st, e)?;
+    let sizes = types::infer(ast, st, d.at, &dims, e, Some(v))?;
+    let ty = types::array_of(st, d.at, elem, &sizes)?;
+    let v = types::fit(st, d.at, v, ty, who.as_str())?;
+    Ok((ty, Some(v)))
+}
+
+/// Records whether a `const` variable's value is a constant expression, and the value if it can be computed.
+pub fn keep_constant(st: &mut State, var: VarId, init: ir::ExprId) {
+    if !expr::is_constant(st, init) {
+        return;
+    }
+    let value = fold::fold(&st.ir, &st.consts, init);
+    st.info[var].constant = true;
+    st.consts[var] = value;
+}
+
+/// Global variables that are the shader's own.
+pub fn variables(ast: &Ast, st: &mut State, d: &VarDecl) -> Result<(), Diag> {
+    for v in &d.names {
+        let (ty, init) = declared(ast, st, v, d.storage)?;
+        let is_const = d.storage == Storage::Const;
+        let access = if is_const { Access::Const } else { Access::Free };
+        let var = variable(st, v.name.as_str(), ty, VarKind::Global, access);
+        if let Some(init) = init {
+            if is_const {
+                keep_constant(st, var, init);
+                if !st.info[var].constant {
+                    let msg = format!(
+                        "`{}` is a `const` outside of functions, so its value can't depend on anything that changes. Remove `const`",
+                        v.name
+                    );
+                    return fail(v.at, msg);
+                }
+            }
+            st.ir.globals.push((var, init));
+        }
+        scope::declare(st, v.at, v.name.as_str(), What::Var(var))?;
+    }
+    Ok(())
+}
+
+// Functions
+
+/// Declares a function and checks its body, if it has one.
+pub fn function(ast: &Ast, st: &mut State, f: &Func) -> Result<(), Diag> {
+    let name = f.name.as_str();
+    let ret = types::resolve(ast, st, &f.ret, f.at)?;
+    if ret == Type::Sampler {
+        return fail(f.at, format!("`{}` can't return a sampler. Return the color that it reads", name));
+    }
+    let mut params: Vec<(Type, Pass)> = Vec::new();
+    for p in &f.params {
+        params.push((parameter(ast, st, p)?, p.pass));
+    }
+    if name == "main" && (ret != Type::Void || !params.is_empty()) {
+        return fail(f.at, "`main` must be written `void main()`, with no value and no parameters".to_string());
+    }
+    let index = add_function(st, f, ret, params)?;
+    let body = match f.body {
+        Some(body) => body,
+        None => return Ok(()),
+    };
+    if st.funcs[index].body.is_some() {
+        let line = st.funcs[index].at.line;
+        return fail(f.at, format!("`{}` with these parameters is already defined on line {}", name, line));
+    }
+    let outer = scope::enter(st);
+    let mut vars = Vec::new();
+    for i in 0..f.params.len() {
+        vars.push(declare_parameter(st, &f.params[i], st.funcs[index].params[i].0)?);
+    }
+    st.current = index;
+    st.ret = ret;
+    // The body shares the scope of the parameters (S4.2.2).
+    let block = stmt::body(ast, st, body)?;
+    st.current = 0;
+    st.ret = Type::Void;
+    scope::leave(st, outer);
+    st.ended = Vec::new();
+    st.funcs[index].vars = vars;
+    st.funcs[index].body = Some(block);
+    st.funcs[index].at = f.at;
+    Ok(())
+}
+
+fn parameter(ast: &Ast, st: &mut State, p: &FnParam) -> Result<Type, Diag> {
+    let ty = types::resolve(ast, st, &p.ty, p.at)?;
+    if ty == Type::Void {
+        return fail(p.at, "a parameter can't be `void`. Leave the brackets empty if there are none".to_string());
+    }
+    if ty == Type::Sampler && p.pass != Pass::In {
+        return fail(p.at, format!("the sampler `{}` can't be `out` or `inout`", p.name));
+    }
+    if p.is_const && p.pass != Pass::In {
+        return fail(p.at, format!("the parameter `{}` can't be both `const` and `out`. Remove one of them", p.name));
+    }
+    Ok(ty)
+}
+
+fn declare_parameter(st: &mut State, p: &FnParam, ty: Type) -> Result<VarId, Diag> {
+    let (kind, access) = if ty == Type::Sampler {
+        (VarKind::SamplerRef, Access::Sampler)
+    } else if p.pass != Pass::In {
+        (VarKind::Ref, Access::Free)
+    } else if p.is_const {
+        (VarKind::In, Access::ConstParam)
+    } else {
+        (VarKind::In, Access::Free)
+    };
+    let var = variable(st, p.name.as_str(), ty, kind, access);
+    if !p.name.is_empty() {
+        scope::declare(st, p.at, p.name.as_str(), What::Var(var))?;
+    }
+    Ok(var)
+}
+
+/// Index of the overload with these parameters, which is new or was declared before.
+fn add_function(st: &mut State, f: &Func, ret: Type, params: Vec<(Type, Pass)>) -> Result<usize, Diag> {
+    let name = f.name.as_str();
+    let group = match scope::lookup_here(st, name) {
+        Some(What::Funcs(g)) => g,
+        _ => {
+            st.groups.push(Vec::new());
+            let g = st.groups.len() - 1;
+            scope::declare(st, f.at, name, What::Funcs(g))?;
+            g
+        }
+    };
+    for i in 0..st.groups[group].len() {
+        let old = &st.funcs[st.groups[group][i]];
+        if !same_types(&old.params, &params) {
+            continue;
+        }
+        let line = old.at.line;
+        if old.ret != ret {
+            let was = st.ir.types.spell(old.ret);
+            let msg = format!("`{}` with these parameters already returns `{}` on line {}. Rename one of them", name, was, line);
+            return fail(f.at, msg);
+        }
+        for k in 0..params.len() {
+            if old.params[k].1 != params[k].1 {
+                let msg = format!(
+                    "parameter {} of `{}` must have the same `in`, `out` or `inout` as on line {}",
+                    k + 1,
+                    name,
+                    line
+                );
+                return fail(f.at, msg);
+            }
+        }
+        return Ok(st.groups[group][i]);
+    }
+    st.funcs.push(FnInfo {
+        name: f.name.clone(),
+        at: f.at,
+        ret,
+        params,
+        vars: Vec::new(),
+        body: None,
+        calls: Vec::new(),
+        caller: scope::END,
+    });
+    let index = st.funcs.len() - 1;
+    st.groups[group].push(index);
+    Ok(index)
+}
+
+fn same_types(a: &Vec<(Type, Pass)>, b: &Vec<(Type, Pass)>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i].0 != b[i].0 {
+            return false;
+        }
+    }
+    true
+}

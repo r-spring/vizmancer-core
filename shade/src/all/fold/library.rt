@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Library functions on constants.
+
+use super::super::asm;
+use super::super::ir::{Builtin, ExprId, Ir, Op1, Op2, Scalar, Type};
+use super::{component, float, scalar, unary};
+
+const OP_TRANSPOSE: u32 = 84;
+const OP_OUTER_PRODUCT: u32 = 147;
+const GL_ASINH: u32 = 22;
+const GL_ACOSH: u32 = 23;
+const GL_ATANH: u32 = 24;
+const GL_FMA: u32 = 50;
+const GL_FACE_FORWARD: u32 = 70;
+
+/// `arg` is the first argument, whose type tells what the function works on.
+pub fn builtin(ir: &Ir, op: Builtin, ret: Type, arg: ExprId, v: &Vec<Vec<u32>>) -> Option<Vec<u32>> {
+    let ty = ir.exprs.get(arg)?.ty;
+    let x = v.get(0)?;
+    match op {
+        Builtin::Bits => Some(x.clone()),
+        Builtin::Pick => {
+            let y = v.get(1)?;
+            let which = v.get(2)?;
+            let mut out = Vec::new();
+            for i in 0..x.len() {
+                out.push(if *which.get(i)? != 0 { *y.get(i)? } else { x[i] });
+            }
+            Some(out)
+        }
+        Builtin::SameBool | Builtin::DifferBool => {
+            let y = v.get(1)?;
+            let mut out = Vec::new();
+            for i in 0..x.len() {
+                out.push(((x[i] == *y.get(i)?) == (op == Builtin::SameBool)) as u32);
+            }
+            Some(out)
+        }
+        Builtin::Mod | Builtin::SmoothStep => {
+            let mut out = Vec::new();
+            for i in 0..x.len() {
+                let a = float(x[i]);
+                let b = float(*v.get(1)?.get(i)?);
+                let r = if op == Builtin::Mod { a - b * (a / b).floor() } else { smooth(a, b, float(*v.get(2)?.get(i)?)) };
+                out.push(r.to_bits());
+            }
+            Some(out)
+        }
+        Builtin::Core(n) => core(n, ty, ret, v),
+        Builtin::Ext(n) => ext(n, v),
+        _ => None,
+    }
+}
+
+fn smooth(lo: f32, hi: f32, x: f32) -> f32 {
+    if lo == hi {
+        return if x < lo { 0.0 } else { 1.0 };
+    }
+    let t = clamp((x - lo) / (hi - lo), 0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    least(most(x, lo), hi)
+}
+
+fn least(x: f32, y: f32) -> f32 {
+    if y < x || x.is_nan() {
+        y
+    } else {
+        x
+    }
+}
+
+fn most(x: f32, y: f32) -> f32 {
+    if y > x || x.is_nan() {
+        y
+    } else {
+        x
+    }
+}
+
+fn dot(x: &Vec<u32>, y: &Vec<u32>) -> Option<f32> {
+    let mut sum: f32 = 0.0;
+    for i in 0..x.len() {
+        sum += float(x[i]) * float(*y.get(i)?);
+    }
+    Some(sum)
+}
+
+fn core(op: u32, ty: Type, ret: Type, v: &Vec<Vec<u32>>) -> Option<Vec<u32>> {
+    let x = v.get(0)?;
+    match op {
+        asm::OP_DPDX | asm::OP_DPDY | asm::OP_FWIDTH => return Some(vec![0; x.len()]),
+        asm::OP_DOT => return Some(vec![dot(x, v.get(1)?)?.to_bits()]),
+        asm::OP_ANY | asm::OP_ALL => {
+            let mut any = false;
+            let mut all = true;
+            for bits in x {
+                any = any || *bits != 0;
+                all = all && *bits != 0;
+            }
+            return Some(vec![(if op == asm::OP_ANY { any } else { all }) as u32]);
+        }
+        OP_TRANSPOSE | OP_OUTER_PRODUCT => return spread_out(op, ret, v),
+        _ => {}
+    }
+    let mut out = Vec::new();
+    for i in 0..x.len() {
+        let bits = match op {
+            asm::OP_IS_NAN => float(x[i]).is_nan() as u32,
+            asm::OP_IS_INF => float(x[i]).is_infinite() as u32,
+            asm::OP_LOGICAL_NOT => (x[i] == 0) as u32,
+            _ => compare(op, scalar(ty)?, x[i], *v.get(1)?.get(i)?)?,
+        };
+        out.push(bits);
+    }
+    Some(out)
+}
+
+/// The matrices whose element in column c and row r comes from places that depend on both.
+fn spread_out(op: u32, ret: Type, v: &Vec<Vec<u32>>) -> Option<Vec<u32>> {
+    let (columns, rows) = match ret {
+        Type::Matrix(c, r) => (c as usize, r as usize),
+        _ => return None,
+    };
+    let x = v.get(0)?;
+    let mut out = Vec::new();
+    for c in 0..columns {
+        for r in 0..rows {
+            if op == OP_TRANSPOSE {
+                out.push(*x.get(r * columns + c)?);
+            } else {
+                out.push((float(*x.get(r)?) * float(*v.get(1)?.get(c)?)).to_bits());
+            }
+        }
+    }
+    Some(out)
+}
+
+fn compare(op: u32, s: Scalar, x: u32, y: u32) -> Option<u32> {
+    let as_op = match op {
+        asm::OP_F_MUL => return Some((float(x) * float(y)).to_bits()),
+        asm::OP_I_EQUAL => return Some((x == y) as u32),
+        asm::OP_I_NOT_EQUAL => return Some((x != y) as u32),
+        asm::OP_F_ORD_EQUAL => return Some((float(x) == float(y)) as u32),
+        asm::OP_F_UNORD_NOT_EQUAL => return Some((float(x) != float(y)) as u32),
+        asm::OP_F_ORD_LESS_THAN | asm::OP_S_LESS_THAN | asm::OP_U_LESS_THAN => Op2::Lt,
+        asm::OP_F_ORD_LESS_THAN_EQUAL | asm::OP_S_LESS_THAN_EQUAL | asm::OP_U_LESS_THAN_EQUAL => Op2::Le,
+        asm::OP_F_ORD_GREATER_THAN | asm::OP_S_GREATER_THAN | asm::OP_U_GREATER_THAN => Op2::Gt,
+        asm::OP_F_ORD_GREATER_THAN_EQUAL | asm::OP_S_GREATER_THAN_EQUAL | asm::OP_U_GREATER_THAN_EQUAL => Op2::Ge,
+        _ => return None,
+    };
+    component(as_op, s, x, y)
+}
+
+/// An instruction of GLSL.std.450.
+fn ext(n: u32, v: &Vec<Vec<u32>>) -> Option<Vec<u32>> {
+    if let Some(out) = geometry(n, v) {
+        return Some(out);
+    }
+    let x = v.get(0)?;
+    let mut out = Vec::new();
+    for i in 0..x.len() {
+        let bits = match v.len() {
+            1 => ext_one(n, x[i])?,
+            2 => ext_two(n, x[i], *v[1].get(i)?)?,
+            3 => ext_three(n, x[i], *v[1].get(i)?, *v[2].get(i)?)?,
+            _ => return None,
+        };
+        out.push(bits);
+    }
+    Some(out)
+}
+
+fn ext_one(n: u32, bits: u32) -> Option<u32> {
+    let x = float(bits);
+    let r: f32 = match n {
+        asm::GL_SABS => return Some(if (bits as i32) < 0 { 0u32.wrapping_sub(bits) } else { bits }),
+        asm::GL_SSIGN => return Some(int_sign(bits as i32) as u32),
+        asm::GL_ROUND | asm::GL_ROUND_EVEN => x.round_ties_even(),
+        asm::GL_TRUNC => x.trunc(),
+        asm::GL_FABS => x.abs(),
+        asm::GL_FSIGN => {
+            if x > 0.0 {
+                1.0
+            } else if x < 0.0 {
+                -1.0
+            } else {
+                0.0
+            }
+        }
+        asm::GL_FLOOR => x.floor(),
+        asm::GL_CEIL => x.ceil(),
+        asm::GL_FRACT => x - x.floor(),
+        asm::GL_RADIANS => x * 0.017453292,
+        asm::GL_DEGREES => x * 57.29578,
+        asm::GL_EXP => x.exp(),
+        asm::GL_LOG => x.ln(),
+        asm::GL_EXP2 => x.exp2(),
+        asm::GL_LOG2 => x.log2(),
+        asm::GL_SQRT => x.sqrt(),
+        asm::GL_INVERSE_SQRT => 1.0 / x.sqrt(),
+        _ => return angle(n, x),
+    };
+    Some(r.to_bits())
+}
+
+fn angle(n: u32, x: f32) -> Option<u32> {
+    let r: f32 = match n {
+        asm::GL_SIN => x.sin(),
+        asm::GL_COS => x.cos(),
+        asm::GL_TAN => x.tan(),
+        asm::GL_ASIN => x.asin(),
+        asm::GL_ACOS => x.acos(),
+        asm::GL_ATAN => x.atan(),
+        asm::GL_SINH => x.sinh(),
+        asm::GL_COSH => x.cosh(),
+        asm::GL_TANH => x.tanh(),
+        GL_ASINH => x.asinh(),
+        GL_ACOSH => x.acosh(),
+        GL_ATANH => x.atanh(),
+        _ => return None,
+    };
+    Some(r.to_bits())
+}
+
+fn int_sign(x: i32) -> i32 {
+    if x > 0 {
+        1
+    } else if x < 0 {
+        -1
+    } else {
+        0
+    }
+}
+
+fn int_least(x: u32, y: u32) -> u32 {
+    if (y as i32) < (x as i32) {
+        y
+    } else {
+        x
+    }
+}
+
+fn int_most(x: u32, y: u32) -> u32 {
+    if (y as i32) > (x as i32) {
+        y
+    } else {
+        x
+    }
+}
+
+fn ext_two(n: u32, a: u32, b: u32) -> Option<u32> {
+    let x = float(a);
+    let y = float(b);
+    let r: f32 = match n {
+        asm::GL_SMIN => return Some(int_least(a, b)),
+        asm::GL_SMAX => return Some(int_most(a, b)),
+        asm::GL_UMIN => return Some(if b < a { b } else { a }),
+        asm::GL_UMAX => return Some(if b > a { b } else { a }),
+        asm::GL_NMIN | asm::GL_FMIN => least(x, y),
+        asm::GL_NMAX | asm::GL_FMAX => most(x, y),
+        asm::GL_POW => x.powf(y),
+        asm::GL_ATAN2 => x.atan2(y),
+        asm::GL_STEP => {
+            if y < x {
+                0.0
+            } else {
+                1.0
+            }
+        }
+        _ => return None,
+    };
+    Some(r.to_bits())
+}
+
+fn ext_three(n: u32, a: u32, b: u32, c: u32) -> Option<u32> {
+    let x = float(a);
+    let y = float(b);
+    let z = float(c);
+    let r: f32 = match n {
+        asm::GL_SCLAMP => return Some(int_least(int_most(a, b), c)),
+        asm::GL_UCLAMP => {
+            let low = if a < b { b } else { a };
+            return Some(if low > c { c } else { low });
+        }
+        asm::GL_NCLAMP | asm::GL_FCLAMP => clamp(x, y, z),
+        asm::GL_FMIX => x * (1.0 - z) + y * z,
+        GL_FMA => x * y + z,
+        _ => return None,
+    };
+    Some(r.to_bits())
+}
+
+/// The functions that mix components.
+fn geometry(n: u32, v: &Vec<Vec<u32>>) -> Option<Vec<u32>> {
+    let x = v.get(0)?;
+    match n {
+        asm::GL_LENGTH => Some(vec![dot(x, x)?.sqrt().to_bits()]),
+        asm::GL_DISTANCE => {
+            let d = scaled_sum(x, v.get(1)?, -1.0)?;
+            Some(vec![dot(&d, &d)?.sqrt().to_bits()])
+        }
+        asm::GL_NORMALIZE => {
+            let len = dot(x, x)?.sqrt();
+            let mut out = Vec::new();
+            for bits in x {
+                out.push((float(*bits) / len).to_bits());
+            }
+            Some(out)
+        }
+        asm::GL_CROSS => {
+            let y = v.get(1)?;
+            let mut out = Vec::new();
+            for i in 0..3usize {
+                let j = (i + 1) % 3;
+                let k = (i + 2) % 3;
+                let a = float(*x.get(j)?) * float(*y.get(k)?);
+                out.push((a - float(*x.get(k)?) * float(*y.get(j)?)).to_bits());
+            }
+            Some(out)
+        }
+        asm::GL_REFLECT => {
+            let y = v.get(1)?;
+            scaled_sum(x, y, -2.0 * dot(y, x)?)
+        }
+        GL_FACE_FORWARD => {
+            if dot(v.get(2)?, v.get(1)?)? < 0.0 {
+                return Some(x.clone());
+            }
+            unary(Op1::Neg, Scalar::Float, x)
+        }
+        _ => None,
+    }
+}
+
+/// x + k * y
+fn scaled_sum(x: &Vec<u32>, y: &Vec<u32>, k: f32) -> Option<Vec<u32>> {
+    let mut out = Vec::new();
+    for i in 0..x.len() {
+        out.push((float(x[i]) + k * float(*y.get(i)?)).to_bits());
+    }
+    Some(out)
+}

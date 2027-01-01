@@ -4,17 +4,19 @@
 //!
 //! Known gaps against `spirv-val` (accepted here, refused there):
 //! - nesting of structured constructs beyond: merge before branch, unique merge block, header
-//!   dominance, one back edge per loop from the continue construct (stray jumps between constructs,
-//!   continue post-dominance);
+//!   dominance, one back edge per loop from the continue construct, order of switch fall-through
+//!   (stray jumps between constructs, continue post-dominance, fall-through into or out of a default
+//!   that also has a literal);
 //! - most Vulkan BuiltIn rules (only stage, direction and type are checked), duplicate built-ins;
 //! - debug instruction details (OpSource, OpLine operands);
 //! - decorations on the wrong kind of target other than Block, Flat, NoPerspective, BuiltIn;
 //! - block layout against 16 byte rules of nested aggregates (only scalar and vector members occur).
 //! Stricter than `spirv-val` (refused here, accepted there):
 //! - unknown opcodes, capabilities, decorations, storage classes, built-ins (for example
-//!   OpTerminateInvocation, matrices, arrays in blocks, OpDecorate on extensions);
+//!   OpTerminateInvocation, specialisation constants, doubles, arrays or matrices in blocks, images inside
+//!   arrays or structs, OpImageSampleProj*, `ConstOffset` aside no offsets, bitcast to the same type);
 //! - non-UTF-8 strings, entry names other than "main", a second entry point;
-//! - constant vector indices out of range in access chains;
+//! - constant vector or matrix indices out of range in access chains; a switch case literal twice;
 //! - a merge block not dominated by its header, even where only the structural edge saves it;
 //! - loop and selection control other than none or one of the two hints;
 //! - recursion in functions the entry never reaches; memory models other than Logical GLSL450.
@@ -127,6 +129,7 @@ fn shape(op: u32) -> Option<(u8, &'static str)> {
         23 => Some((1, "il")),
         25 => Some((1, "illllllL")),
         27 => Some((1, "i")),
+        24 => Some((1, "il")),
         28 => Some((1, "ii")),
         30 => Some((1, "I")),
         32 => Some((1, "li")),
@@ -149,6 +152,12 @@ fn shape_code(op: u32) -> Option<(u8, &'static str)> {
         62 => Some((0, "iiL")),
         65 | 66 => Some((2, "iI")),
         79 => Some((2, "iiL")),
+        84 => Some((2, "i")),
+        143..=147 => Some((2, "ii")),
+        201 => Some((2, "iiii")),
+        202 | 203 => Some((2, "iii")),
+        204 | 205 => Some((2, "i")),
+        210..=215 => Some((2, "i")),
         81 => Some((2, "iL")),
         82 => Some((2, "iiL")),
         77 => Some((2, "ii")),
@@ -330,7 +339,7 @@ fn layout(m: &Mod) -> Result<(), String> {
         match x.op {
             3 => need(x.lits[0] <= 5, "unknown source language")?,
             17 => {
-                need(x.lits[0] == 1 || x.lits[0] == 50, "unknown capability")?;
+                need(x.lits[0] == 1 || x.lits[0] == 50 || x.lits[0] == 51, "unknown capability")?;
                 shader = shader || x.lits[0] == 1;
             }
             10 => return err("extensions not expected"),
@@ -612,8 +621,8 @@ fn pointer(m: &Mod, id: u32) -> Result<(u32, u32), String> {
 fn member(m: &Mod, t: u32, k: u32) -> Result<u32, String> {
     let x = type_of(m, t)?;
     match x.op {
-        23 => {
-            need(k < x.lits[0], "index past the vector")?;
+        23 | 24 => {
+            need(k < x.lits[0], "index past the vector or matrix")?;
             Ok(x.ids[0])
         }
         28 => {
@@ -638,12 +647,15 @@ fn typed(m: &Mod, i: usize) -> Result<(), String> {
         54 | 55 | 57 | 254 | 253 => calls(m, i),
         59 => variable(m, x),
         61 | 62 | 65 | 66 => memory(m, x),
-        77..=83 => composite(m, x),
+        77..=84 => composite(m, x),
         86..=104 => image(m, x),
         12 => extended(m, x),
-        109..=157 => arithmetic(m, x),
+        109..=142 | 148..=157 => arithmetic(m, x),
+        143..=147 => matrix(m, x),
         164..=200 => logic(m, x),
-        207..=209 => {
+        201..=205 => bits(m, x),
+        207..=215 => {
+            need(x.op < 210 || capability(m, 51), "needs DerivativeControl")?;
             let (class, _, _) = numeric(m, x.ty)?;
             need(class == 4 && value(m, x.ids[0])? == x.ty, "derivative needs float of the result type")
         }
@@ -661,22 +673,30 @@ fn types(m: &Mod, i: usize) -> Result<(), String> {
             let (class, n, _) = numeric(m, x.ids[0])?;
             need(class != 0 && n == 1 && x.lits[0] >= 2 && x.lits[0] <= 4, "bad vector type")?;
         }
+        24 => {
+            let (class, n, _) = numeric(m, x.ids[0])?;
+            need(class == 4 && n > 1 && x.lits[0] >= 2 && x.lits[0] <= 4, "bad matrix type")?;
+        }
         25 => {
             need(numeric(m, x.ids[0])?.0 == 4, "image sampled type")?;
-            need(x.lits.len() == 6 && x.lits[0] == 1 && x.lits[1] <= 2 && x.lits[2] == 0 && x.lits[3] == 0 && x.lits[4] == 1, "only sampled 2D images")?;
+            need(x.lits.len() == 6 && x.lits[0] == 1 && x.lits[1] <= 2 && x.lits[2] == 0 && x.lits[3] == 0 && x.lits[4] == 1 && x.lits[5] == 0, "only sampled 2D images")?;
         }
         27 => need(type_of(m, x.ids[0])?.op == 25, "sampled image of a non-image")?,
         28 => {
-            data_type(m, x.ids[0])?;
-            need(const_int(m, x.ids[1])? > 0, "array length")?;
+            element_type(m, x.ids[0])?;
+            let (class, _, _) = numeric(m, value(m, x.ids[1])?)?;
+            let n = const_int(m, x.ids[1])?;
+            need(n > 0 && (class == 3 || n < 0x8000_0000), "array length")?;
         }
-        30 | 33 => {
+        30 => {
             for k in 0..x.ids.len() {
-                if x.op == 33 && k == 0 {
-                    type_of(m, x.ids[0])?;
-                } else {
-                    data_type(m, x.ids[k])?;
-                }
+                element_type(m, x.ids[k])?;
+            }
+        }
+        33 => {
+            type_of(m, x.ids[0])?;
+            for k in 1..x.ids.len() {
+                data_type(m, x.ids[k])?;
             }
         }
         32 => {
@@ -696,7 +716,14 @@ fn types(m: &Mod, i: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// A type that a variable or member may have.
+/// A type of an element or member: data without pointers and images.
+fn element_type(m: &Mod, t: u32) -> Result<(), String> {
+    data_type(m, t)?;
+    let op = type_of(m, t)?.op;
+    need(op != 32 && op != 25 && op != 27, "pointer or image inside an aggregate")
+}
+
+/// A type that a variable or parameter may have.
 fn data_type(m: &Mod, t: u32) -> Result<(), String> {
     let op = type_of(m, t)?.op;
     need(op != 19 && op != 33, "void or function type not allowed here")
@@ -713,7 +740,7 @@ fn constants(m: &Mod, x: &Inst) -> Result<(), String> {
                 need((op >= 41 && op <= 46) || op == 1, "constituent is not a constant")?;
             }
             let count = match t.op {
-                23 => t.lits[0],
+                23 | 24 => t.lits[0],
                 28 => const_int(m, t.ids[1])?,
                 30 => t.ids.len() as u32,
                 _ => return err("constant composite of a non-composite"),
@@ -724,6 +751,7 @@ fn constants(m: &Mod, x: &Inst) -> Result<(), String> {
             }
             Ok(())
         }
+        46 => need((t.op >= 20 && t.op <= 24) || t.op == 28 || t.op == 30, "type has no null value"),
         _ => data_type(m, x.ty),
     }
 }
@@ -755,6 +783,7 @@ fn calls(m: &Mod, i: usize) -> Result<(), String> {
             need(t.ids.len() == x.ids.len(), "argument count")?;
             for k in 1..x.ids.len() {
                 need(value(m, x.ids[k])? == t.ids[k], "argument type")?;
+                pointer_argument(m, x.ids[k], t.ids[k])?;
             }
             Ok(())
         }
@@ -775,6 +804,18 @@ fn calls(m: &Mod, i: usize) -> Result<(), String> {
     }
 }
 
+/// Without variable pointers, a pointer that is passed on is a whole variable or parameter.
+fn pointer_argument(m: &Mod, arg: u32, ty: u32) -> Result<(), String> {
+    let t = type_of(m, ty)?;
+    if t.op != 32 {
+        return Ok(());
+    }
+    let sc = t.lits[0];
+    need(sc == 0 || sc == 6 || sc == 7, "pointer argument of this storage class")?;
+    let op = def(m, arg)?.op;
+    need(op == 59 || op == 55, "pointer argument is not a variable or parameter")
+}
+
 fn variable(m: &Mod, x: &Inst) -> Result<(), String> {
     let t = type_of(m, x.ty)?;
     let sc = x.lits[0];
@@ -787,6 +828,7 @@ fn variable(m: &Mod, x: &Inst) -> Result<(), String> {
         need(value(m, init)? == t.ids[0], "initializer type")?;
     }
     let pointee = type_of(m, t.ids[0])?;
+    need(pointee.op != 32, "variable of pointers")?;
     match sc {
         0 => need(pointee.op == 27, "UniformConstant must be a sampled image"),
         2 | 9 => {
@@ -864,6 +906,10 @@ fn composite(m: &Mod, x: &Inst) -> Result<(), String> {
             }
         }
         79 => shuffle(m, x),
+        84 => {
+            let (c, r, f) = matrix_shape(m, value(m, x.ids[0])?)?;
+            need(matrix_shape(m, x.ty)? == (r, c, f), "transpose types")
+        }
         80 => construct(m, x),
         81 => {
             need(!x.lits.is_empty(), "no index")?;
@@ -911,6 +957,7 @@ fn construct(m: &Mod, x: &Inst) -> Result<(), String> {
         return need(x.ids.len() >= 2 && width == t.lits[0], "constituent count");
     }
     let count = match t.op {
+        24 => t.lits[0],
         28 => const_int(m, t.ids[1])?,
         30 => t.ids.len() as u32,
         _ => return err("construct of a non-composite"),
@@ -918,6 +965,73 @@ fn construct(m: &Mod, x: &Inst) -> Result<(), String> {
     need(x.ids.len() == count as usize, "constituent count")?;
     for k in 0..x.ids.len() {
         need(value(m, x.ids[k])? == member(m, x.ty, k as u32)?, "constituent type")?;
+    }
+    Ok(())
+}
+
+/// (columns, rows, component type) of a matrix type.
+fn matrix_shape(m: &Mod, t: u32) -> Result<(u32, u32, u32), String> {
+    let x = type_of(m, t)?;
+    need(x.op == 24, "not a matrix")?;
+    let (_, rows, f) = numeric(m, x.ids[0])?;
+    Ok((x.lits[0], rows, f))
+}
+
+/// (length, component type) of a float vector type.
+fn float_vector(m: &Mod, t: u32) -> Result<(u32, u32), String> {
+    let (class, n, f) = numeric(m, t)?;
+    need(class == 4 && n > 1, "not a float vector")?;
+    Ok((n, f))
+}
+
+fn matrix(m: &Mod, x: &Inst) -> Result<(), String> {
+    let a = value(m, x.ids[0])?;
+    let b = value(m, x.ids[1])?;
+    match x.op {
+        143 => {
+            let (_, _, f) = matrix_shape(m, x.ty)?;
+            need(a == x.ty && b == f, "matrix times scalar types")
+        }
+        144 => {
+            let (n, f) = float_vector(m, a)?;
+            let (c, r, g) = matrix_shape(m, b)?;
+            need(n == r && f == g && float_vector(m, x.ty)? == (c, f), "vector times matrix types")
+        }
+        145 => {
+            let (c, r, f) = matrix_shape(m, a)?;
+            need(float_vector(m, b)? == (c, f) && float_vector(m, x.ty)? == (r, f), "matrix times vector types")
+        }
+        146 => {
+            let (ac, ar, f) = matrix_shape(m, a)?;
+            let (bc, br, g) = matrix_shape(m, b)?;
+            need(ac == br && f == g && matrix_shape(m, x.ty)? == (bc, ar, f), "matrix times matrix types")
+        }
+        _ => {
+            let (n, f) = float_vector(m, a)?;
+            let (k, g) = float_vector(m, b)?;
+            need(f == g && matrix_shape(m, x.ty)? == (k, n, f), "outer product types")
+        }
+    }
+}
+
+/// BitFieldInsert, BitFieldSExtract, BitFieldUExtract, BitReverse, BitCount.
+fn bits(m: &Mod, x: &Inst) -> Result<(), String> {
+    let (rc, rn, _) = numeric(m, x.ty)?;
+    let base = value(m, x.ids[0])?;
+    let (ac, an, _) = numeric(m, base)?;
+    need(is_int(rc) && is_int(ac) && an == rn, "bit instruction types")?;
+    if x.op == 205 {
+        return Ok(());
+    }
+    need(base == x.ty, "base must have the result type")?;
+    let mut first = 1;
+    if x.op == 201 {
+        need(value(m, x.ids[1])? == x.ty, "insert must have the result type")?;
+        first = 2;
+    }
+    for k in first..x.ids.len() {
+        let (c, n, _) = numeric(m, value(m, x.ids[k])?)?;
+        need(is_int(c) && n == 1, "offset and count must be int scalars")?;
     }
     Ok(())
 }
@@ -955,27 +1069,55 @@ fn image(m: &Mod, x: &Inst) -> Result<(), String> {
     }
 }
 
+/// Implicit lod samples take Bias, explicit ones Lod or Grad, fetches Lod; all of them ConstOffset.
 fn image_operands(m: &Mod, x: &Inst) -> Result<(), String> {
     let mask = match x.lits.first() {
         Some(&v) => v,
         None => 0,
     };
     let allowed = match x.op {
-        87 => 1,
-        _ => 2,
+        87 => 1 | 8,
+        88 => 2 | 4 | 8,
+        _ => 2 | 8,
     };
-    need(mask == 0 || mask == allowed, "image operands")?;
-    need(x.ids.len() == 2 + if mask == 0 { 0 } else { 1 }, "image operand count")?;
-    need(x.op != 88 || mask == 2, "explicit lod sample without Lod")?;
-    if mask != 0 {
-        let (class, n, _) = numeric(m, value(m, x.ids[2])?)?;
-        need(n == 1 && if x.op == 95 { is_int(class) } else { class == 4 }, "lod or bias type")?;
+    need(mask & !allowed == 0, "image operands")?;
+    need(x.op != 88 || mask & 6 == 2 || mask & 6 == 4, "explicit lod sample needs Lod or Grad")?;
+    let mut at = 2usize;
+    for bit in 0..4u32 {
+        if mask & (1 << bit) == 0 {
+            continue;
+        }
+        let count = if bit == 2 { 2 } else { 1 };
+        for _ in 0..count {
+            let id = match x.ids.get(at) {
+                Some(&v) => v,
+                None => return err("image operand count"),
+            };
+            image_operand(m, x.op, bit, id)?;
+            at += 1;
+        }
     }
-    Ok(())
+    need(at == x.ids.len(), "image operand count")
+}
+
+fn image_operand(m: &Mod, op: u32, bit: u32, id: u32) -> Result<(), String> {
+    let (class, n, _) = numeric(m, value(m, id)?)?;
+    match bit {
+        0 => need(class == 4 && n == 1, "bias type"),
+        1 => need(n == 1 && if op == 95 { is_int(class) } else { class == 4 }, "lod type"),
+        2 => need(class == 4 && n == 2, "gradient type"),
+        _ => {
+            let k = def(m, id)?.op;
+            need((k >= 41 && k <= 44) || k == 46, "offset is not a constant")?;
+            need(is_int(class) && n == 2, "offset type")
+        }
+    }
 }
 
 /// Operand count and kind of a GLSL.std.450 instruction: (count, kind).
-/// Kinds: 1 float like result, 2 int like result, 3 length, 4 distance, 5 cross, 6 refract.
+/// Kinds: 1 float like result, 2 int like result, 3 length, 4 distance, 5 cross, 6 refract, 7 determinant,
+/// 8 inverse, 9 modf, 10 modf struct, 11 frexp, 12 frexp struct, 13 ldexp, 14 pack, 15 unpack, 16 find bit.
+/// The double packing functions and the interpolation ones are not known.
 fn glsl(inst: u32) -> (usize, u32) {
     match inst {
         1..=4 | 6 | 8..=24 | 27..=32 | 69 => (1, 1),
@@ -988,6 +1130,16 @@ fn glsl(inst: u32) -> (usize, u32) {
         67 => (2, 4),
         68 => (2, 5),
         72 => (3, 6),
+        33 => (1, 7),
+        34 => (1, 8),
+        35 => (2, 9),
+        36 => (1, 10),
+        51 => (2, 11),
+        52 => (1, 12),
+        53 => (2, 13),
+        54..=58 => (1, 14),
+        60..=64 => (1, 15),
+        73..=75 => (1, 16),
         _ => (0, 0),
     }
 }
@@ -997,22 +1149,79 @@ fn extended(m: &Mod, x: &Inst) -> Result<(), String> {
     let (count, kind) = glsl(x.lits[0]);
     need(kind != 0, "unknown GLSL.std.450 instruction")?;
     need(x.ids.len() == count + 1, "operand count")?;
-    let (rc, rn, comp) = numeric(m, x.ty)?;
     let mut args: Vec<u32> = Vec::new();
     for k in 1..x.ids.len() {
         args.push(value(m, x.ids[k])?);
     }
     match kind {
+        1..=6 => extended_numeric(m, x, kind, &args),
+        7 | 8 => {
+            let (c, r, f) = matrix_shape(m, args[0])?;
+            need(c == r && x.ty == if kind == 7 { f } else { args[0] }, "square matrix types")
+        }
+        9 | 11 => {
+            let (sc, out) = pointer(m, x.ids[2])?;
+            need(sc == 3 || sc == 6 || sc == 7, "out pointer is not writable")?;
+            need(args[0] == x.ty && numeric(m, x.ty)?.0 == 4, "modf or frexp types")?;
+            if kind == 9 {
+                need(out == x.ty, "modf out type")
+            } else {
+                int_beside(m, out, x.ty)
+            }
+        }
+        10 | 12 => {
+            let s = type_of(m, x.ty)?;
+            need(s.op == 30 && s.ids.len() == 2 && s.ids[0] == args[0], "result struct")?;
+            need(numeric(m, args[0])?.0 == 4, "operand must be float")?;
+            if kind == 10 {
+                need(s.ids[1] == args[0], "result struct")
+            } else {
+                int_beside(m, s.ids[1], args[0])
+            }
+        }
+        13 => {
+            need(args[0] == x.ty && numeric(m, x.ty)?.0 == 4, "ldexp types")?;
+            int_beside(m, args[1], x.ty)
+        }
+        14 | 15 => packing(m, x, kind, args[0]),
+        _ => {
+            let (rc, rn, _) = numeric(m, x.ty)?;
+            let (c, n, _) = numeric(m, args[0])?;
+            need(is_int(rc) && is_int(c) && n == rn, "find bit types")
+        }
+    }
+}
+
+/// `t` is an int with as many components as `like`.
+fn int_beside(m: &Mod, t: u32, like: u32) -> Result<(), String> {
+    let (c, n, _) = numeric(m, t)?;
+    need(is_int(c) && n == numeric(m, like)?.1, "needs an int of the same size")
+}
+
+/// PackSnorm4x8 54, PackUnorm4x8 55 (vec4), PackSnorm2x16 56, PackUnorm2x16 57, PackHalf2x16 58 (vec2),
+/// and their inverses 60 to 62 (vec2) and 63, 64 (vec4).
+fn packing(m: &Mod, x: &Inst, kind: u32, arg: u32) -> Result<(), String> {
+    let inst = x.lits[0];
+    let size = if inst == 54 || inst == 55 || inst >= 63 { 4 } else { 2 };
+    let (word, floats) = if kind == 14 { (x.ty, arg) } else { (arg, x.ty) };
+    let (wc, wn, _) = numeric(m, word)?;
+    let (fc, fnum, _) = numeric(m, floats)?;
+    need(is_int(wc) && wn == 1 && fc == 4 && fnum == size, "packing types")
+}
+
+fn extended_numeric(m: &Mod, x: &Inst, kind: u32, args: &Vec<u32>) -> Result<(), String> {
+    let (rc, rn, comp) = numeric(m, x.ty)?;
+    match kind {
         1 | 5 => {
             need(rc == 4 && (kind == 1 || rn == 3), "result must be float")?;
-            for &a in &args {
+            for &a in args {
                 need(a == x.ty, "operand type must equal result type")?;
             }
             Ok(())
         }
         2 => {
             need(is_int(rc), "result must be int")?;
-            for &a in &args {
+            for &a in args {
                 let (c, n, _) = numeric(m, a)?;
                 need(is_int(c) && n == rn, "int operand type")?;
             }
@@ -1105,7 +1314,13 @@ fn control(m: &Mod, x: &Inst) -> Result<(), String> {
         }
         251 => {
             let (c, n, _) = numeric(m, value(m, x.ids[0])?)?;
-            need(is_int(c) && n == 1, "switch selector must be an int scalar")
+            need(is_int(c) && n == 1, "switch selector must be an int scalar")?;
+            for i in 1..x.lits.len() {
+                for j in 0..i {
+                    need(x.lits[i] != x.lits[j], "case literal twice")?;
+                }
+            }
+            Ok(())
         }
         _ => {
             need(x.ids.len() >= 2 && x.ids.len() % 2 == 0, "phi operands")?;
@@ -1266,6 +1481,10 @@ fn cfg(m: &mut Mod, f: usize) -> Result<(), String> {
         let last = blocks[b].last;
         let x = &m.insts[last];
         let merged = last > 0 && (m.insts[last - 1].op == 246 || m.insts[last - 1].op == 247);
+        if x.op == 251 && reachable(blocks, b) {
+            need(last > 0 && m.insts[last - 1].op == 247, "switch without OpSelectionMerge")?;
+            fall_through(m, f, b)?;
+        }
         if (x.op == 250 || x.op == 251) && !merged && blocks[b].succ.len() > 1 {
             let mut ok = false;
             for t in &blocks[b].succ {
@@ -1278,6 +1497,48 @@ fn cfg(m: &mut Mod, f: usize) -> Result<(), String> {
                 need(m.insts[blocks[t].last - 1].op == 246, "back edge to a block that is not a loop header")?;
             }
         }
+    }
+    Ok(())
+}
+
+/// A case construct (the blocks its target dominates) falls into at most one other one, is fallen into at
+/// most once, and stands just before the one it falls into in the target list.
+fn fall_through(m: &Mod, f: usize, b: usize) -> Result<(), String> {
+    let blocks = &m.funs[f].blocks;
+    let last = blocks[b].last;
+    let x = &m.insts[last];
+    let merge = block_of(m, m.insts[last - 1].ids[0])?;
+    let mut cases: Vec<usize> = Vec::new();
+    for k in 1..x.ids.len() {
+        let t = block_of(m, x.ids[k])?;
+        if t != merge && cases.last() != Some(&t) {
+            need(dominates(blocks, b, t), "header does not dominate a case")?;
+            cases.push(t);
+        }
+    }
+    let default = block_of(m, x.ids[1])?;
+    let mut entered: Vec<usize> = Vec::new();
+    for i in 0..cases.len() {
+        let t = cases[i];
+        let mut into = NONE;
+        for p in 0..blocks.len() {
+            if !reachable(blocks, p) || !dominates(blocks, t, p) {
+                continue;
+            }
+            for &u in &blocks[p].succ {
+                if u != t && cases.contains(&u) {
+                    need(into == NONE || into == u, "case falls into two cases")?;
+                    into = u;
+                }
+            }
+        }
+        if into == NONE || entered.contains(&into) {
+            need(into == NONE, "two cases fall into one")?;
+            continue;
+        }
+        entered.push(into);
+        let next = i + 1 < cases.len() && cases[i + 1] == into;
+        need(next || t == default || into == default, "case does not precede the one it falls into")?;
     }
     Ok(())
 }

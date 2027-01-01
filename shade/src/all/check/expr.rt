@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Expressions other than operators, constructors and calls (S5), and constant expressions (S4.3.3).
+
+use super::super::ast::{fail, Ast, Expr, ExprId, ExprKind, Pos};
+use super::super::fold;
+use super::super::ir;
+use super::super::ir::{Builtin, Kind, Scalar, Type};
+use super::super::Diag;
+use super::{call, habits, make, node, ops, place, quoted, read, scope, ty_of, types, State, What, START};
+
+pub fn get(ast: &Ast, id: ExprId) -> Result<&Expr, Diag> {
+    match ast.exprs.get(id) {
+        Some(e) => Ok(e),
+        None => fail(START, "broken syntax tree".to_string()),
+    }
+}
+
+pub fn is_list(ast: &Ast, id: ExprId) -> bool {
+    match ast.exprs.get(id) {
+        Some(e) => match &e.kind {
+            ExprKind::List(_) => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+/// Where the expression starts, but for brackets around it.
+pub fn start(ast: &Ast, id: ExprId) -> Pos {
+    let mut id = id;
+    let mut at = START;
+    while let Some(e) = ast.exprs.get(id) {
+        at = e.at;
+        id = match &e.kind {
+            ExprKind::Bin(_, a, _)
+            | ExprKind::Assign(a, _, _)
+            | ExprKind::Cond(a, _, _)
+            | ExprKind::Field(a, _)
+            | ExprKind::Index(a, _)
+            | ExprKind::Length(a)
+            | ExprKind::Comma(a, _)
+            | ExprKind::Step(a, _, false) => *a,
+            _ => return at,
+        };
+    }
+    at
+}
+
+/// Checks an expression that must give a value.
+pub fn value(ast: &Ast, st: &mut State, id: ExprId) -> Result<ir::ExprId, Diag> {
+    let v = expr(ast, st, id)?;
+    match ty_of(st, v) {
+        Type::Void => fail(start(ast, id), "this function returns nothing (`void`), so it can't be used as a value".to_string()),
+        Type::Sampler => {
+            let msg = "a sampler can't be used as a value. Read it with `texture(name, uv)`, or pass it to a function";
+            fail(start(ast, id), msg.to_string())
+        }
+        _ => Ok(v),
+    }
+}
+
+/// Checks a condition of `who`, such as "the condition of `if`".
+pub fn condition(ast: &Ast, st: &mut State, id: ExprId, who: &str) -> Result<ir::ExprId, Diag> {
+    let v = value(ast, st, id)?;
+    let ty = ty_of(st, v);
+    if ty == Type::Scalar(Scalar::Bool) {
+        return Ok(v);
+    }
+    let hint = match ty {
+        Type::Scalar(_) => ". Compare it, for example `x != 0`",
+        Type::Vector(Scalar::Bool, _) => ". Use `any(..)` or `all(..)`",
+        _ => "",
+    };
+    fail(start(ast, id), format!("{} must be a `bool`, but this is {}{}", who, quoted(st, ty), hint))
+}
+
+/// Checks any expression. Only a call can be `void`, and only the name of one can be a sampler.
+pub fn expr(ast: &Ast, st: &mut State, id: ExprId) -> Result<ir::ExprId, Diag> {
+    let e = get(ast, id)?;
+    match &e.kind {
+        ExprKind::Int(x) => Ok(node(st, Type::Scalar(Scalar::Int), Kind::Const(*x as u32))),
+        ExprKind::Uint(x) => Ok(node(st, Type::Scalar(Scalar::Uint), Kind::Const(*x))),
+        ExprKind::Float(x) => Ok(node(st, Type::Scalar(Scalar::Float), Kind::Const(x.to_bits()))),
+        ExprKind::Bool(x) => Ok(node(st, Type::Scalar(Scalar::Bool), Kind::Const(*x as u32))),
+        ExprKind::Name(name) => name_value(ast, st, e.at, name.as_str()),
+        ExprKind::Un(op, a) => {
+            let x = value(ast, st, *a)?;
+            ops::unary(st, e.at, *op, x)
+        }
+        ExprKind::Bin(op, a, b) => {
+            let x = value(ast, st, *a)?;
+            let y = value(ast, st, *b)?;
+            ops::binary(st, e.at, *op, x, y)
+        }
+        ExprKind::Cond(c, a, b) => {
+            let c = condition(ast, st, *c, "what stands before `?`")?;
+            let x = value(ast, st, *a)?;
+            let y = value(ast, st, *b)?;
+            choose(st, e.at, c, x, y)
+        }
+        ExprKind::Comma(a, b) => {
+            let x = expr(ast, st, *a)?;
+            if ty_of(st, x) == Type::Sampler {
+                return fail(start(ast, *a), "a sampler can't be used as a value".to_string());
+            }
+            let y = expr(ast, st, *b)?;
+            let ty = ty_of(st, y);
+            if ty == Type::Sampler {
+                return fail(start(ast, *b), "a sampler can't be used as a value".to_string());
+            }
+            Ok(node(st, ty, Kind::Comma(x, y)))
+        }
+        ExprKind::Assign(to, op, x) => ops::assign(ast, st, e.at, *to, *op, *x),
+        ExprKind::Step(to, up, before) => ops::step(ast, st, e.at, *to, *up, *before),
+        ExprKind::Call(name, args) => call::call(ast, st, e.at, name.as_str(), args),
+        ExprKind::Make(ty, args) => make::constructor(ast, st, e.at, ty, args),
+        ExprKind::Field(a, name) => {
+            let x = value(ast, st, *a)?;
+            place::field(st, e.at, x, name.as_str())
+        }
+        ExprKind::Index(a, i) => place::index(ast, st, *a, *i),
+        ExprKind::Length(a) => length(ast, st, e.at, *a),
+        ExprKind::List(_) => {
+            fail(e.at, "a list in `{ }` can only be the first value of a declared variable. Use a constructor here".to_string())
+        }
+    }
+}
+
+fn name_value(ast: &Ast, st: &mut State, at: Pos, name: &str) -> Result<ir::ExprId, Diag> {
+    match scope::lookup(st, name) {
+        Some(What::Var(v)) => {
+            if name == "gl_FragColor" {
+                frag_color(st, at, name)?;
+            }
+            Ok(read(st, v))
+        }
+        Some(What::Funcs(_)) => fail(at, format!("`{}` is a function. Call it with `{}(..)`", name, name)),
+        Some(What::Struct(_)) => fail(at, format!("`{}` is a type. Make a value of it with `{}(..)`", name, name)),
+        None => fail(at, habits::unknown_name(ast, st, name)),
+    }
+}
+
+/// `gl_FragColor`, or `gl_FragData[0]`: the result, if no other is declared (S7.1.5).
+pub fn frag_color(st: &mut State, at: Pos, name: &str) -> Result<ir::ExprId, Diag> {
+    if let Some(out) = &st.output {
+        return fail(at, format!("this shader declares `out vec4 {}`, so write the color to `{}` and not to `{}`", out, out, name));
+    }
+    st.uses_frag_color = true;
+    let color = st.color;
+    Ok(read(st, color))
+}
+
+fn choose(st: &mut State, at: Pos, c: ir::ExprId, x: ir::ExprId, y: ir::ExprId) -> Result<ir::ExprId, Diag> {
+    let a = ty_of(st, x);
+    let b = ty_of(st, y);
+    let ty = if types::widens(a, b) { b } else { a };
+    match (types::convert(st, x, ty), types::convert(st, y, ty)) {
+        (Some(x), Some(y)) => Ok(node(st, ty, Kind::Cond(c, x, y))),
+        _ => {
+            let msg = format!(
+                "both choices of `? :` must have one type, but these are {} and {}{}",
+                quoted(st, a),
+                quoted(st, b),
+                types::advice(st, b, a)
+            );
+            fail(at, msg)
+        }
+    }
+}
+
+/// `x.length()` (S4.1.9, S5.5, S5.6).
+fn length(ast: &Ast, st: &mut State, at: Pos, id: ExprId) -> Result<ir::ExprId, Diag> {
+    let x = value(ast, st, id)?;
+    let ty = ty_of(st, x);
+    let n = match ty {
+        Type::Array(i) if i < st.ir.types.arrays.len() => st.ir.types.arrays[i].1,
+        Type::Vector(_, n) => n,
+        Type::Matrix(c, _) => c,
+        _ => return fail(at, format!("{} has no `.length()`. Arrays, vectors and matrices have one", quoted(st, ty))),
+    };
+    let count = node(st, Type::Scalar(Scalar::Int), Kind::Const(n));
+    Ok(after(st, x, count))
+}
+
+/// `then`, once `x` has run, if that can do anything.
+pub fn after(st: &mut State, x: ir::ExprId, then: ir::ExprId) -> ir::ExprId {
+    if !has_effect(st, x) {
+        return then;
+    }
+    let ty = ty_of(st, then);
+    node(st, ty, Kind::Comma(x, then))
+}
+
+/// Can running the expression change a variable, or end the shader?
+fn has_effect(st: &State, id: ir::ExprId) -> bool {
+    let e = match st.ir.exprs.get(id) {
+        Some(e) => e,
+        None => return false,
+    };
+    match &e.kind {
+        Kind::Assign(_, _) | Kind::Modify(_, _, _, _) | Kind::Call(_, _) => true,
+        Kind::Builtin(Builtin::Modf, _) | Kind::Builtin(Builtin::Frexp, _) => true,
+        Kind::Const(_) | Kind::Zero | Kind::Var(_) => false,
+        Kind::Field(a, _) | Kind::Swizzle(a, _) | Kind::Un(_, a) => has_effect(st, *a),
+        Kind::Convert(a) | Kind::Splat(a) | Kind::Diagonal(a) | Kind::Resize(a) => has_effect(st, *a),
+        Kind::Index(a, b) | Kind::Bin(_, a, b) | Kind::Equal(a, b, _) | Kind::Logic(a, b, _) | Kind::Comma(a, b) => {
+            has_effect(st, *a) || has_effect(st, *b)
+        }
+        Kind::Cond(a, b, c) => has_effect(st, *a) || has_effect(st, *b) || has_effect(st, *c),
+        Kind::Make(all) | Kind::Builtin(_, all) => {
+            for a in all {
+                if has_effect(st, *a) {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Is it a constant expression? Its value may still be one that `fold` can't compute.
+pub fn is_constant(st: &State, id: ir::ExprId) -> bool {
+    let e = match st.ir.exprs.get(id) {
+        Some(e) => e,
+        None => return false,
+    };
+    match &e.kind {
+        Kind::Const(_) | Kind::Zero => true,
+        Kind::Var(v) => match st.info.get(*v) {
+            Some(info) => info.constant,
+            None => false,
+        },
+        Kind::Field(a, _) | Kind::Swizzle(a, _) | Kind::Un(_, a) => is_constant(st, *a),
+        Kind::Convert(a) | Kind::Splat(a) | Kind::Diagonal(a) | Kind::Resize(a) => is_constant(st, *a),
+        Kind::Index(a, b) | Kind::Bin(_, a, b) | Kind::Equal(a, b, _) | Kind::Logic(a, b, _) => {
+            is_constant(st, *a) && is_constant(st, *b)
+        }
+        Kind::Cond(a, b, c) => is_constant(st, *a) && is_constant(st, *b) && is_constant(st, *c),
+        Kind::Builtin(op, all) => match *op {
+            Builtin::Sample | Builtin::SampleOffset | Builtin::Fetch | Builtin::Size => false,
+            _ => all_constant(st, all),
+        },
+        Kind::Make(all) => all_constant(st, all),
+        Kind::Assign(_, _) | Kind::Modify(_, _, _, _) | Kind::Call(_, _) | Kind::Comma(_, _) => false,
+    }
+}
+
+fn all_constant(st: &State, all: &Vec<ir::ExprId>) -> bool {
+    for a in all {
+        if !is_constant(st, *a) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The value of a constant scalar.
+pub fn constant_bits(st: &State, id: ir::ExprId) -> Option<u32> {
+    let v = fold::fold(&st.ir, &st.consts, id)?;
+    let bits = v.get(0)?;
+    Some(*bits)
+}

@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! GLSL's keywords and reserved words, and what to write instead of those that are not supported.
+
+/// The keyword of a type that is supported.
+pub(super) fn is_type(w: &str) -> bool {
+    match w {
+        "void" | "bool" | "int" | "uint" | "float" | "sampler2D" => true,
+        "vec2" | "vec3" | "vec4" | "ivec2" | "ivec3" | "ivec4" => true,
+        "uvec2" | "uvec3" | "uvec4" | "bvec2" | "bvec3" | "bvec4" => true,
+        "mat2" | "mat3" | "mat4" | "mat2x2" | "mat2x3" | "mat2x4" => true,
+        "mat3x2" | "mat3x3" | "mat3x4" | "mat4x2" | "mat4x3" | "mat4x4" => true,
+        _ => false,
+    }
+}
+
+/// A keyword that is supported and is no type.
+fn is_keyword(w: &str) -> bool {
+    match w {
+        "const" | "uniform" | "varying" | "in" | "out" | "inout" | "layout" | "struct" => true,
+        "lowp" | "mediump" | "highp" | "precision" | "invariant" | "precise" => true,
+        "flat" | "smooth" | "noperspective" | "centroid" => true,
+        "if" | "else" | "for" | "while" | "do" | "switch" | "case" | "default" => true,
+        "break" | "continue" | "return" | "discard" | "true" | "false" => true,
+        _ => false,
+    }
+}
+
+/// May `w` not be used as a name.
+pub(super) fn is_reserved(w: &str) -> bool {
+    is_type(w) || is_keyword(w) || refusal(w).is_some()
+}
+
+pub(super) fn reserved(w: &str) -> String {
+    format!("`{}` is a reserved word in GLSL; pick another name", w)
+}
+
+/// Is `w` a sampler or image type of GLSL.
+fn is_image_type(w: &str) -> bool {
+    let rest = after(w, "sampler") || after(w, "isampler") || after(w, "usampler");
+    rest || after(w, "image") || after(w, "iimage") || after(w, "uimage")
+}
+
+/// Is `w` the prefix followed by the shape of a sampler.
+fn after(w: &str, prefix: &str) -> bool {
+    if !w.starts_with(prefix) {
+        return false;
+    }
+    let shape = match w.get(prefix.len()..w.len()) {
+        Some(s) => s,
+        Option::None => return false,
+    };
+    match shape {
+        "1D" | "2D" | "3D" | "Cube" | "Buffer" | "2DRect" | "1DArray" | "2DArray" | "CubeArray" => true,
+        "2DMS" | "2DMSArray" | "1DShadow" | "2DShadow" | "CubeShadow" | "2DRectShadow" => true,
+        "1DArrayShadow" | "2DArrayShadow" | "CubeArrayShadow" | "3DRect" => true,
+        _ => false,
+    }
+}
+
+/// The message for a word of GLSL that is not supported, saying what to write instead.
+pub(super) fn refusal(w: &str) -> Option<String> {
+    if w != "sampler2D" && is_image_type(w) {
+        return Some(format!("`{}` is not supported; the only texture type is `sampler2D`", w));
+    }
+    let instead = match w {
+        "double" => "use `float`",
+        "dvec2" => "use `vec2`",
+        "dvec3" => "use `vec3`",
+        "dvec4" => "use `vec4`",
+        "dmat2" | "dmat3" | "dmat4" | "dmat2x2" | "dmat2x3" | "dmat2x4" => "use `mat2`, `mat3` or `mat4`",
+        "dmat3x2" | "dmat3x3" | "dmat3x4" | "dmat4x2" | "dmat4x3" | "dmat4x4" => "use `mat2`, `mat3` or `mat4`",
+        "attribute" => "this is a fragment shader; use `uniform`, or `in vec2` for the texture position",
+        "buffer" => "declare each value as its own `uniform`",
+        "shared" => "compute shaders are not supported; remove it",
+        "coherent" | "volatile" | "restrict" | "readonly" | "writeonly" => "images and buffers are not supported; remove it",
+        "atomic_uint" => "atomic counters are not supported",
+        "patch" => "geometry shaders are not supported; remove it",
+        "sample" => return Some(reserved(w)),
+        "subroutine" => "call the function directly",
+        _ => return other_refusal(w),
+    };
+    Some(format!("`{}` is not supported: {}", w, instead))
+}
+
+/// Words that GLSL keeps for later, with a hint where one is likely meant.
+fn other_refusal(w: &str) -> Option<String> {
+    let instead = match w {
+        "static" => "remove `static`; a global keeps its value within one pixel",
+        "inline" | "noinline" => "remove it",
+        "extern" | "external" => "use `uniform`",
+        "unsigned" => "write `uint`",
+        "long" | "short" => "write `int`",
+        "half" | "fixed" => "write `float`",
+        "hvec2" | "fvec2" => "write `vec2`",
+        "hvec3" | "fvec3" => "write `vec3`",
+        "hvec4" | "fvec4" => "write `vec4`",
+        "class" | "union" | "typedef" => "use `struct`",
+        "enum" => "use `const int` values",
+        "asm" | "cast" | "common" | "partition" | "active" | "resource" | "goto" | "public" => return Some(reserved(w)),
+        "template" | "this" | "interface" | "superp" | "input" | "output" | "filter" => return Some(reserved(w)),
+        "sizeof" | "namespace" | "using" => return Some(reserved(w)),
+        _ => return Option::None,
+    };
+    Some(format!("`{}` is a reserved word in GLSL: {}", w, instead))
+}

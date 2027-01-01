@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Operators and assignments (S5.8, S5.9).
+
+use super::super::ast::{fail, Ast, BinOp, ExprId, Pos, UnOp};
+use super::super::fold;
+use super::super::ir;
+use super::super::ir::{Kind, Op1, Op2, Scalar, Type};
+use super::super::Diag;
+use super::{expr, node, place, quoted, read, temporary, ty_of, types, State};
+
+fn op_text(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::Mod => "%",
+        BinOp::Shl => "<<",
+        BinOp::Shr => ">>",
+        BinOp::BitAnd => "&",
+        BinOp::BitOr => "|",
+        BinOp::BitXor => "^",
+        BinOp::Eq => "==",
+        BinOp::Ne => "!=",
+        BinOp::Lt => "<",
+        BinOp::Le => "<=",
+        BinOp::Gt => ">",
+        BinOp::Ge => ">=",
+        BinOp::And => "&&",
+        BinOp::Or => "||",
+        BinOp::Xor => "^^",
+    }
+}
+
+fn op2(op: BinOp) -> Op2 {
+    match op {
+        BinOp::Add => Op2::Add,
+        BinOp::Sub => Op2::Sub,
+        BinOp::Mul => Op2::Mul,
+        BinOp::Div => Op2::Div,
+        BinOp::Mod => Op2::Mod,
+        BinOp::Shl => Op2::Shl,
+        BinOp::Shr => Op2::Shr,
+        BinOp::BitAnd => Op2::BitAnd,
+        BinOp::BitOr => Op2::BitOr,
+        BinOp::BitXor => Op2::BitXor,
+        BinOp::Lt => Op2::Lt,
+        BinOp::Le => Op2::Le,
+        BinOp::Gt => Op2::Gt,
+        BinOp::Ge => Op2::Ge,
+        _ => Op2::Xor,
+    }
+}
+
+const BOOL: Type = Type::Scalar(Scalar::Bool);
+
+fn is_whole(ty: Type) -> bool {
+    match fold::scalar(ty) {
+        Some(Scalar::Int) | Some(Scalar::Uint) => true,
+        _ => false,
+    }
+}
+
+fn is_number(ty: Type) -> bool {
+    match fold::scalar(ty) {
+        Some(Scalar::Bool) | None => false,
+        Some(_) => true,
+    }
+}
+
+pub fn unary(st: &mut State, at: Pos, op: UnOp, x: ir::ExprId) -> Result<ir::ExprId, Diag> {
+    let ty = ty_of(st, x);
+    let (sign, ok, hint) = match op {
+        UnOp::Neg => ("-", is_number(ty), ""),
+        UnOp::Plus => ("+", is_number(ty), ""),
+        UnOp::BitNot => ("~", is_whole(ty), ". It flips the bits of whole numbers"),
+        UnOp::Not => {
+            let hint = match ty {
+                Type::Vector(Scalar::Bool, _) => ". Use `not(..)`",
+                Type::Scalar(_) => ". Compare it, for example `x == 0`",
+                _ => "",
+            };
+            ("!", ty == BOOL, hint)
+        }
+    };
+    if !ok {
+        return fail(at, format!("`{}` can't be used on {}{}", sign, quoted(st, ty), hint));
+    }
+    let op1 = match op {
+        UnOp::Plus => return Ok(x),
+        UnOp::Neg => Op1::Neg,
+        UnOp::Not => Op1::Not,
+        UnOp::BitNot => Op1::BitNot,
+    };
+    if op == UnOp::Neg {
+        if let Kind::Const(bits) = &st.ir.exprs[x].kind {
+            let bits = if ty == Type::Scalar(Scalar::Float) { *bits ^ 0x8000_0000 } else { 0u32.wrapping_sub(*bits) };
+            return Ok(node(st, ty, Kind::Const(bits)));
+        }
+    }
+    Ok(node(st, ty, Kind::Un(op1, x)))
+}
+
+pub fn binary(st: &mut State, at: Pos, op: BinOp, a: ir::ExprId, b: ir::ExprId) -> Result<ir::ExprId, Diag> {
+    let done = match op {
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => arithmetic(st, op, a, b),
+        BinOp::Mod | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => whole(st, op, a, b),
+        BinOp::Shl | BinOp::Shr => shift(st, op, a, b),
+        BinOp::Eq | BinOp::Ne => equality(st, op, a, b),
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => order(st, op, a, b),
+        BinOp::And | BinOp::Or | BinOp::Xor => logic(st, op, a, b),
+    };
+    match done {
+        Some(v) => Ok(v),
+        None => {
+            let x = ty_of(st, a);
+            let y = ty_of(st, b);
+            let hint = hint(st, op, x, y);
+            fail(at, format!("`{}` can't be used on {} and {}{}", op_text(op), quoted(st, x), quoted(st, y), hint))
+        }
+    }
+}
+
+/// What to write in place of an operation that doesn't exist. Starts with ". ", or is empty.
+fn hint(st: &State, op: BinOp, x: Type, y: Type) -> String {
+    let sx = fold::scalar(x);
+    let sy = fold::scalar(y);
+    let both_bool = sx == Some(Scalar::Bool) && sy == Some(Scalar::Bool);
+    let some_float = sx == Some(Scalar::Float) || sy == Some(Scalar::Float);
+    let some_bool = sx == Some(Scalar::Bool) || sy == Some(Scalar::Bool);
+    let text = match op {
+        BinOp::Mod if some_float => "Use `mod(x, y)`, or whole numbers",
+        BinOp::BitAnd if both_bool => "Use `&&`",
+        BinOp::BitOr if both_bool => "Use `||`",
+        BinOp::BitXor if both_bool => "Use `^^`",
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => match (x, y) {
+            (Type::Vector(_, _), _) | (_, Type::Vector(_, _)) => {
+                "Compare single components, or use `lessThan(a, b)` and `greaterThan(a, b)`"
+            }
+            _ => "It compares two numbers",
+        },
+        BinOp::And | BinOp::Or | BinOp::Xor => {
+            if both_bool {
+                "Use `any(..)` or `all(..)` to turn a `bvec` into one `bool`"
+            } else {
+                "It takes two `bool`s. Compare numbers first, for example `x != 0`"
+            }
+        }
+        BinOp::Shl | BinOp::Shr | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor if some_float => {
+            "It takes whole numbers (`int` or `uint`)"
+        }
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div if some_bool => "Turn a `bool` into a number with `float(..)`",
+        BinOp::Shl | BinOp::Shr | BinOp::Mod => "",
+        _ => return size_hint(st, x, y),
+    };
+    if text.is_empty() {
+        return String::new();
+    }
+    format!(". {}", text)
+}
+
+fn size_hint(st: &State, x: Type, y: Type) -> String {
+    match (x, y) {
+        (Type::Vector(_, n), Type::Vector(_, m)) if n != m => {
+            let (big, small) = if n > m { (x, y) } else { (y, x) };
+            let low = if n > m { m } else { n };
+            let picks = if low == 2 { ".xy" } else { ".xyz" };
+            let msg = "The sizes must match";
+            format!(". {}: use `{}` of the {}, or add components to the {}", msg, picks, quoted(st, big), quoted(st, small))
+        }
+        (Type::Matrix(c, _), Type::Vector(_, _)) => format!(". This matrix has {} columns, so it takes a `vec{}`", c, c),
+        (Type::Vector(_, _), Type::Matrix(_, r)) => format!(". This matrix has {} rows, so it takes a `vec{}`", r, r),
+        _ => String::new(),
+    }
+}
+
+/// The type that both scalars are converted to.
+fn common(a: Scalar, b: Scalar) -> Scalar {
+    if a == b {
+        a
+    } else if a == Scalar::Float || b == Scalar::Float {
+        Scalar::Float
+    } else {
+        Scalar::Uint
+    }
+}
+
+/// Gives both operands one scalar type.
+fn unify(st: &mut State, a: ir::ExprId, b: ir::ExprId) -> Option<(ir::ExprId, ir::ExprId)> {
+    let s = common(fold::scalar(ty_of(st, a))?, fold::scalar(ty_of(st, b))?);
+    Some((types::cast(st, a, s), types::cast(st, b, s)))
+}
+
+/// An operation on each component, where a scalar goes with every one of a vector's or a matrix's.
+fn each(st: &mut State, op: Op2, a: ir::ExprId, b: ir::ExprId) -> Option<ir::ExprId> {
+    let x = ty_of(st, a);
+    let y = ty_of(st, b);
+    if x == y {
+        return Some(node(st, x, Kind::Bin(op, a, b)));
+    }
+    match (x, y) {
+        (Type::Scalar(_), _) => {
+            let wide = node(st, y, Kind::Splat(a));
+            Some(node(st, y, Kind::Bin(op, wide, b)))
+        }
+        (_, Type::Scalar(_)) => {
+            let wide = node(st, x, Kind::Splat(b));
+            Some(node(st, x, Kind::Bin(op, a, wide)))
+        }
+        _ => None,
+    }
+}
+
+fn arithmetic(st: &mut State, op: BinOp, a: ir::ExprId, b: ir::ExprId) -> Option<ir::ExprId> {
+    if !is_number(ty_of(st, a)) || !is_number(ty_of(st, b)) {
+        return None;
+    }
+    let (a, b) = unify(st, a, b)?;
+    if op == BinOp::Mul {
+        let product = match (ty_of(st, a), ty_of(st, b)) {
+            (Type::Matrix(_, _), Type::Scalar(_)) => (Op2::MatScale, ty_of(st, a)),
+            (Type::Matrix(c, r), Type::Vector(s, n)) if c == n => (Op2::MatVec, Type::Vector(s, r)),
+            (Type::Vector(s, n), Type::Matrix(c, r)) if r == n => (Op2::VecMat, Type::Vector(s, c)),
+            (Type::Matrix(c, r), Type::Matrix(c2, r2)) if c == r2 => (Op2::MatMat, Type::Matrix(c2, r)),
+            (Type::Matrix(_, _), Type::Matrix(_, _)) => return None,
+            _ => return each(st, Op2::Mul, a, b),
+        };
+        return Some(node(st, product.1, Kind::Bin(product.0, a, b)));
+    }
+    each(st, op2(op), a, b)
+}
+
+fn whole(st: &mut State, op: BinOp, a: ir::ExprId, b: ir::ExprId) -> Option<ir::ExprId> {
+    if !is_whole(ty_of(st, a)) || !is_whole(ty_of(st, b)) {
+        return None;
+    }
+    let (a, b) = unify(st, a, b)?;
+    each(st, op2(op), a, b)
+}
+
+/// The operands keep their signedness, and a scalar can't be shifted by a vector.
+fn shift(st: &mut State, op: BinOp, a: ir::ExprId, b: ir::ExprId) -> Option<ir::ExprId> {
+    let x = ty_of(st, a);
+    let y = ty_of(st, b);
+    if !is_whole(x) || !is_whole(y) {
+        return None;
+    }
+    let by = match (x, y) {
+        (Type::Scalar(_), Type::Scalar(_)) => b,
+        (Type::Vector(_, n), Type::Scalar(s)) => node(st, Type::Vector(s, n), Kind::Splat(b)),
+        (Type::Vector(_, n), Type::Vector(_, m)) if n == m => b,
+        _ => return None,
+    };
+    Some(node(st, x, Kind::Bin(op2(op), a, by)))
+}
+
+fn equality(st: &mut State, op: BinOp, a: ir::ExprId, b: ir::ExprId) -> Option<ir::ExprId> {
+    let x = ty_of(st, a);
+    let y = ty_of(st, b);
+    let ty = if types::widens(x, y) { y } else { x };
+    let a = types::convert(st, a, ty)?;
+    let b = types::convert(st, b, ty)?;
+    Some(node(st, BOOL, Kind::Equal(a, b, op == BinOp::Ne)))
+}
+
+fn order(st: &mut State, op: BinOp, a: ir::ExprId, b: ir::ExprId) -> Option<ir::ExprId> {
+    match (ty_of(st, a), ty_of(st, b)) {
+        (Type::Scalar(x), Type::Scalar(y)) if x != Scalar::Bool && y != Scalar::Bool => {
+            let (a, b) = unify(st, a, b)?;
+            Some(node(st, BOOL, Kind::Bin(op2(op), a, b)))
+        }
+        _ => None,
+    }
+}
+
+fn logic(st: &mut State, op: BinOp, a: ir::ExprId, b: ir::ExprId) -> Option<ir::ExprId> {
+    if ty_of(st, a) != BOOL || ty_of(st, b) != BOOL {
+        return None;
+    }
+    let kind = if op == BinOp::Xor { Kind::Bin(Op2::Xor, a, b) } else { Kind::Logic(a, b, op == BinOp::Or) };
+    Some(node(st, BOOL, kind))
+}
+
+/// `to = x` and `to op= x`
+pub fn assign(ast: &Ast, st: &mut State, at: Pos, to: ExprId, op: Option<BinOp>, x: ExprId) -> Result<ir::ExprId, Diag> {
+    let target = expr::value(ast, st, to)?;
+    place::writable(ast, st, to, target)?;
+    let ty = ty_of(st, target);
+    let v = expr::value(ast, st, x)?;
+    let op = match op {
+        None => {
+            let v = store(st, at, v, ty)?;
+            return Ok(node(st, ty, Kind::Assign(target, v)));
+        }
+        Some(op) => op,
+    };
+    let old = temporary(st, ty);
+    let before = read(st, old);
+    let new = binary(st, at, op, before, v)?;
+    let new = store(st, at, new, ty)?;
+    Ok(node(st, ty, Kind::Modify(target, old, new, false)))
+}
+
+/// Converts what an assignment stores.
+fn store(st: &mut State, at: Pos, v: ir::ExprId, ty: Type) -> Result<ir::ExprId, Diag> {
+    match types::convert(st, v, ty) {
+        Some(v) => Ok(v),
+        None => {
+            let from = ty_of(st, v);
+            let hint = types::advice(st, from, ty);
+            fail(at, format!("{} can't be stored in {}{}", quoted(st, from), quoted(st, ty), hint))
+        }
+    }
+}
+
+/// `++` and `--`
+pub fn step(ast: &Ast, st: &mut State, at: Pos, to: ExprId, up: bool, before: bool) -> Result<ir::ExprId, Diag> {
+    let target = expr::value(ast, st, to)?;
+    let ty = ty_of(st, target);
+    if !is_number(ty) {
+        let sign = if up { "++" } else { "--" };
+        return fail(at, format!("`{}` can't be used on {}", sign, quoted(st, ty)));
+    }
+    place::writable(ast, st, to, target)?;
+    let old = temporary(st, ty);
+    let was = read(st, old);
+    let one = node(st, Type::Scalar(Scalar::Int), Kind::Const(1));
+    let op = if up { BinOp::Add } else { BinOp::Sub };
+    let new = binary(st, at, op, was, one)?;
+    Ok(node(st, ty, Kind::Modify(target, old, new, !before)))
+}

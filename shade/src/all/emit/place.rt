@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Places: what can be read or written in part.
+
+use super::super::asm::*;
+use super::super::ir::{ExprId, Kind, Scalar, Type, VarKind};
+use super::super::Diag;
+use super::{broken, State};
+
+/// The part of `base` that `path` leads to, of type `ty`. If there are `comps`, it is those of a vector, and `ty` is
+/// the type of the whole vector.
+#[derive(Clone, Debug)]
+pub struct Place {
+    base: Id,
+    storage: u32,
+    path: Vec<Id>,
+    ty: Type,
+    comps: Vec<u32>,
+}
+
+impl State<'_> {
+    /// Can `place` take this expression?
+    pub fn is_place(&self, id: ExprId) -> bool {
+        match &self.ir.exprs[id].kind {
+            Kind::Var(_) => true,
+            Kind::Field(x, _) | Kind::Index(x, _) | Kind::Swizzle(x, _) => self.is_place(*x),
+            _ => false,
+        }
+    }
+
+    /// Computes the indices of a place once.
+    pub fn place(&mut self, id: ExprId) -> Result<Place, Diag> {
+        let ir = self.ir;
+        match &ir.exprs[id].kind {
+            Kind::Var(v) => self.root(*v),
+            Kind::Field(x, i) => {
+                let mut p = self.place(*x)?;
+                let step = self.asm.u32c(*i);
+                p.path.push(step);
+                p.ty = ir.exprs[id].ty;
+                Ok(p)
+            }
+            Kind::Index(x, i) => {
+                let mut p = self.place(*x)?;
+                let len = self.length(ir.exprs[*x].ty);
+                let mut step = self.index(*i, len)?;
+                if !p.comps.is_empty() {
+                    step = self.choose(step, ir.exprs[*i].ty, &p.comps);
+                    p.comps.clear();
+                }
+                p.path.push(step);
+                p.ty = ir.exprs[id].ty;
+                Ok(p)
+            }
+            Kind::Swizzle(x, comps) => {
+                let mut p = self.place(*x)?;
+                let mut picked = Vec::new();
+                for c in comps {
+                    let c = *c as usize;
+                    picked.push(if c < p.comps.len() { p.comps[c] } else { c as u32 });
+                }
+                if picked.len() == 1 {
+                    let step = self.asm.u32c(picked[0]);
+                    p.path.push(step);
+                    p.comps.clear();
+                    p.ty = ir.exprs[id].ty;
+                } else {
+                    p.comps = picked;
+                }
+                Ok(p)
+            }
+            _ => broken(),
+        }
+    }
+
+    fn root(&mut self, v: usize) -> Result<Place, Diag> {
+        let ir = self.ir;
+        if v >= ir.vars.len() {
+            return broken();
+        }
+        let var = &ir.vars[v];
+        let member = match var.kind {
+            VarKind::Time => Some((self.push, SC_PUSH_CONSTANT, 0)),
+            VarKind::Dt => Some((self.push, SC_PUSH_CONSTANT, 1)),
+            VarKind::Frame => Some((self.push, SC_PUSH_CONSTANT, 2)),
+            VarKind::Res => Some((self.push, SC_PUSH_CONSTANT, 4)),
+            VarKind::Param(i) => Some((self.ubo, SC_UNIFORM, i as u32)),
+            _ => None,
+        };
+        if let Some((base, storage, i)) = member {
+            let step = self.asm.u32c(i);
+            return Ok(Place { base, storage, path: vec![step], ty: var.ty, comps: Vec::new() });
+        }
+        let storage = match var.kind {
+            VarKind::Global => SC_PRIVATE,
+            VarKind::Uv | VarKind::FragCoord => SC_INPUT,
+            VarKind::Color => SC_OUTPUT,
+            VarKind::Input(_) | VarKind::SamplerRef => SC_UNIFORM_CONSTANT,
+            _ => SC_FUNCTION,
+        };
+        let base = self.pointer(v)?;
+        Ok(Place { base, storage, path: Vec::new(), ty: var.ty, comps: Vec::new() })
+    }
+
+    /// Number of elements, columns or components.
+    pub fn length(&self, ty: Type) -> u32 {
+        match ty {
+            Type::Array(i) if i < self.ir.types.arrays.len() => self.ir.types.arrays[i].1,
+            Type::Matrix(c, _) => c,
+            Type::Vector(_, n) => n,
+            _ => 1,
+        }
+    }
+
+    /// An index, moved into the range of `len` elements.
+    pub fn index(&mut self, id: ExprId, len: u32) -> Result<Id, Diag> {
+        let last = len.saturating_sub(1);
+        let v = self.expr(id)?;
+        if let Some(bits) = self.const_bits(id) {
+            if bits <= last {
+                return Ok(v);
+            }
+        }
+        if self.ir.exprs[id].ty == Type::Scalar(Scalar::Uint) {
+            let uint = self.asm.scalar(Scalar::Uint);
+            let last = self.asm.u32c(last);
+            return Ok(self.asm.ext(GL_UMIN, uint, &[v, last]));
+        }
+        let int = self.asm.scalar(Scalar::Int);
+        let zero = self.asm.i32c(0);
+        let last = self.asm.i32c(last as i32);
+        Ok(self.asm.ext(GL_SCLAMP, int, &[v, zero, last]))
+    }
+
+    /// `comps[i]` for an `i` that is known only at run time.
+    fn choose(&mut self, i: Id, ty: Type, comps: &[u32]) -> Id {
+        let uint = self.asm.scalar(Scalar::Uint);
+        let bool_ty = self.asm.scalar(Scalar::Bool);
+        let mut found = self.asm.u32c(comps[0]);
+        for k in 1..comps.len() {
+            let number = if ty == Type::Scalar(Scalar::Uint) { self.asm.u32c(k as u32) } else { self.asm.i32c(k as i32) };
+            let is_it = self.asm.op(OP_I_EQUAL, bool_ty, &[i, number]);
+            let c = self.asm.u32c(comps[k]);
+            found = self.asm.op(OP_SELECT, uint, &[is_it, c, found]);
+        }
+        found
+    }
+
+    fn address(&mut self, p: &Place) -> Id {
+        if p.path.is_empty() {
+            return p.base;
+        }
+        let ty = if p.storage == SC_UNIFORM { self.stored_ty(p.ty) } else { self.ty(p.ty) };
+        let ptr = self.asm.ty_ptr(p.storage, ty);
+        let mut args = vec![p.base];
+        args.extend_from_slice(&p.path);
+        self.asm.op(OP_ACCESS_CHAIN, ptr, &args)
+    }
+
+    pub fn load(&mut self, p: &Place) -> Id {
+        let from = self.address(p);
+        if p.storage == SC_UNIFORM && p.ty == Type::Scalar(Scalar::Bool) {
+            let uint = self.asm.scalar(Scalar::Uint);
+            let bool_ty = self.asm.scalar(Scalar::Bool);
+            let bits = self.asm.op(OP_LOAD, uint, &[from]);
+            let zero = self.asm.u32c(0);
+            return self.asm.op(OP_I_NOT_EQUAL, bool_ty, &[bits, zero]);
+        }
+        let ty = self.ty(p.ty);
+        let whole = self.asm.op(OP_LOAD, ty, &[from]);
+        if p.comps.is_empty() {
+            return whole;
+        }
+        self.pick(whole, p.ty, &p.comps)
+    }
+
+    pub fn store(&mut self, p: &Place, v: Id) {
+        let to = self.address(p);
+        if p.comps.is_empty() {
+            self.asm.stmt(OP_STORE, &[to, v]);
+            return;
+        }
+        let ty = self.ty(p.ty);
+        let old = self.asm.op(OP_LOAD, ty, &[to]);
+        let n = self.length(p.ty);
+        let mut args = vec![old, v];
+        for i in 0..n {
+            let mut from = i;
+            for k in 0..p.comps.len() {
+                if p.comps[k] == i {
+                    from = n + k as u32;
+                }
+            }
+            args.push(from);
+        }
+        let new = self.asm.op(OP_VECTOR_SHUFFLE, ty, &args);
+        self.asm.stmt(OP_STORE, &[to, new]);
+    }
+
+    /// Components of the vector `v` of type `ty`.
+    pub fn pick(&mut self, v: Id, ty: Type, comps: &[u32]) -> Id {
+        let scalar = match ty {
+            Type::Vector(s, _) => s,
+            _ => return v,
+        };
+        let to = self.asm.vector(scalar, comps.len() as u32);
+        if comps.len() == 1 {
+            return self.asm.op(OP_COMPOSITE_EXTRACT, to, &[v, comps[0]]);
+        }
+        let mut args = vec![v, v];
+        args.extend_from_slice(comps);
+        self.asm.op(OP_VECTOR_SHUFFLE, to, &args)
+    }
+
+    /// Puts a value in a temporary, so that a computed index can reach into it.
+    pub fn place_of_value(&mut self, id: ExprId) -> Result<Place, Diag> {
+        let ty = self.ir.exprs[id].ty;
+        let v = self.expr(id)?;
+        let base = self.temporary(ty);
+        self.asm.stmt(OP_STORE, &[base, v]);
+        Ok(Place { base, storage: SC_FUNCTION, path: Vec::new(), ty, comps: Vec::new() })
+    }
+
+    /// One element of a place.
+    pub fn element(&mut self, p: &Place, i: Id, ty: Type) -> Id {
+        let mut q = p.clone();
+        q.path.push(i);
+        q.ty = ty;
+        self.load(&q)
+    }
+
+    /// The pointer to a sampler, which is always a whole variable.
+    pub fn sampler_pointer(&mut self, id: ExprId) -> Result<Id, Diag> {
+        match &self.ir.exprs[id].kind {
+            Kind::Var(v) => self.pointer(*v),
+            _ => broken(),
+        }
+    }
+}
