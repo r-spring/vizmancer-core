@@ -1,0 +1,197 @@
+// N R16 E4: a set of one network goes into a new baseCOMP, In and Out operators stand for the wires that crossed its
+// border. Parent-child wires across the border end: they can't reach into another network.
+#![dialect(Rust)]
+use super::{among, arrived, input_number, move_ops, output_number, output_pin, set_of, Link, Op, Pin, World};
+use base::{Fail, ARG, MISSING};
+
+fn fail<T>(code: i32, msg: &str) -> Result<T, Fail> {
+    Err(Fail { code: code, msg: String::from(msg) })
+}
+
+// an output connector and the In or Out operator made for it
+struct Port {
+    op: Op,
+    out: Pin,
+    port: Op,
+}
+
+fn port_of(v: &Vec<Port>, op: Op, out: Pin) -> Option<Op> {
+    for p in v.iter() {
+        if p.op == op && p.out == out { return Some(p.port); }
+    }
+    None
+}
+
+// wires on outputs of op, parent-child wires not counted; (all of them go into `set`)
+fn feeds(w: &World, op: Op, set: &Vec<Op>) -> (usize, bool) {
+    let mut n: usize = 0;
+    let mut all = true;
+    for (r, at) in w.readers(op).iter() {
+        if let Pin::Top(_) = *at { continue; }
+        n = n.saturating_add(1);
+        if !among(set, *r) { all = false; }
+    }
+    (n, all)
+}
+
+fn by_id(v: &mut Vec<Op>, op: Op) {
+    let mut at: usize = 0;
+    while at < v.len() && v[at].id().raw() < op.id().raw() { at += 1; }
+    v.insert(at, op);
+}
+
+// the links of op in the order of their connector numbers
+fn by_input(w: &World, op: Op) -> Vec<(usize, Link)> {
+    let mut v: Vec<(usize, Link)> = Vec::new();
+    for l in w.links(op).iter() {
+        if let Some(i) = input_number(w, op, l.at()) {
+            let mut at: usize = 0;
+            while at < v.len() && v[at].0 < i { at += 1; }
+            v.insert(at, (i, l.clone()));
+        }
+    }
+    v
+}
+
+fn add_port(w: &mut World, g: Op, end: &str, s: Op, out: Pin) -> Result<Op, Fail> {
+    let k = match output_number(w, s, out) { Some(k) => k, None => return fail(MISSING, "no such output") };
+    let family = match output_pin(w, s, k) { Some((_, f)) => f, None => return fail(MISSING, "no such output") };
+    let type_name = format!("{}{}", end, family.name());
+    w.create(g, type_name.as_str(), None)
+}
+
+fn collapse_all(w: &mut World, taken: &Vec<Op>, p: Op, want: Option<&str>) -> Result<Op, Fail> {
+    let mut sx = 0.0;
+    let mut sy = 0.0;
+    for t in taken.iter() {
+        let (x, y) = w.place(*t);
+        sx += x;
+        sy += y;
+    }
+    let n = taken.len() as f64;
+    let g = w.create(p, "baseCOMP", want)?;
+    w.set_place(g, sx / n, sy / n)?;
+    // the wires as they are now
+    let mut inside: Vec<(Op, Vec<Link>)> = Vec::new();
+    let mut outside: Vec<(Op, Vec<Link>)> = Vec::new();
+    let mut seen: Vec<Op> = Vec::new();
+    for t in taken.iter() {
+        inside.push((*t, w.links(*t)));
+        for (r, _) in w.readers(*t).iter() {
+            if !among(taken, *r) && !among(&seen, *r) {
+                seen.push(*r);
+                outside.push((*r, w.links(*r)));
+            }
+        }
+    }
+    // numbering: those inside from the last made to the first, inputs by number
+    let mut ins: Vec<Port> = Vec::new();
+    let mut in_places: Vec<(Op, f64, f64)> = Vec::new();
+    let mut new_ins: Vec<(Op, Op, Pin)> = Vec::new(); // In operator, its source outside
+    let mut outs: Vec<(Op, Pin)> = Vec::new();
+    let mut i = taken.len();
+    while i > 0 {
+        i -= 1;
+        let t = taken[i];
+        let links = by_input(w, t);
+        let mut count: usize = 0;
+        for (_, l) in links.iter() { if l.from().is_some() { count = count.saturating_add(1); } }
+        let (tx, ty) = w.place(t);
+        for (k, l) in links.iter() {
+            if let Some((s, out)) = l.from() {
+                if among(taken, s) || port_of(&ins, s, out).is_some() { continue; }
+                let port = add_port(w, g, "in", s, out)?;
+                let y = if count <= 1 { ty + 45.0 } else {
+                    ty + 90.0 * (1.0 - (*k as f64) / ((count - 1) as f64))
+                };
+                ins.push(Port { op: s, out: out, port: port });
+                in_places.push((port, tx - 260.0, y));
+                new_ins.push((port, s, out));
+            }
+        }
+        // its outputs that feed something outside, by number
+        let mut used: Vec<(usize, Pin)> = Vec::new();
+        for (r, links) in outside.iter() {
+            if among(taken, *r) { continue; }
+            for l in links.iter() {
+                if let Pin::Top(_) = l.at() { continue; }
+                if let Some((s, out)) = l.from() {
+                    if s != t { continue; }
+                    let k = match output_number(w, s, out) { Some(k) => k, None => continue };
+                    let mut at: usize = 0;
+                    while at < used.len() && used[at].0 < k { at += 1; }
+                    if at >= used.len() || used[at].0 != k { used.insert(at, (k, out)); }
+                }
+            }
+        }
+        for (_, out) in used.iter() { outs.push((t, *out)); }
+    }
+    let mut out_ports: Vec<Port> = Vec::new();
+    for (t, out) in outs.iter() {
+        let port = add_port(w, g, "out", *t, *out)?;
+        out_ports.push(Port { op: *t, out: *out, port: port });
+    }
+    for (port, x, y) in in_places.iter() { w.set_place(*port, *x, *y)?; }
+
+    move_ops(w, taken, g)?;
+
+    for q in out_ports.iter() {
+        let (x, y) = w.place(q.op);
+        w.set_place(q.port, x + 260.0, y + 45.0)?;
+        w.set_links(q.port, vec![Link::wire(Pin::Nr(0), q.op, q.out)])?;
+    }
+    let mut on_g: Vec<Link> = Vec::new();
+    for (port, s, out) in new_ins.iter() { on_g.push(Link::wire(Pin::Of(*port), *s, *out)); }
+    w.set_links(g, on_g)?;
+    for (t, links) in inside.iter() {
+        let mut v: Vec<Link> = Vec::new();
+        for l in links.iter() {
+            match l.from() {
+                Some((s, out)) => if among(taken, s) {
+                    v.push(l.clone());
+                } else if let Some(port) = port_of(&ins, s, out) {
+                    if let Pin::Top(_) = l.at() {} else { v.push(Link::wire(l.at(), port, Pin::Nr(0))); }
+                },
+                None => v.push(l.clone()),
+            }
+        }
+        w.set_links(*t, v)?;
+    }
+    for (r, links) in outside.iter() {
+        let mut v: Vec<Link> = Vec::new();
+        for l in links.iter() {
+            match l.from() {
+                Some((s, out)) => if !among(taken, s) {
+                    v.push(l.clone());
+                } else if let Some(port) = port_of(&out_ports, s, out) {
+                    if let Pin::Top(_) = l.at() {} else { v.push(Link::wire(l.at(), g, Pin::Of(port))); }
+                },
+                None => v.push(l.clone()),
+            }
+        }
+        w.set_links(*r, v)?;
+    }
+    arrived(w, g)?;
+    Ok(g)
+}
+
+// `collapse`: the new COMP. want None or "": no wanted name
+pub fn collapse_ops(w: &mut World, ops: &Vec<Op>, want: Option<&str>) -> Result<Op, Fail> {
+    let set = set_of(w, ops)?;
+    let p = match w.parent(set[0]) { Some(p) => p, None => return fail(ARG, "`/` can't be collapsed") };
+    for o in set.iter() {
+        if w.parent(*o) != Some(p) { return fail(ARG, "not all in one network"); }
+    }
+    // with them: one whose wires all go into the set and are two or more
+    let mut taken = set.clone();
+    for k in w.children(p).iter() {
+        if among(&set, *k) { continue; }
+        let (n, all) = feeds(w, *k, &set);
+        if all && n >= 2 { by_id(&mut taken, *k); }
+    }
+    let m = w.mark();
+    match collapse_all(w, &taken, p, want) {
+        Ok(g) => Ok(g),
+        Err(f) => { w.back(m); Err(f) }
+    }
+}

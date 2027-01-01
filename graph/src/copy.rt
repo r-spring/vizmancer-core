@@ -1,0 +1,180 @@
+// N R15: copy of a set. Colour and storage are not in the world yet, so there is nothing of them to copy.
+#![dialect(Rust)]
+use super::{among, arrived, find_path, packed, par_named, path_parts, rel_path, set_of, walk, within, Family, Flag, Kind,
+    Link, Op, Pin, Val, World};
+use base::{Fail, ARG, MISSING};
+use std::collections::HashMap;
+
+fn fail<T>(code: i32, msg: &str) -> Result<T, Fail> {
+    Err(Fail { code: code, msg: String::from(msg) })
+}
+
+fn copy_of(map: &HashMap<Op, Op>, op: Op) -> Option<Op> {
+    match map.get(&op) { Some(o) => Some(*o), None => None }
+}
+
+// the set with all that is docked to a member, in order of creation
+fn with_docked(w: &World, tops: Vec<Op>) -> Vec<Op> {
+    let mut v = tops;
+    let mut i: usize = 0;
+    while i < v.len() {
+        if let Some(c) = w.parent(v[i]) {
+            for k in w.children(c).iter() {
+                if w.dock(*k) == Some(v[i]) && !among(&v, *k) { v.push(*k); }
+            }
+        }
+        i += 1;
+    }
+    let mut out: Vec<Op> = Vec::new();
+    for o in v.iter() {
+        let mut at: usize = 0;
+        while at < out.len() && out[at].id().raw() < o.id().raw() { at += 1; }
+        out.insert(at, *o);
+    }
+    out
+}
+
+// a wire end in the copies
+fn pin_copy(map: &HashMap<Op, Op>, p: Pin) -> Pin {
+    match p {
+        Pin::Of(x) => match copy_of(map, x) { Some(y) => Pin::Of(y), None => p },
+        _ => p,
+    }
+}
+
+// everything of `o` but name, place, wires, paths and dock
+fn fields(w: &mut World, o: Op, n: Op) -> Result<(), Fail> {
+    let pars = w.pars_set(o);
+    for (name, v) in pars.iter() { w.set_par(n, name.as_str(), v.clone())?; }
+    for f in Flag::ALL.iter() {
+        if *f == Flag::Current || *f == Flag::Selected { continue; }
+        let on = w.flag(o, *f);
+        if w.flag(n, *f) != on { w.set_flag(n, *f, on)?; }
+    }
+    let comment = String::from(w.comment(o));
+    w.set_comment(n, comment.as_str())?;
+    let tags = w.tags(o);
+    w.set_tags(n, tags)?;
+    let (x, y) = w.size(o);
+    w.set_size(n, x, y)
+}
+
+// the text by which `n` finds `target`, in the manner of `text`, by which `o` found the original
+fn rewritten(w: &World, map: &HashMap<Op, Op>, o: Op, n: Op, text: &str, target: Op) -> String {
+    if find_path(w, n, text) == Some(target) { return String::from(text); }
+    let mut parts = path_parts(text);
+    if let Some((_, named)) = walk(w, o, text) {
+        for (i, found) in named.iter() {
+            if let Some(y) = copy_of(map, *found) { parts[*i] = String::from(w.name(y)); }
+        }
+    }
+    let mut s = String::new();
+    let mut i: usize = 0;
+    while i < parts.len() {
+        if i > 0 { s.push('/'); }
+        s.push_str(parts[i].as_str());
+        i += 1;
+    }
+    if find_path(w, n, s.as_str()) == Some(target) { s } else { rel_path(w, n, target) }
+}
+
+// relative paths that found an operator of the set find its copy
+fn paths(w: &mut World, map: &HashMap<Op, Op>, o: Op, n: Op) -> Result<(), Fail> {
+    let d = match w.def(o) { Some(d) => d, None => return Ok(()) };
+    let pars = w.pars_set(o);
+    for (name, v) in pars.iter() {
+        let is_path = match par_named(d, name.as_str()) {
+            Some(p) => match p.kind { Kind::Op(_) => true, _ => false },
+            None => false,
+        };
+        if !is_path { continue; }
+        if let Val::S(text) = v {
+            if text.as_str().starts_with("/") { continue; }
+            let found = match find_path(w, o, text.as_str()) { Some(t) => t, None => continue };
+            let target = match copy_of(map, found) { Some(t) => t, None => continue };
+            let new = rewritten(w, map, o, n, text.as_str(), target);
+            w.set_par(n, name.as_str(), Val::S(new))?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_all(w: &mut World, set: &Vec<Op>, c: Op) -> Result<Vec<Op>, Fail> {
+    let mut map: HashMap<Op, Op> = HashMap::new();
+    let mut olds: Vec<Op> = Vec::new();
+    let mut made: Vec<Op> = Vec::new();
+    // the set, then what is inside, a COMP before its contents
+    let mut i: usize = 0;
+    while i < set.len() { olds.push(set[i]); i += 1; }
+    i = 0;
+    while i < olds.len() {
+        let o = olds[i];
+        let into = if i < set.len() { c } else {
+            match w.parent(o) { Some(p) => match copy_of(&map, p) { Some(q) => q, None => c }, None => c }
+        };
+        let type_name = String::from(w.type_name(o));
+        let name = String::from(w.name(o));
+        let n = w.create_any(into, type_name.as_str(), Some(name.as_str()))?;
+        map.insert(o, n);
+        if i < set.len() { made.push(n); }
+        for k in w.children(o).iter() { olds.push(*k); }
+        i += 1;
+    }
+    // smallest x and y of the set
+    let mut low = w.place(set[0]);
+    for o in set.iter() {
+        let (x, y) = w.place(*o);
+        if x < low.0 { low.0 = x; }
+        if y < low.1 { low.1 = y; }
+    }
+    i = 0;
+    while i < olds.len() {
+        let o = olds[i];
+        let n = match copy_of(&map, o) { Some(n) => n, None => return fail(MISSING, "no such operator") };
+        fields(w, o, n)?;
+        let (x, y) = w.place(o);
+        if i < set.len() {
+            w.set_place(n, x - low.0, y - low.1)?;
+            let elsewhere = w.parent(o) != Some(c);
+            if w.flag(n, Flag::Selected) != elsewhere { w.set_flag(n, Flag::Selected, elsewhere)?; }
+        } else {
+            w.set_place(n, x, y)?;
+            if w.flag(o, Flag::Selected) { w.set_flag(n, Flag::Selected, true)?; }
+            if w.flag(o, Flag::Current) { w.set_flag(n, Flag::Current, true)?; }
+        }
+        if let Some(h) = w.dock(o) {
+            if let Some(g) = copy_of(&map, h) { w.set_dock(n, Some(g))?; }
+        }
+        let mut v: Vec<Link> = Vec::new();
+        for l in w.links(o).iter() {
+            let at = pin_copy(&map, l.at());
+            match l.from() {
+                Some((s, out)) => if let Some(t) = copy_of(&map, s) { v.push(Link::wire(at, t, pin_copy(&map, out))); },
+                None => if let Some(name) = l.lost_name() { v.push(Link::lost(at, name)); },
+            }
+        }
+        let v = packed(w, n, v);
+        w.set_links(n, v)?;
+        i += 1;
+    }
+    for o in olds.iter() {
+        if let Some(n) = copy_of(&map, *o) { paths(w, &map, *o, n)?; }
+    }
+    for n in made.iter() { arrived(w, *n)?; }
+    Ok(made)
+}
+
+// `copy`: the new operators of the set, in the order made. Into itself or below: refused (O7)
+pub fn copy_ops(w: &mut World, ops: &Vec<Op>, c: Op) -> Result<Vec<Op>, Fail> {
+    let tops = set_of(w, ops)?;
+    if w.family(c) != Some(Family::Comp) { return fail(MISSING, "no such COMP"); }
+    let set = with_docked(w, tops);
+    for o in set.iter() {
+        if within(w, *o, c) { return fail(ARG, "can't copy into itself"); }
+    }
+    let m = w.mark();
+    match copy_all(w, &set, c) {
+        Ok(v) => Ok(v),
+        Err(f) => { w.back(m); Err(f) }
+    }
+}

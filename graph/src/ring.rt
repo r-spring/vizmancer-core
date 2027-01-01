@@ -1,0 +1,85 @@
+// K R12 R13 R14: what an operator has from before: state, data of the last frame, rings.
+#![dialect(Rust)]
+use super::{Cooks, Data, Op, State, World};
+use std::collections::{HashMap, HashSet};
+
+// R12, warning of the operator a request came back to
+pub const LOOP: &str = "cook loop";
+
+// R14, op.md 8. turn = number of the frame run
+#[derive(Drop)]
+pub(crate) struct Memory {
+    old: Option<Box<dyn State>>, // end of the last cooked frame before `turn`: every cook starts from it
+    new: Option<Box<dyn State>>, // left by the last cook in `turn`; None: as old
+    turn: u64,
+}
+
+impl Memory {
+    pub(crate) fn new() -> Memory { Memory { old: None, new: None, turn: 0 } }
+
+    // before the first start of a cook
+    pub(crate) fn begin(&mut self, turn: u64) {
+        if self.turn == turn { return; }
+        self.turn = turn;
+        if self.new.is_some() { self.old = self.new.take(); }
+    }
+
+    // lent for one start
+    pub(crate) fn lend(&mut self) -> Option<Box<dyn State>> { self.old.take() }
+    pub(crate) fn back(&mut self, s: Option<Box<dyn State>>) { self.old = s; }
+
+    // the cook has ended without Fail; None: it left the state as it found it
+    pub(crate) fn end(&mut self, s: Option<Box<dyn State>>) { self.new = s; }
+}
+
+// outputs of one source at the end of a frame
+#[derive(Drop)]
+struct Was { birth: u64, outs: Vec<Option<Data>> }
+
+// R13
+#[derive(Drop)]
+pub(crate) struct Earlier {
+    wanted: Vec<Op>, // sources read this way in this frame, in the order of reading
+    known: HashSet<Op>, // the same
+    ready: HashMap<Op, Was>, // made in step 9 of the frame before
+}
+
+impl Earlier {
+    pub(crate) fn new() -> Earlier { Earlier { wanted: Vec::new(), known: HashSet::new(), ready: HashMap::new() } }
+
+    pub(crate) fn want(&mut self, op: Op) {
+        if self.known.insert(op) { self.wanted.push(op); }
+    }
+
+    // None: empty data. birth: an operator brought back by undo starts anew
+    pub(crate) fn get(&self, op: Op, birth: u64, out: usize) -> Option<Data> {
+        match self.ready.get(&op) {
+            Some(r) => if r.birth != birth { None } else {
+                match r.outs.get(out) { Some(Some(d)) => Some(d.clone()), _ => None }
+            },
+            None => None,
+        }
+    }
+}
+
+impl Cooks {
+    // R3 step 9. Sources that are first read while this runs are asked too; all get ready together at the end
+    pub fn ready_earlier(&mut self, w: &World) {
+        let mut i: usize = 0;
+        while let Some(op) = self.nth_wanted(i) {
+            self.ask(w, op);
+            i = i.saturating_add(1);
+        }
+        let wanted = std::mem::replace(&mut self.earlier, Earlier::new()).wanted;
+        for op in wanted {
+            if w.has(op) {
+                let was = Was { birth: w.birth(op), outs: self.outs(w, op) };
+                self.earlier.ready.insert(op, was);
+            }
+        }
+    }
+
+    fn nth_wanted(&self, i: usize) -> Option<Op> {
+        match self.earlier.wanted.get(i) { Some(o) => Some(*o), None => None }
+    }
+}

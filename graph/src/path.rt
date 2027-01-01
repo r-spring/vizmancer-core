@@ -1,0 +1,117 @@
+// N R5 R6: a path seen from an operator, and the relative path from one operator to another.
+#![dialect(Rust)]
+use super::{Family, Op, World};
+
+// the parts between `/`, empty ones included, so that joining them gives the text again
+pub(crate) fn path_parts(s: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    let mut cur = String::new();
+    for c in s.chars() {
+        if c == '/' {
+            v.push(cur);
+            cur = String::new();
+        } else {
+            cur.push(c);
+        }
+    }
+    v.push(cur);
+    v
+}
+
+// k steps up; None: above the root
+fn above(w: &World, op: Op, k: usize) -> Option<Op> {
+    let mut at = op;
+    let mut i: usize = 0;
+    while i < k {
+        at = match w.parent(at) { Some(p) => p, None => return None };
+        i += 1;
+    }
+    Some(at)
+}
+
+// what the path finds, and for each part that is a name: its number and what it found
+pub(crate) fn walk(w: &World, x: Op, path: &str) -> Option<(Op, Vec<(usize, Op)>)> {
+    let mut named: Vec<(usize, Op)> = Vec::new();
+    if path == "" || !w.has(x) { return None; }
+    let p = path_parts(path);
+    let mut i: usize = 0;
+    let mut cur: Op;
+    if p[0] == "" {
+        cur = w.root();
+    } else if p[0] == "." {
+        cur = x;
+    } else if p[0] == ".." {
+        // `..` = the COMP that x is in; what comes after the leading ones is seen from beside the last of them
+        let n = match w.parent(x) { Some(n) => n, None => return None };
+        let mut k: usize = 0;
+        while i < p.len() && (p[i] == ".." || p[i] == "") {
+            if p[i] == ".." { k += 1; }
+            i += 1;
+        }
+        let steps = if i < p.len() { k } else { k.saturating_sub(1) };
+        cur = match above(w, n, steps) { Some(c) => c, None => return None };
+    } else {
+        cur = match w.parent(x) { Some(n) => n, None => x };
+    }
+    while i < p.len() {
+        if p[i] == "" || p[i] == "." {
+        } else if p[i] == ".." {
+            cur = match w.parent(cur) { Some(n) => n, None => return None };
+        } else {
+            cur = match w.child(cur, p[i].as_str()) { Some(o) => o, None => return None };
+            named.push((i, cur));
+        }
+        i += 1;
+    }
+    Some((cur, named))
+}
+
+// for a parameter that holds one path: `/` at the end is ignored
+pub fn find_path(w: &World, x: Op, path: &str) -> Option<Op> {
+    match walk(w, x, path) { Some((o, _)) => Some(o), None => None }
+}
+
+// for `op(..)` and lists of paths: a path with `/` at its end finds nothing
+pub fn find_exact(w: &World, x: Op, path: &str) -> Option<Op> {
+    if path != "/" && path.ends_with("/") { return None; }
+    find_path(w, x, path)
+}
+
+// names from below `top` down to `op`, joined; None: op is not inside top
+fn names_below(w: &World, top: Op, op: Op) -> Option<String> {
+    let mut up: Vec<Op> = Vec::new();
+    let mut at = op;
+    while at != top {
+        up.push(at);
+        at = match w.parent(at) { Some(p) => p, None => return None };
+    }
+    if up.len() == 0 { return None; }
+    let mut s = String::new();
+    while let Some(o) = up.pop() {
+        if s != "" { s.push('/'); }
+        s.push_str(w.name(o));
+    }
+    Some(s)
+}
+
+// a relative path by which `from` finds `to`; "" if one of them is not there
+pub fn rel_path(w: &World, from: Op, to: Op) -> String {
+    if !w.has(from) || !w.has(to) { return String::new(); }
+    if from == to { return String::from("."); }
+    let n = match w.parent(from) {
+        Some(n) => n,
+        // seen from `/`
+        None => return match names_below(w, from, to) { Some(s) => s, None => String::new() },
+    };
+    if w.family(from) == Some(Family::Comp) {
+        if let Some(s) = names_below(w, from, to) { return format!("./{}", s); }
+    }
+    let mut ups = String::new();
+    let mut top = n;
+    loop {
+        if top == to { return format!("{}..", ups); }
+        if let Some(s) = names_below(w, top, to) { return format!("{}{}", ups, s); }
+        ups.push_str("../");
+        top = match w.parent(top) { Some(p) => p, None => return String::new() };
+    }
+}

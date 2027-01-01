@@ -1,0 +1,186 @@
+// For ask.rt and ring.rt: the test types of K R20, N R22 as far as needed, and a small runner. Until pieces testops,
+// runner and frame are there.
+#![dialect(Rust)]
+use base::{Chan, Rate};
+use graph::*;
+
+const CHOP_MAY: &[InDef] = &[InDef { family: Family::Chop, need: false, label: "" }];
+const CHOP_NEED: &[InDef] = &[InDef { family: Family::Chop, need: true, label: "" }];
+const CHOP_OUT: &[Family] = &[Family::Chop];
+const OP_PAR: &[ParDef] = &[ParDef { name: "op", kind: Kind::Op(None), default: Def::S(""), ..ParDef::NONE }];
+
+pub static BASE: OpDef = OpDef { name: "baseCOMP", ..OpDef::NONE };
+pub static IN: OpDef = OpDef { name: "inCHOP", family: Family::Chop, ins: CHOP_MAY, outs: CHOP_OUT, cook: pass, ..OpDef::NONE };
+pub static OUT: OpDef = OpDef { name: "outCHOP", family: Family::Chop, ins: CHOP_MAY, outs: CHOP_OUT, cook: pass, ..OpDef::NONE };
+pub static CONST: OpDef = OpDef {
+    name: "testconstCHOP", family: Family::Chop, outs: CHOP_OUT, pars: &[ParDef { name: "value", ..ParDef::NONE }], cook: konst,
+    ..OpDef::NONE
+};
+pub static SUM: OpDef = OpDef {
+    name: "testsumCHOP", family: Family::Chop, ins: CHOP_MAY, many: true, outs: CHOP_OUT, cook: sum, ..OpDef::NONE
+};
+pub static PICK: OpDef = OpDef {
+    name: "testpickCHOP", family: Family::Chop, ins: CHOP_MAY, many: true, outs: CHOP_OUT,
+    pars: &[ParDef { name: "index", kind: Kind::Int, default: Def::I(0), ..ParDef::NONE }], cook: pick, ..OpDef::NONE
+};
+pub static FRAME: OpDef = OpDef { name: "testframeCHOP", family: Family::Chop, outs: CHOP_OUT, cook: frame, ..OpDef::NONE };
+pub static STEP: OpDef = OpDef { name: "teststepCHOP", family: Family::Chop, ins: CHOP_MAY, outs: CHOP_OUT, cook: step, ..OpDef::NONE };
+pub static LAST: OpDef = OpDef { name: "testlastCHOP", family: Family::Chop, outs: CHOP_OUT, pars: OP_PAR, cook: last, ..OpDef::NONE };
+pub static FAILS: OpDef = OpDef { name: "testfailCHOP", family: Family::Chop, ins: CHOP_NEED, outs: CHOP_OUT, cook: fails, ..OpDef::NONE };
+
+// one channel `v` with one sample
+pub fn sample(x: f64) -> Result<Data, Stop> {
+    let no = Stop::Fail(String::from("no sample"));
+    let c = match Chan::new("v", vec![x]) { Ok(c) => c, Err(_) => return Err(no) };
+    match Data::chop(Rate::near(60.0), 0, false, vec![c]) { Ok(d) => Ok(d), Err(_) => Err(no) }
+}
+
+// None: empty
+pub fn first(d: &Data) -> Option<f64> {
+    match d {
+        Data::Chop(b) => match b.chans().get(0) {
+            Some(c) => match c.samples().last() { Some(x) => Some(*x), None => None },
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn v_of(d: &Option<Data>) -> f64 {
+    match d { Some(d) => match first(d) { Some(x) => x, None => 0.0 }, None => 0.0 }
+}
+
+fn pass(cx: &mut Cx) -> Result<(), Stop> {
+    if let Some(d) = cx.input(0)? { cx.out(0, d); }
+    Ok(())
+}
+fn konst(cx: &mut Cx) -> Result<(), Stop> {
+    let x = cx.num(0)?;
+    cx.out(0, sample(x)?);
+    Ok(())
+}
+// one read after the other
+fn sum(cx: &mut Cx) -> Result<(), Stop> {
+    let n = cx.inputs()?;
+    let mut s = 0.0;
+    let mut i: usize = 0;
+    while i < n { s = s + v_of(&cx.input(i)?); i = i.saturating_add(1); }
+    cx.out(0, sample(s)?);
+    Ok(())
+}
+fn pick(cx: &mut Cx) -> Result<(), Stop> {
+    let i = cx.int(0)?;
+    let n = cx.inputs()?;
+    if i >= 0 && (i as u64) < (n as u64) {
+        if let Some(d) = cx.input(i as usize)? { cx.out(0, d); }
+    }
+    Ok(())
+}
+fn frame(cx: &mut Cx) -> Result<(), Stop> {
+    let n = cx.frame();
+    cx.out(0, sample(n as f64)?);
+    Ok(())
+}
+struct Sum(f64);
+fn step(cx: &mut Cx) -> Result<(), Stop> {
+    cx.frame();
+    let add = match cx.input(0)? { Some(d) => v_of(&Some(d)), None => 1.0 };
+    let s = add + match cx.state::<Sum>() { Some(s) => s.0, None => 0.0 };
+    cx.set_state(Sum(s));
+    cx.out(0, sample(s)?);
+    Ok(())
+}
+fn last(cx: &mut Cx) -> Result<(), Stop> {
+    let d = match cx.find(0)? { Some(o) => cx.last(o, 0)?, None => None };
+    cx.out(0, sample(v_of(&d))?);
+    Ok(())
+}
+fn fails(cx: &mut Cx) -> Result<(), Stop> {
+    if let Some(d) = cx.input(0)? {
+        if v_of(&Some(d.clone())) < 0.0 { return Err(Stop::Fail(String::from("below 0"))); }
+        cx.out(0, d);
+    }
+    Ok(())
+}
+
+pub struct Rig { pub w: World, pub c: Cooks, watched: Vec<Op>, step: u32, pub bad: bool }
+
+fn clock(frame: u64, step: u32) -> Clock {
+    Clock { frame: frame, time: (frame as f64) / 60.0, step: step, n: frame as i64, rate: Rate::near(60.0) }
+}
+
+impl Rig {
+    pub fn new(more: &[&'static OpDef]) -> Rig {
+        let mut t = Types::new();
+        let mut bad = false;
+        let defs: [&'static OpDef; 10] = [&BASE, &IN, &OUT, &CONST, &SUM, &PICK, &FRAME, &STEP, &LAST, &FAILS];
+        for d in defs.iter() { if t.add(*d).is_err() { bad = true; } }
+        for d in more.iter() { if t.add(*d).is_err() { bad = true; } }
+        Rig { w: World::new(t), c: Cooks::new(clock(0, 0)), watched: Vec::new(), step: 1, bad: bad }
+    }
+
+    pub fn make_in(&mut self, c: Op, t: &str, name: &str) -> Op {
+        match self.w.create(c, t, Some(name)) { Ok(o) => o, Err(_) => { self.bad = true; self.w.root() } }
+    }
+    pub fn make(&mut self, t: &str, name: &str) -> Op {
+        let root = self.w.root();
+        self.make_in(root, t, name)
+    }
+
+    // replaces what is at the connector
+    pub fn link(&mut self, op: Op, k: Link) {
+        let mut v: Vec<Link> = Vec::new();
+        for l in self.w.links(op).iter() { if l.at() != k.at() { v.push(l.clone()); } }
+        v.push(k);
+        if self.w.set_links(op, v).is_err() { self.bad = true; }
+    }
+    pub fn wire(&mut self, from: Op, to: Op, i: usize) { self.link(to, Link::wire(Pin::Nr(i), from, Pin::Nr(0))); }
+
+    pub fn par(&mut self, op: Op, name: &str, v: Val) {
+        if self.w.set_par(op, name, v).is_err() { self.bad = true; }
+        self.c.par_set(&self.w, op, name);
+    }
+    pub fn num(&mut self, op: Op, x: f64) { self.par(op, "value", Val::F(x)); }
+    pub fn path(&mut self, op: Op, s: &str) { self.par(op, "op", Val::S(String::from(s))); }
+
+    // kept by path
+    pub fn watch(&mut self, op: Op) {
+        let p = self.w.path(op);
+        let mut i: usize = 0;
+        while i < self.watched.len() && self.w.path(self.watched[i]) < p { i = i.saturating_add(1); }
+        if i <= self.watched.len() { self.watched.insert(i, op); }
+    }
+    pub fn unwatch(&mut self, op: Op) {
+        let mut v: Vec<Op> = Vec::new();
+        for o in self.watched.iter() { if *o != op { v.push(*o); } }
+        self.watched = v;
+    }
+    // the main timeline stands from now on
+    pub fn stand(&mut self) { self.step = 0; }
+
+    pub fn ask(&mut self, op: Op) { self.c.ask(&self.w, op); }
+    pub fn run(&mut self, n: usize) {
+        let mut i: usize = 0;
+        while i < n {
+            let f = self.c.clock().frame.saturating_add(self.step as u64);
+            self.c.tick(&self.w, clock(f, self.step));
+            for o in self.watched.clone().iter() { self.ask(*o); }
+            self.c.ready_earlier(&self.w);
+            i = i.saturating_add(1);
+        }
+    }
+
+    pub fn cooks(&self, op: Op) -> u64 { self.c.cooks(&self.w, op) }
+    // None: no sample
+    pub fn value(&self, op: Op) -> Option<f64> { match self.c.data(&self.w, op, 0) { Some(d) => first(&d), None => None } }
+
+    // value and number of cooks
+    pub fn is(&mut self, what: &str, op: Op, v: f64, cooks: u64) {
+        if self.value(op) != Some(v) || self.cooks(op) != cooks {
+            println!("{}: {} got {} cooks {}", what, self.w.name(op), match self.value(op) { Some(x) => x, None => f64::NAN }, self.cooks(op));
+            self.bad = true;
+        }
+    }
+    pub fn ok(&mut self, what: &str, b: bool) { if !b { println!("{}", what); self.bad = true; } }
+    pub fn warned(&self, op: Op) -> bool { self.c.warnings(&self.w, op).contains(&String::from("cook loop")) }
+}

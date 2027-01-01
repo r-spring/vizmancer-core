@@ -94,3 +94,9 @@ graph|world, cmd, reads interfaces: noted changes as exact inverse, wires to In/
 graph|Cx over Host: parameter conversions, throw-away of a start with Ask, no read after service|own design from task spec|docs/specs/tasks/op.md rules 2,6,7
 graph|reads: list of answers replayed over restarts, cut at the first other call; one version count for all operators and parameters|own design over user-supplied spec|docs/specs/core/cook.md R4-R7, docs/specs/tasks/op.md rules 5-9
 graph|world, types: id-indexed operators, one noted change = its own inverse, numbered states for undo order, type table checks|own design over user-supplied spec|docs/specs/core/network.md R1-R4 R7 R17 E1, docs/specs/tasks/op.md Types
+graph|path: find and relative path, what follows leading `..` is seen from beside the last one|own design over user-supplied spec|docs/specs/core/network.md R5 R6
+graph|wire: connect/unwire by connector number, `0..` kept without gaps, lost names|own design over user-supplied spec|docs/specs/core/network.md R8 R9 R24
+graph|comp: In/Out connector order; 3D and panel COMPs told by `ins` of family COMP labelled object or panel|own design over user-supplied spec|docs/specs/core/network.md R10 R11
+graph|move: delete, move as unhook, reparent, rehook|own design over user-supplied spec|docs/specs/core/network.md R12-R14 R17 E3
+graph|copy: create all, then fields, wires, paths rewritten part by part|own design over user-supplied spec|docs/specs/core/network.md R15
+graph|collapse: ports numbered, set moved, saved link lists put back with ports in between|own design over user-supplied spec|docs/specs/core/network.md R16 E4

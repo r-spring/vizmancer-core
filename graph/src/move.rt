@@ -1,0 +1,134 @@
+// N R12 R13 R14 E3: delete, rename, move. No path and no other text is changed by any of them.
+#![dialect(Rust)]
+use super::{cut_wires, packed, port_leaves, Family, Link, Op, World};
+use base::{Fail, ARG, MISSING};
+
+fn fail<T>(code: i32, msg: &str) -> Result<T, Fail> {
+    Err(Fail { code: code, msg: String::from(msg) })
+}
+
+pub(crate) fn among(v: &Vec<Op>, op: Op) -> bool {
+    for o in v.iter() {
+        if *o == op { return true; }
+    }
+    false
+}
+
+// is op `top` or somewhere inside it
+pub(crate) fn within(w: &World, top: Op, op: Op) -> bool {
+    let mut at = op;
+    loop {
+        if at == top { return true; }
+        at = match w.parent(at) { Some(p) => p, None => return false };
+    }
+}
+
+// The set of a command: not empty, all there, without `/` and `/local`; one that is inside another goes with it (E3).
+// In order of creation.
+pub(crate) fn set_of(w: &World, ops: &Vec<Op>) -> Result<Vec<Op>, Fail> {
+    if ops.len() == 0 { return fail(ARG, "nothing named"); }
+    for o in ops.iter() {
+        if !w.has(*o) { return fail(MISSING, "no such operator"); }
+        if *o == w.root() || *o == w.local() { return fail(ARG, "not possible with `/` and `/local`"); }
+    }
+    let mut v: Vec<Op> = Vec::new();
+    for o in ops.iter() {
+        let mut inner = false;
+        for t in ops.iter() {
+            if *t != *o && within(w, *t, *o) { inner = true; }
+        }
+        if !inner && !among(&v, *o) {
+            let mut at: usize = 0;
+            while at < v.len() && v[at].id().raw() < o.id().raw() { at += 1; }
+            v.insert(at, *o);
+        }
+    }
+    Ok(v)
+}
+
+fn delete_all(w: &mut World, tops: &Vec<Op>) -> Result<(), Fail> {
+    // first every wire from, to and through the connectors of what goes
+    for t in tops.iter() {
+        let readers = w.readers(*t);
+        for (r, _) in readers.iter() {
+            if !among(tops, *r) { cut_wires(w, *r, *t, None, true)?; }
+        }
+        w.set_links(*t, Vec::new())?;
+        port_leaves(w, *t)?;
+    }
+    let mut all: Vec<Op> = tops.clone();
+    let mut i: usize = 0;
+    while i < all.len() {
+        for k in w.children(all[i]).iter() {
+            w.set_links(*k, Vec::new())?;
+            all.push(*k);
+        }
+        i += 1;
+    }
+    while let Some(o) = all.pop() {
+        w.remove(o)?;
+    }
+    Ok(())
+}
+
+// `delete`: the operators, all in them, all wires on them
+pub fn delete_ops(w: &mut World, ops: &Vec<Op>) -> Result<(), Fail> {
+    let tops = set_of(w, ops)?;
+    let m = w.mark();
+    let r = delete_all(w, &tops);
+    if r.is_err() { w.back(m); }
+    r
+}
+
+// `rename`: refused for a taken name (R4)
+pub fn rename_op(w: &mut World, op: Op, name: &str) -> Result<(), Fail> {
+    w.set_name(op, name)
+}
+
+fn move_all(w: &mut World, movers: &Vec<Op>, c: Op) -> Result<(), Fail> {
+    // what stays: wires and docks among those that move, and kept names
+    let mut kept: Vec<(Op, Vec<Link>)> = Vec::new();
+    let mut docks: Vec<(Op, Op)> = Vec::new();
+    for t in movers.iter() {
+        let mut v: Vec<Link> = Vec::new();
+        for l in w.links(*t).iter() {
+            let stays = match l.from() {
+                Some((s, _)) => among(movers, s) && w.parent(s) == w.parent(*t),
+                None => true,
+            };
+            if stays { v.push(l.clone()); }
+        }
+        let v = packed(w, *t, v);
+        kept.push((*t, v));
+        if let Some(h) = w.dock(*t) {
+            if among(movers, h) && w.parent(h) == w.parent(*t) { docks.push((*t, h)); }
+        }
+    }
+    for t in movers.iter() {
+        let readers = w.readers(*t);
+        for (r, _) in readers.iter() {
+            if !among(movers, *r) { cut_wires(w, *r, *t, None, false)?; }
+        }
+        w.set_links(*t, Vec::new())?;
+        port_leaves(w, *t)?;
+    }
+    for t in movers.iter() { w.set_parent(*t, c)?; }
+    for (t, v) in kept.iter() { w.set_links(*t, v.clone())?; }
+    for (d, h) in docks.iter() { w.set_dock(*d, Some(*h))?; }
+    Ok(())
+}
+
+// `move`: into itself or into something inside it is refused, into the network it is in changes nothing
+pub fn move_ops(w: &mut World, ops: &Vec<Op>, c: Op) -> Result<(), Fail> {
+    let tops = set_of(w, ops)?;
+    if w.family(c) != Some(Family::Comp) { return fail(MISSING, "no such COMP"); }
+    let mut movers: Vec<Op> = Vec::new();
+    for t in tops.iter() {
+        if within(w, *t, c) { return fail(ARG, "can't go into itself"); }
+        if w.parent(*t) != Some(c) { movers.push(*t); }
+    }
+    let m = w.mark();
+    let r = move_all(w, &movers, c);
+    if r.is_err() { w.back(m); }
+    r
+}

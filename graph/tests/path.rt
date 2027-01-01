@@ -1,0 +1,63 @@
+// N R5 R6; T.. = lines of docs/specs/cases/core/network.jsonl
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use graph::*;
+use super::t_net::*;
+
+fn tree() -> World {
+    let mut w = world();
+    mk(&mut w, "/", "baseCOMP", "c");
+    mk(&mut w, "/c", "baseCOMP", "d");
+    mk(&mut w, "/c", "testconstCHOP", "a");
+    mk(&mut w, "/c/d", "testconstCHOP", "a");
+    mk(&mut w, "/", "testconstCHOP", "z");
+    w
+}
+
+// T4 T40
+fn finds() -> bool {
+    let w = tree();
+    let rows: [(&str, &str, &str); 34] = [
+        ("/c/a", "a", "/c/a"), ("/c/a", "d/a", "/c/d/a"), ("/c/a", ".", "/c/a"), ("/c/a", "..", "/c"), ("/c/a", "../z", "/z"),
+        ("/c/a", "/z", "/z"), ("/c/d/a", "../../z", "/z"), ("/c/d/a", "../a", "/c/a"), ("/c/a", "../../../z", ""), ("/c", "z", "/z"),
+        ("/c", "c//d/", "/c/d"), ("/c/a", "nix", ""), ("/c", "./a", "/c/a"), ("/c", "./d/a", "/c/d/a"), ("/c/d/a", "../..", "/c"),
+        ("/c/a", "../../z", ""), ("/c/a", "./z", ""), ("/", "c", "/c"), ("/c", ".", "/c"), ("/c/d/a", "../a/..", "/c"),
+        ("/c/d/a", "../.", "/c"), ("/c/d/a", "./..", "/c/d"), ("/c/a", "./.", "/c/a"), ("/c/a", "", ""), ("/c/d/a", "../../..", "/"),
+        ("/c/d/a", "../z", ""), ("/c/a", "d//a", "/c/d/a"), ("/c", "/c/", "/c"), ("/c", "../z", ""), ("/c", "../.", ""),
+        ("/c", "c/a", "/c/a"), ("/c", "a", ""), ("/c", "./a", "/c/a"), ("/", "./z", "/z"),
+    ];
+    let mut ok = true;
+    for (from, path, want) in rows.iter() {
+        if !is(path, &seen(&w, from, path), want) { println!("seen from {}", from); ok = false; }
+    }
+    let r = w.root();
+    ok && yes("exact", find_exact(&w, r, "c/").is_none() && find_exact(&w, r, "c").is_some() && find_exact(&w, r, "/") == Some(r))
+}
+
+// every operator finds every other one by the relative path given
+fn relative() -> bool {
+    let mut w = tree();
+    mk(&mut w, "/c/d", "baseCOMP", "e");
+    mk(&mut w, "/c/d/e", "testconstCHOP", "a");
+    mk(&mut w, "/local", "testconstCHOP", "a");
+    let v = ats(&w, &["/", "/local", "/local/a", "/z", "/c", "/c/a", "/c/d", "/c/d/a", "/c/d/e", "/c/d/e/a"]);
+    for x in v.iter() {
+        for y in v.iter() {
+            let p = rel_path(&w, *x, *y);
+            if p.as_str().starts_with("/") || find_path(&w, *x, p.as_str()) != Some(*y) {
+                println!("from {} to {}: `{}`", w.path(*x), w.path(*y), p);
+                return false;
+            }
+        }
+    }
+    let r = |a: &str, b: &str| rel_path(&w, at(&w, a), at(&w, b));
+    is("beside", &r("/c/a", "/c/d"), "d") && is("inside", &r("/c", "/c/d/a"), "./d/a") && is("up", &r("/c/d/a", "/z"), "../../z")
+        && is("comp", &r("/c/d/a", "/c"), "../..") && is("own", &r("/c/a", "/c"), "..")
+}
+
+fn main() -> u8 {
+    let mut bad = 0;
+    if !finds() { bad = 1; }
+    if !relative() { bad = 1; }
+    bad
+}

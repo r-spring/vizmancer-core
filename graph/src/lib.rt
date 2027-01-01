@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // graph: node network + cooking, specs docs/specs/core/. Owner: graph. Rules: V values, N network, K cook.
 #![targets("x86_64-linux")]
+mod ask;
 mod cmd;
 mod cx;
 mod data;
@@ -8,9 +9,17 @@ mod names;
 mod op;
 mod random;
 mod reads;
+mod ring;
 mod text;
 mod types;
 mod world;
+mod path;
+mod wire;
+mod comp;
+mod r#move;
+mod copy;
+mod collapse;
+pub use ask::*;
 pub use cmd::*;
 pub use cx::*;
 pub use data::*;
@@ -18,6 +27,13 @@ pub use names::*;
 pub use op::*;
 pub use random::*;
 pub use reads::*;
+pub use ring::*;
 pub use text::*;
 pub use types::*;
 pub use world::*;
+pub use path::*;
+pub use wire::*;
+pub use comp::*;
+pub use r#move::*;
+pub use copy::*;
+pub use collapse::*;

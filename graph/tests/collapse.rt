@@ -1,0 +1,143 @@
+// N R16 E4; T.. = lines of docs/specs/cases/core/network.jsonl
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use graph::*;
+use super::t_net::*;
+
+fn col(w: &mut World, paths: &[&str], name: &str) -> bool {
+    let v = ats(w, paths);
+    collapse_ops(w, &v, if name == "" { None } else { Some(name) }).is_ok()
+}
+
+fn place(w: &mut World, op: &str, x: f64, y: f64) -> bool {
+    let o = at(w, op);
+    w.set_place(o, x, y).is_ok()
+}
+
+fn at_place(w: &World, op: &str, x: f64, y: f64) -> bool {
+    let got = w.place(at(w, op));
+    if got != (x, y) { println!("{} at {:?}", op, got); }
+    got == (x, y)
+}
+
+// collapses, and undo gives all back as it was (E4)
+fn and_back(w: &mut World, paths: &[&str], name: &str, check: fn(&World) -> bool) -> bool {
+    let before = all(w);
+    let m = w.mark();
+    if !yes("collapse", col(w, paths, name)) || !check(&*w) { return false; }
+    let step = w.take(m);
+    yes("E4", w.revert(step).is_ok() && all(w) == before)
+}
+
+fn t18(w: &World) -> bool {
+    is("T18 list", &list(w, "/"), "a t g") && is("T18 g", &into(w, "/g"), "/a:0") && is("T18 t", &into(w, "/t"), "/g:0 /a:0")
+        && is("T18 s", &into(w, "/g/s"), "/g/in1:0 /g/in1:0")
+}
+
+fn t33(w: &World) -> bool {
+    is("T33 root", &list(w, "/"), "g") && is("T33 g", &list(w, "/g"), "a s") && is("T33 s", &into(w, "/g/s"), "/g/a:0")
+}
+
+fn t43(w: &World) -> bool {
+    is("T43 root", &list(w, "/"), "a b u base1") && is("T43 in", &list(w, "/base1"), "s t in1 in2 out1 out2")
+        && is("T43 base", &into(w, "/base1"), "/b:0 /a:0") && is("T43 u", &into(w, "/u"), "/base1:1 /base1:0")
+        && is("T43 s", &into(w, "/base1/s"), "/base1/in1:0 /base1/in2:0")
+}
+
+fn t51(w: &World) -> bool {
+    is("T51 root", &list(w, "/"), "t u base1") && is("T51 base", &list(w, "/base1"), "a s out1") && is("T51 wires", &into(w, "/base1"), "")
+        && is("T51 t", &into(w, "/t"), "/base1:0") && is("T51 u", &into(w, "/u"), "/base1:0")
+        && yes("T51 place", at_place(w, "/base1", 100.0, 0.0) && at_place(w, "/base1/out1", 460.0, 45.0))
+}
+
+fn t52(w: &World) -> bool {
+    is("T52 root", &list(w, "/"), "y z o1 o2 base1") && is("T52 in", &list(w, "/base1"), "x m n in1 in2 out1 out2")
+        && is("T52 base", &into(w, "/base1"), "/y:0 /z:0") && is("T52 m", &into(w, "/base1/m"), "/base1/in2:0 /base1/x:0")
+        && is("T52 n", &into(w, "/base1/n"), "/base1/m:0 /base1/in1:0 /base1/x:0") && is("T52 o1", &into(w, "/o1"), "/base1:0")
+        && is("T52 o2", &into(w, "/o2"), "/base1:1")
+        && yes("T52 places", at_place(w, "/base1", 200.0, 100.0) && at_place(w, "/base1/in1", 140.0, 45.0) && at_place(w, "/base1/in2", -60.0, 90.0)
+            && at_place(w, "/base1/out1", 660.0, 45.0) && at_place(w, "/base1/out2", 460.0, 45.0))
+}
+
+fn t18_t33() -> bool {
+    let mut w = world();
+    mk(&mut w, "/", "testconstCHOP", "a");
+    mk(&mut w, "/", "testsumCHOP", "s");
+    mk(&mut w, "/", "testsumCHOP", "t");
+    if !yes("T18", wire(&mut w, "/a", 0, "/s", Some(0)) && wire(&mut w, "/a", 0, "/s", Some(1)) && wire(&mut w, "/s", 0, "/t", Some(0))
+        && wire(&mut w, "/a", 0, "/t", Some(1))) || !and_back(&mut w, &["/s"], "g", t18) { return false; }
+    let mut w = world();
+    mk(&mut w, "/", "testconstCHOP", "a");
+    mk(&mut w, "/", "testsumCHOP", "s");
+    yes("T33", wire(&mut w, "/a", 0, "/s", Some(0))) && and_back(&mut w, &["/a", "/s"], "g", t33)
+}
+
+fn t43_t51() -> bool {
+    let mut w = world();
+    mk(&mut w, "/", "testconstCHOP", "a");
+    mk(&mut w, "/", "testconstCHOP", "b");
+    for n in ["s", "t", "u"].iter() { mk(&mut w, "/", "testsumCHOP", n); }
+    if !yes("T43", wire(&mut w, "/b", 0, "/s", Some(0)) && wire(&mut w, "/a", 0, "/s", Some(1)) && wire(&mut w, "/s", 0, "/u", Some(0))
+        && wire(&mut w, "/t", 0, "/u", Some(1))) || !and_back(&mut w, &["/s", "/t"], "", t43) { return false; }
+    let mut w = world();
+    mk(&mut w, "/", "testconstCHOP", "a");
+    for n in ["s", "t", "u"].iter() { mk(&mut w, "/", "testsumCHOP", n); }
+    yes("T51", wire(&mut w, "/a", 0, "/s", Some(0)) && wire(&mut w, "/a", 0, "/s", Some(1)) && wire(&mut w, "/s", 0, "/t", Some(0))
+        && wire(&mut w, "/s", 0, "/u", Some(0)) && place(&mut w, "/s", 200.0, 0.0)) && and_back(&mut w, &["/s"], "", t51)
+}
+
+fn t52_all() -> bool {
+    let mut w = world();
+    for n in ["x", "y", "z"].iter() { mk(&mut w, "/", "testconstCHOP", n); }
+    for n in ["m", "n", "o1", "o2"].iter() { mk(&mut w, "/", "testsumCHOP", n); }
+    for (s, d, k) in [("/z", "/m", 0), ("/x", "/m", 1), ("/m", "/n", 0), ("/y", "/n", 1), ("/x", "/n", 2), ("/n", "/o1", 0), ("/m", "/o2", 0)].iter() {
+        if !yes("T52 wire", wire(&mut w, s, 0, d, Some(*k))) { return false; }
+    }
+    yes("T52", place(&mut w, "/x", 0.0, 300.0) && place(&mut w, "/y", 0.0, 150.0) && place(&mut w, "/m", 200.0, 0.0) && place(&mut w, "/n", 400.0, 0.0))
+        && and_back(&mut w, &["/m", "/n"], "", t52)
+}
+
+// T37 T42, current (R17), E2
+fn rest() -> bool {
+    let mut w = world();
+    mk(&mut w, "/", "testconstCHOP", "a");
+    mk(&mut w, "/", "testlastCHOP", "l");
+    if !yes("T37", set_text(&mut w, "/l", "op", "a")) { return false; }
+    let before = all(&w);
+    let m = w.mark();
+    if !yes("T37", col(&mut w, &["/l"], "g")) || !is("T37", &text(&w, "/g/l", "op"), "a") { return false; }
+    let step = w.take(m);
+    if !yes("T37 undo", w.revert(step).is_ok() && all(&w) == before) { return false; }
+    // the one that was current is taken: the new COMP is current
+    if !yes("current", col(&mut w, &["/a"], "g")) { return false; }
+    if !yes("current", w.current(w.root()) == Some(at(&w, "/g")) && w.current(at(&w, "/g")) == Some(at(&w, "/g/a"))) { return false; }
+    let before = all(&w);
+    yes("E2", !col(&mut w, &[], "h") && !col(&mut w, &["/x"], "h") && !col(&mut w, &["/l", "/g/a"], "h") && !col(&mut w, &["/"], "h")
+        && !col(&mut w, &["/local"], "h") && !col(&mut w, &["/l"], "a b") && all(&w) == before)
+        && yes("E3", col(&mut w, &["/g", "/g/a"], "h")) && is("E3", &list(&w, "/h"), "g")
+}
+
+// several outputs of one COMP, and a wire from outside onto a COMP that goes in
+fn comps() -> bool {
+    let mut w = world();
+    mk(&mut w, "/", "testconstCHOP", "a");
+    mk(&mut w, "/", "baseCOMP", "c");
+    mk(&mut w, "/c", "inCHOP", "i");
+    mk(&mut w, "/c", "outCHOP", "p");
+    mk(&mut w, "/c", "outCHOP", "q");
+    mk(&mut w, "/", "testsumCHOP", "s");
+    if !yes("wire", wire(&mut w, "/a", 0, "/c", Some(0)) && wire(&mut w, "/c", 1, "/s", None) && wire(&mut w, "/c", 0, "/s", None)) { return false; }
+    fn check(w: &World) -> bool {
+        is("in", &into(w, "/base1/c"), "/base1/in1:0") && is("on base", &into(w, "/base1"), "/a:0") && is("s", &into(w, "/s"), "/base1:1 /base1:0")
+            && is("out1", &into(w, "/base1/out1"), "/base1/c:0") && is("out2", &into(w, "/base1/out2"), "/base1/c:1")
+    }
+    and_back(&mut w, &["/c"], "", check)
+}
+
+fn main() -> u8 {
+    let mut bad = 0;
+    for (name, ok) in [("T18 T33", t18_t33()), ("T43 T51", t43_t51()), ("T52", t52_all()), ("rest", rest()), ("comps", comps())].iter() {
+        if !*ok { println!("collapse: {} failed", name); bad = 1; }
+    }
+    bad
+}

@@ -1,0 +1,214 @@
+// N R10 R11: the connectors of a COMP (one per In and Out operator inside) and the parent-child wires between 3D object
+// COMPs or panel COMPs. Which COMP types have those: a type whose `ins` are of family COMP with label `object` or
+// `panel`, one entry per connector on top.
+#![dialect(Rust)]
+use super::{cut_wires, Family, Link, Op, Pin, Val, World};
+use base::{Fail, ARG, MISSING};
+
+// an In (`in`) or Out (`out`) operator
+fn is_port(w: &World, op: Op, end: &str) -> bool {
+    match w.family(op) {
+        Some(f) => f != Family::Comp && w.type_name(op) == format!("{}{}", end, f.name()).as_str(),
+        None => false,
+    }
+}
+
+fn order_of(w: &World, op: Op) -> f64 {
+    match w.par(op, "connectorder") {
+        Some(Val::F(x)) => if x.is_nan() { 0.0 } else { x },
+        Some(Val::I(n)) => n as f64,
+        _ => 0.0,
+    }
+}
+
+fn digit(c: char) -> bool { c >= '0' && c <= '9' }
+
+// names with runs of digits compared as numbers, other characters by code point
+fn before(a: &str, b: &str) -> bool {
+    let mut x: Vec<char> = Vec::new();
+    for c in a.chars() { x.push(c); }
+    let mut y: Vec<char> = Vec::new();
+    for c in b.chars() { y.push(c); }
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    while i < x.len() && j < y.len() {
+        if digit(x[i]) && digit(y[j]) {
+            while i < x.len() && x[i] == '0' { i += 1; }
+            while j < y.len() && y[j] == '0' { j += 1; }
+            let mut e = i;
+            while e < x.len() && digit(x[e]) { e += 1; }
+            let mut f = j;
+            while f < y.len() && digit(y[f]) { f += 1; }
+            if e - i != f - j { return e - i < f - j; }
+            while i < e && j < f {
+                if x[i] != y[j] { return x[i] < y[j]; }
+                i += 1;
+                j += 1;
+            }
+        } else {
+            if x[i] != y[j] { return x[i] < y[j]; }
+            i += 1;
+            j += 1;
+        }
+    }
+    if i < x.len() { return false; }
+    if j < y.len() { return true; }
+    // same but for leading zeros
+    a < b
+}
+
+// the In or Out operators of c in connector order
+fn ports(w: &World, c: Op, end: &str) -> Vec<Op> {
+    let mut v: Vec<Op> = Vec::new();
+    for k in w.children(c).iter() {
+        if !is_port(w, *k, end) { continue; }
+        let o = order_of(w, *k);
+        let mut at: usize = 0;
+        while at < v.len() {
+            let p = order_of(w, v[at]);
+            if o < p || (o == p && before(w.name(*k), w.name(v[at]))) { break; }
+            at += 1;
+        }
+        v.insert(at, *k);
+    }
+    v
+}
+
+pub fn comp_inputs(w: &World, c: Op) -> Vec<Op> { ports(w, c, "in") }
+pub fn comp_outputs(w: &World, c: Op) -> Vec<Op> { ports(w, c, "out") }
+
+fn place_of(v: &Vec<Op>, op: Op) -> Option<usize> {
+    let mut i: usize = 0;
+    while i < v.len() {
+        if v[i] == op { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+// input connector k: how a wire to it is kept, and its family. None: op has no such input
+pub fn input_pin(w: &World, op: Op, k: usize) -> Option<(Pin, Family)> {
+    if w.family(op) == Some(Family::Comp) {
+        let v = comp_inputs(w, op);
+        if k >= v.len() { return None; }
+        return match w.family(v[k]) { Some(f) => Some((Pin::Of(v[k]), f)), None => None };
+    }
+    let d = match w.def(op) { Some(d) => d, None => return None };
+    if k < d.ins.len() { return Some((Pin::Nr(k), d.ins[k].family)); }
+    if d.many && d.ins.len() > 0 { return Some((Pin::Nr(k), d.ins[d.ins.len() - 1].family)); }
+    None
+}
+
+// output connector k, likewise. Of an unknown type only output 0 is known
+pub fn output_pin(w: &World, op: Op, k: usize) -> Option<(Pin, Family)> {
+    if w.family(op) == Some(Family::Comp) {
+        let v = comp_outputs(w, op);
+        if k >= v.len() { return None; }
+        return match w.family(v[k]) { Some(f) => Some((Pin::Of(v[k]), f)), None => None };
+    }
+    match w.def(op) {
+        Some(d) => if k < d.outs.len() { Some((Pin::Nr(k), d.outs[k])) } else { None },
+        None => if k == 0 { match w.family(op) { Some(f) => Some((Pin::Nr(0), f)), None => None } } else { None },
+    }
+}
+
+// number of the connector a wire is on; None: a parent-child connector
+pub fn input_number(w: &World, op: Op, at: Pin) -> Option<usize> {
+    match at {
+        Pin::Nr(i) => Some(i),
+        Pin::Of(x) => place_of(&comp_inputs(w, op), x),
+        _ => None,
+    }
+}
+
+pub fn output_number(w: &World, op: Op, out: Pin) -> Option<usize> {
+    match out {
+        Pin::Nr(i) => Some(i),
+        Pin::Of(x) => place_of(&comp_outputs(w, op), x),
+        _ => None,
+    }
+}
+
+// before an In or Out operator is deleted or moved away: the wires outside on its connector end (R10)
+pub(crate) fn port_leaves(w: &mut World, op: Op) -> Result<(), Fail> {
+    let c = match w.parent(op) { Some(c) => c, None => return Ok(()) };
+    if is_port(w, op, "in") {
+        let mut keep: Vec<Link> = Vec::new();
+        for l in w.links(c).iter() {
+            if l.at() != Pin::Of(op) { keep.push(l.clone()); }
+        }
+        if w.parent(c).is_some() { w.set_links(c, keep)?; }
+    }
+    if is_port(w, op, "out") {
+        let readers = w.readers(c);
+        for (r, _) in readers.iter() { cut_wires(w, *r, c, Some(Pin::Of(op)), false)?; }
+    }
+    Ok(())
+}
+
+fn fail<T>(code: i32, msg: &str) -> Result<T, Fail> {
+    Err(Fail { code: code, msg: String::from(msg) })
+}
+
+// `object`, `panel`; "": no parent-child connectors
+fn sort_of(w: &World, op: Op) -> &'static str {
+    match w.def(op) {
+        Some(d) => if d.family == Family::Comp && d.ins.len() > 0 && d.ins[0].family == Family::Comp { d.ins[0].label } else { "" },
+        None => "",
+    }
+}
+
+// the parent on connector `top` of child
+pub fn object_parent(w: &World, child: Op, top: usize) -> Option<Op> {
+    for l in w.links(child).iter() {
+        if l.at() == Pin::Top(top) {
+            return match l.from() { Some((p, _)) => Some(p), None => None };
+        }
+    }
+    None
+}
+
+// is `op` the operator `below`, or a parent of it over any number of parent-child wires
+fn parent_of(w: &World, op: Op, below: Op) -> bool {
+    let mut seen: Vec<Op> = vec![below];
+    let mut i: usize = 0;
+    while i < seen.len() {
+        if seen[i] == op { return true; }
+        for l in w.links(seen[i]).iter() {
+            if let Pin::Top(_) = l.at() {
+                if let Some((p, _)) = l.from() {
+                    if place_of(&seen, p).is_none() { seen.push(p); }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+// the links of child without the one on connector `top`
+fn without_top(w: &World, child: Op, top: usize) -> Vec<Link> {
+    let mut v: Vec<Link> = Vec::new();
+    for l in w.links(child).iter() {
+        if l.at() != Pin::Top(top) { v.push(l.clone()); }
+    }
+    v
+}
+
+// wire from the bottom of `parent` to connector `top` of `child`; a parent it has there is replaced
+pub fn set_object_parent(w: &mut World, child: Op, top: usize, parent: Op) -> Result<(), Fail> {
+    if !w.has(child) || !w.has(parent) { return fail(MISSING, "no such operator"); }
+    let sort = sort_of(w, child);
+    if sort == "" || sort_of(w, parent) != sort { return fail(ARG, "not two 3D or two panel components"); }
+    match w.def(child) { Some(d) => if top >= d.ins.len() { return fail(MISSING, "no such connector"); }, None => {} }
+    if parent_of(w, child, parent) { return fail(ARG, "that would be a ring"); }
+    let mut v = without_top(w, child, top);
+    v.push(Link::wire(Pin::Top(top), parent, Pin::Bottom(0)));
+    w.set_links(child, v)
+}
+
+pub fn clear_object_parent(w: &mut World, child: Op, top: usize) -> Result<(), Fail> {
+    if object_parent(w, child, top).is_none() { return fail(MISSING, "no wire there"); }
+    let v = without_top(w, child, top);
+    w.set_links(child, v)
+}

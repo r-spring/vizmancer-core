@@ -1,0 +1,783 @@
+// K R1 R5 R6 R8 R9 E1 E2, op.md 5-9: up-to-date test, ask and cook with a stack of its own. The world stands still
+// during one ask.
+#![dialect(Rust)]
+use super::{comp_outputs, find_path, 
+    About, Answer, Call, Cooked, Cx, Data, Earlier, End, Family, Flag, Host, Kind, Link, Memory, Next, Op, OpDef,
+    ParDef, Pin, Reads, Seen, State, Stop, Tl, TlPart, TlVal, Val, Versions, World, LOOP,
+};
+use base::Rate;
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
+
+// what `Seen::Outside` is called for Host::step: 1 -> 0 while the frame number stands is a change
+const STEP: &str = "\0step";
+
+// Frame number, absolute time, frames gone since the frame before (0 while time stands). n, rate: as in Rate::last
+#[derive(Clone, Copy, PartialEq)]
+pub struct Clock { pub frame: u64, pub time: f64, pub step: u32, pub n: i64, pub rate: Rate }
+
+// Seam for piece flagcook (K R15-R18), the only place where flags act on cooking.
+// Cook: as usual. Pass: bypassed, R15. Hold: the data stay, nothing is asked, R16 R17
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Gate { Cook, Pass, Hold }
+
+pub(crate) fn gate(_w: &World, _op: Op) -> Gate { Gate::Cook }
+
+// `inCHOP`, `outTOP` ..
+fn is_end(w: &World, op: Op, what: &str) -> bool {
+    match w.family(op) {
+        Some(f) => match w.type_name(op).strip_suffix(f.name()) { Some(s) => s == what, None => false },
+        None => false,
+    }
+}
+
+// Seam for core.parameters: value worked out. Until it is there: constant mode
+fn par_value(w: &World, op: Op, name: &str) -> Result<Option<Val>, String> { Ok(w.par(op, name)) }
+
+// operator and output whose data an output is: behind a COMP its Out operator (R7)
+fn behind(w: &World, op: Op, out: usize) -> Option<(Op, usize)> {
+    if !w.has(op) { return None; }
+    if w.family(op) != Some(Family::Comp) { return Some((op, out)); }
+    match comp_outputs(w, op).get(out) { Some(o) => Some((*o, 0)), None => None }
+}
+
+fn link_at(l: &Vec<Link>, at: Pin) -> Option<(Op, Pin)> {
+    // mostly in order
+    if let Pin::Nr(i) = at {
+        if let Some(k) = l.get(i) { if k.at() == at { return k.from(); } }
+    }
+    for k in l.iter() { if k.at() == at { return k.from(); } }
+    None
+}
+
+// wires of the repeating input, which starts at `first`
+fn wires(l: &Vec<Link>, first: usize) -> usize {
+    let mut n: usize = 0;
+    for k in l.iter() {
+        if let Pin::Nr(i) = k.at() { if i >= first && k.from().is_some() { n = n.saturating_add(1); } }
+    }
+    n
+}
+
+fn first_many(w: &World, op: Op) -> usize {
+    match w.def(op) { Some(d) => d.ins.len().saturating_sub(1), None => 0 }
+}
+
+fn empty_out(w: &World, op: Op, out: usize) -> Option<Data> {
+    match w.def(op) {
+        Some(d) => match d.outs.get(out) { Some(f) => Data::empty(*f), None => None },
+        None => match w.family(op) { Some(f) => if out == 0 { Data::empty(f) } else { None }, None => None },
+    }
+}
+
+fn about_of(w: &World, op: Op) -> About {
+    let mut a = About::NONE;
+    a.name = String::from(w.name(op));
+    a.path = w.path(op);
+    a.type_name = String::from(w.type_name(op));
+    if let Some(f) = w.family(op) { a.family = f; }
+    for f in Flag::ALL.iter() { if w.flag(op, *f) { a.flags.push(*f); } }
+    a.children = w.children(op);
+    a
+}
+
+// one thing read, with the frame number (Frame) or the bits of the time (Time) it was read at
+#[derive(Drop)]
+struct Note { seen: Seen, then: u64 }
+
+// what is kept of one operator
+#[derive(Drop)]
+struct Kept {
+    birth: u64,
+    outs: Vec<Option<Data>>, // None: empty
+    notes: Vec<Note>,
+    stale: bool, // out of date whatever the notes say
+    passed: bool, // the last cook was Gate::Pass
+    busy: bool, // on the stack: being tested or cooking
+    checked: u64, // ask in which it was found or made up to date
+    ring: bool, // a request came back to it since its test began
+    cooks: u64,
+    frame: Option<u64>,
+    error: Option<String>,
+    warnings: Vec<String>,
+    info: Vec<(String, Val)>,
+    memory: Memory,
+    pressed: Vec<usize>, // and not taken yet
+}
+
+// one operator on the stack
+#[derive(Drop)]
+enum Job {
+    Want(Op),
+    // next note to test, links of the operator
+    Test(Op, usize, Vec<Link>),
+    Cook(Box<Work>),
+}
+
+#[derive(Drop)]
+struct Work { op: Op, pass: bool, reads: Reads, links: Vec<Link> }
+
+enum Found { Same, Changed, First(Op), Ring }
+
+// All that cooking keeps beside the world.
+pub struct Cooks {
+    clock: Clock,
+    turn: u64, // frames run
+    pass: u64, // asks
+    kept: HashMap<Op, Kept>,
+    versions: Versions,
+    outside: HashMap<String, u64>,
+    services: Vec<(TypeId, Box<dyn Any>)>,
+    pub(crate) earlier: Earlier,
+}
+
+impl Cooks {
+    pub fn new(clock: Clock) -> Cooks {
+        Cooks {
+            clock: clock, turn: 1, pass: 0, kept: HashMap::new(), versions: Versions::new(), outside: HashMap::new(),
+            services: Vec::new(), earlier: Earlier::new(),
+        }
+    }
+
+    pub fn clock(&self) -> Clock { self.clock }
+
+    // R3 step 1: a new frame, also while time stands. Lets go of operators that are gone
+    pub fn tick(&mut self, w: &World, clock: Clock) {
+        self.clock = clock;
+        self.turn = self.turn.saturating_add(1);
+        let mut gone: Vec<Op> = Vec::new();
+        for (op, k) in self.kept.iter() { if w.birth(*op) != k.birth { gone.push(*op); } }
+        for op in gone.iter() { self.kept.remove(op); }
+    }
+
+    // after every set of a parameter: there and back again is a change too (T32)
+    pub fn par_set(&mut self, w: &World, op: Op, name: &str) { self.par_version(w, op, name); }
+
+    // pulse or momentary parameter p of op pressed
+    pub fn press(&mut self, w: &World, op: Op, p: usize) {
+        if let Some(k) = self.keep(w, op) {
+            if !k.pressed.contains(&p) { k.pressed.push(p); }
+            self.outside_changed(&press_key(op, p));
+        }
+    }
+
+    // a file or device has something new
+    pub fn outside_changed(&mut self, name: &str) {
+        let n = self.outside_version(name);
+        self.outside.insert(String::from(name), n.saturating_add(1));
+    }
+
+    // op is out of date, its data stay until it cooks (R18)
+    pub fn stale(&mut self, w: &World, op: Op) { if let Some(k) = self.keep(w, op) { k.stale = true; } }
+
+    // replaces one of the same type
+    pub fn set_service<T: Any>(&mut self, v: T) {
+        let t = TypeId::of::<T>();
+        let mut rest: Vec<(TypeId, Box<dyn Any>)> = Vec::new();
+        for s in std::mem::replace(&mut self.services, Vec::new()) { if s.0 != t { rest.push(s); } }
+        rest.push((t, Box::new(v)));
+        self.services = rest;
+    }
+
+    // what a reader would get now, without cooking. None: no such output
+    pub fn data(&self, w: &World, op: Op, out: usize) -> Option<Data> {
+        let (src, k) = behind(w, op, out)?;
+        self.had(w, src, k)
+    }
+
+    // cooks since the operator was made
+    pub fn cooks(&self, w: &World, op: Op) -> u64 { match self.look(w, op) { Some(k) => k.cooks, None => 0 } }
+    // frame number of the last one
+    pub fn last_cook(&self, w: &World, op: Op) -> Option<u64> { match self.look(w, op) { Some(k) => k.frame, None => None } }
+    pub fn error(&self, w: &World, op: Op) -> Option<String> { match self.look(w, op) { Some(k) => k.error.clone(), None => None } }
+    pub fn warnings(&self, w: &World, op: Op) -> Vec<String> {
+        match self.look(w, op) { Some(k) => k.warnings.clone(), None => Vec::new() }
+    }
+    pub fn info(&self, w: &World, op: Op) -> Vec<(String, Val)> {
+        match self.look(w, op) { Some(k) => k.info.clone(), None => Vec::new() }
+    }
+
+    // R1: op is up to date after this. A COMP: its Out operators
+    pub fn ask(&mut self, w: &World, op: Op) {
+        self.pass = self.pass.saturating_add(1);
+        let mut stack: Vec<Job> = Vec::new();
+        if w.family(op) == Some(Family::Comp) {
+            for o in comp_outputs(w, op).iter().rev() { stack.push(Job::Want(*o)); }
+        } else {
+            stack.push(Job::Want(op));
+        }
+        while let Some(j) = stack.pop() {
+            match j {
+                Job::Want(op) => self.want(w, op, &mut stack),
+                Job::Test(op, at, links) => self.test(w, op, at, links, &mut stack),
+                Job::Cook(c) => self.start(w, c, &mut stack),
+            }
+        }
+    }
+
+    fn look(&self, w: &World, op: Op) -> Option<&Kept> {
+        match self.kept.get(&op) { Some(k) => if k.birth == w.birth(op) { Some(k) } else { None }, None => None }
+    }
+
+    // made if there is none; None: no such operator
+    fn keep(&mut self, w: &World, op: Op) -> Option<&mut Kept> {
+        if !w.has(op) { return None; }
+        if self.look(w, op).is_none() {
+            self.kept.insert(op, Kept {
+                birth: w.birth(op), outs: Vec::new(), notes: Vec::new(), stale: true, passed: false, busy: false, checked: 0,
+                ring: false, cooks: 0, frame: None, error: None, warnings: Vec::new(), info: Vec::new(),
+                memory: Memory::new(), pressed: Vec::new(),
+            });
+        }
+        self.kept.get_mut(&op)
+    }
+
+    fn had(&self, w: &World, op: Op, out: usize) -> Option<Data> {
+        if let Some(k) = self.look(w, op) {
+            if let Some(Some(d)) = k.outs.get(out) { return Some(d.clone()); }
+        }
+        empty_out(w, op, out)
+    }
+
+    pub(crate) fn outs(&self, w: &World, op: Op) -> Vec<Option<Data>> {
+        match self.look(w, op) { Some(k) => k.outs.clone(), None => Vec::new() }
+    }
+
+    // nothing cooked since its birth: 0
+    fn version(&self, w: &World, op: Op) -> u64 {
+        match self.look(w, op) { Some(k) => if k.cooks > 0 { self.versions.data(op) } else { 0 }, None => 0 }
+    }
+
+    // 0: no such parameter
+    fn par_version(&mut self, w: &World, op: Op, name: &str) -> u64 {
+        match par_value(w, op, name) {
+            Ok(Some(v)) => self.versions.par(op, name, &v),
+            Ok(None) => 0,
+            Err(t) => self.versions.par(op, name, &Val::S(t)),
+        }
+    }
+
+    // `/` is in no name of a parameter
+    fn about_version(&mut self, w: &World, op: Op) -> u64 {
+        if !w.has(op) { return 0; }
+        let a = about_of(w, op);
+        let mut s = format!("{} {}", a.path, a.type_name);
+        for f in a.flags.iter() { s.push(' '); s.push_str(f.name()); }
+        for o in a.children.iter() { s.push_str(&format!(" {}", o.id().raw())); }
+        self.versions.par(op, "/about", &Val::S(s))
+    }
+
+    fn outside_version(&self, name: &str) -> u64 {
+        if name == STEP { return self.clock.step as u64; }
+        match self.outside.get(name) { Some(n) => *n, None => 0 }
+    }
+
+    fn busy(&self, op: Op) -> bool { match self.kept.get(&op) { Some(k) => k.busy, None => false } }
+    fn checked(&self, op: Op) -> bool { match self.kept.get(&op) { Some(k) => k.checked == self.pass, None => false } }
+
+    fn want(&mut self, w: &World, op: Op, stack: &mut Vec<Job>) {
+        let pass = self.pass;
+        let g = gate(w, op);
+        let k = match self.keep(w, op) { Some(k) => k, None => return };
+        if k.checked == pass || k.busy { return; }
+        if g == Gate::Hold { k.checked = pass; return; }
+        k.busy = true;
+        k.ring = false;
+        if k.passed != (g == Gate::Pass) { k.stale = true; }
+        if k.stale { self.begin(w, op, stack); } else { stack.push(Job::Test(op, 0, w.links(op))); }
+    }
+
+    // R5
+    fn test(&mut self, w: &World, op: Op, at: usize, links: Vec<Link>, stack: &mut Vec<Job>) {
+        let mut at = at;
+        loop {
+            let note = match self.kept.get(&op) {
+                Some(k) => match k.notes.get(at) { Some(n) => Some((n.seen.clone(), n.then)), None => None },
+                None => return,
+            };
+            let (seen, then) = match note {
+                Some(n) => n,
+                None => {
+                    let pass = self.pass;
+                    if let Some(k) = self.kept.get_mut(&op) {
+                        k.busy = false;
+                        k.checked = pass;
+                        if k.ring && !k.warnings.contains(&String::from(LOOP)) { k.warnings.push(String::from(LOOP)); }
+                    }
+                    return;
+                }
+            };
+            match self.compare(w, op, &seen, then, &links) {
+                Found::Same => {}
+                Found::Changed => { self.begin(w, op, stack); return; }
+                Found::First(src) => {
+                    stack.push(Job::Test(op, at, links));
+                    stack.push(Job::Want(src));
+                    return;
+                }
+                // R12: from now on it has read the frame number instead
+                Found::Ring => {
+                    let now = self.clock.frame;
+                    if let Some(k) = self.kept.get_mut(&op) {
+                        if at < k.notes.len() { k.notes[at] = Note { seen: Seen::Frame, then: now }; }
+                    }
+                }
+            }
+            at = at.saturating_add(1);
+        }
+    }
+
+    fn compare(&mut self, w: &World, op: Op, seen: &Seen, then: u64, links: &Vec<Link>) -> Found {
+        let same = match seen {
+            Seen::Wire(o, at, from) => (if *o == op { link_at(links, *at) } else { link_at(&w.links(*o), *at) }) == *from,
+            Seen::Wires(_, n) => wires(links, first_many(w, op)) == *n,
+            Seen::Path(text, from, found) => find_path(w, *from, text.as_str()) == *found,
+            Seen::Data(o, out, src, version) => {
+                let now = match behind(w, *o, *out) { Some((s, _)) => s, None => *o };
+                if now != *src { return Found::Changed; }
+                if !w.has(now) { return if *version == 0 { Found::Same } else { Found::Changed }; }
+                let ring = self.busy(now);
+                if ring { self.came_back(now); } else if !self.checked(now) { return Found::First(now); }
+                if self.version(w, now) != *version { return Found::Changed; }
+                if ring { return Found::Ring; }
+                true
+            }
+            Seen::Par(o, name, version) => self.par_version(w, *o, name.as_str()) == *version,
+            Seen::About(o, version) => self.about_version(w, *o) == *version,
+            Seen::Frame => self.clock.frame == then,
+            Seen::Time => self.clock.time.to_bits() == then,
+            // core.time is not there yet
+            Seen::Timeline(_, _, _) => false,
+            Seen::Outside(name, version) => self.outside_version(name.as_str()) == *version,
+        };
+        if same { Found::Same } else { Found::Changed }
+    }
+
+    fn came_back(&mut self, op: Op) { if let Some(k) = self.kept.get_mut(&op) { k.ring = true; } }
+
+    fn begin(&mut self, w: &World, op: Op, stack: &mut Vec<Job>) {
+        let turn = self.turn;
+        let pass = gate(w, op) == Gate::Pass;
+        if let Some(k) = self.kept.get_mut(&op) { k.memory.begin(turn); }
+        stack.push(Job::Cook(Box::new(Work { op: op, pass: pass, reads: Reads::new(), links: w.links(op) })));
+    }
+
+    // one start of a cook
+    fn start(&mut self, w: &World, work: Box<Work>, stack: &mut Vec<Job>) {
+        let mut work = work;
+        let op = work.op;
+        let first = work.reads.start();
+        let mut wants: Vec<Op> = Vec::new();
+        let cooked = match first {
+            Err(s) => nothing(Err(s)),
+            Ok(()) => {
+                let old = match self.kept.get_mut(&op) { Some(k) => k.memory.lend(), None => None };
+                let c = {
+                    let inner: &mut Work = &mut *work;
+                    let pass = inner.pass;
+                    let mut run = Run { w: w, c: self, op: op, links: &inner.links, reads: &mut inner.reads, wants: &mut wants };
+                    run.cook(pass, &old)
+                };
+                if let Some(k) = self.kept.get_mut(&op) { k.memory.back(old); }
+                c
+            }
+        };
+        match work.reads.end(&cooked.end) {
+            End::Restart => {
+                stack.push(Job::Cook(work));
+                while let Some(o) = wants.pop() { stack.push(Job::Want(o)); }
+            }
+            End::Done => self.finish(w, &work, cooked, None),
+            End::Fail(t) => self.finish(w, &work, cooked, Some(t)),
+        }
+    }
+
+    // R7 R10
+    fn finish(&mut self, w: &World, work: &Work, c: Cooked, error: Option<String>) {
+        let op = work.op;
+        let clock = self.clock;
+        let pass = self.pass;
+        let mut c = c;
+        let failed = error.is_some();
+        let same = !failed && (c.keep || (c.spare && self.same_outs(w, op, &c.outs)));
+        let k = match self.kept.get_mut(&op) { Some(k) => k, None => return };
+        let first = k.cooks == 0;
+        let mut notes: Vec<Note> = Vec::new();
+        for s in work.reads.seen().iter() {
+            let then = match s { Seen::Time => clock.time.to_bits(), _ => clock.frame };
+            notes.push(Note { seen: s.clone(), then: then });
+        }
+        if c.again { notes.push(Note { seen: Seen::Frame, then: clock.frame }); }
+        k.notes = notes;
+        if failed { k.outs = Vec::new(); } else if !c.keep { k.outs = std::mem::replace(&mut c.outs, Vec::new()); }
+        k.warnings = Vec::new();
+        if k.ring { k.warnings.push(String::from(LOOP)); }
+        for t in c.warnings.iter() { k.warnings.push(t.clone()); }
+        k.info = c.info;
+        if !failed && !work.pass { k.memory.end(c.state); }
+        k.error = error;
+        let taken = work.reads.pulses();
+        let mut left: Vec<usize> = Vec::new();
+        for p in k.pressed.iter() { if !taken.contains(p) { left.push(*p); } }
+        k.pressed = left;
+        k.cooks = k.cooks.saturating_add(1);
+        k.frame = Some(clock.frame);
+        k.stale = false;
+        k.passed = work.pass;
+        k.busy = false;
+        k.checked = pass;
+        self.versions.cooked(op, same && !first);
+    }
+
+    fn same_outs(&self, w: &World, op: Op, new: &Vec<Option<Data>>) -> bool {
+        let mut i: usize = 0;
+        while i < new.len() {
+            let now = match &new[i] { Some(d) => Some(d.clone()), None => empty_out(w, op, i) };
+            let same = match (&now, &self.had(w, op, i)) { (Some(a), Some(b)) => a.same(b), (None, None) => true, _ => false };
+            if !same { return false; }
+            i = i.saturating_add(1);
+        }
+        true
+    }
+}
+
+fn nothing(end: Result<(), Stop>) -> Cooked {
+    Cooked {
+        end: end, outs: Vec::new(), keep: false, spare: false, again: false, warnings: Vec::new(), info: Vec::new(), state: None,
+    }
+}
+
+fn wrong<T>() -> Result<T, Stop> { Err(Stop::Fail(String::from("wrong answer"))) }
+
+// one start of a cook of `op`
+struct Run<'a> {
+    w: &'a World,
+    c: &'a mut Cooks,
+    op: Op,
+    links: &'a Vec<Link>,
+    reads: &'a mut Reads,
+    wants: &'a mut Vec<Op>, // those to ask before the next start
+}
+
+impl<'a> Run<'a> {
+    fn cook(&mut self, pass: bool, old: &Option<Box<dyn State>>) -> Cooked {
+        if pass { return self.pass_on(); }
+        let def = match self.w.def(self.op) {
+            Some(d) => d,
+            // N E1
+            None => return nothing(Err(Stop::Fail(String::from("unknown type")))),
+        };
+        let state: Option<&dyn State> = match old { Some(b) => Some(&**b), None => None };
+        let mut cx = Cx::new(self, state, def);
+        let r = (def.cook)(&mut cx);
+        cx.done(r)
+    }
+
+    // R15
+    fn pass_on(&mut self) -> Cooked {
+        let d = match self.input(0) { Ok(d) => d, Err(s) => return nothing(Err(s)) };
+        let mut c = nothing(Ok(()));
+        if let Some(def) = self.w.def(self.op) {
+            for f in def.outs.iter() {
+                c.outs.push(match &d { Some(d) => if d.family() == *f { Some(d.clone()) } else { None }, None => None });
+            }
+        }
+        c
+    }
+
+    // Data of an output. Noted, or its operator is put on `wants`
+    fn fetch(&mut self, op: Op, out: usize, seen: &mut Vec<Seen>) -> Option<Data> {
+        let (src, k) = match behind(self.w, op, out) {
+            Some(s) => s,
+            None => { seen.push(Seen::Data(op, out, op, 0)); return None; }
+        };
+        if self.c.busy(src) {
+            // R12
+            self.c.came_back(src);
+            seen.push(Seen::Frame);
+        } else if self.c.checked(src) {
+            seen.push(Seen::Data(op, out, src, self.c.version(self.w, src)));
+        } else {
+            if !self.wants.contains(&src) { self.wants.push(src); }
+            return None;
+        }
+        self.c.had(self.w, src, k)
+    }
+
+    fn fetch_wire(&mut self, from: Option<(Op, Pin)>, seen: &mut Vec<Seen>) -> Option<Data> {
+        match from {
+            Some((s, Pin::Nr(k))) => self.fetch(s, k, seen),
+            Some((_, Pin::Of(o))) => self.fetch(o, 0, seen),
+            _ => None,
+        }
+    }
+
+    // input i; for an In operator first its connector outside (N R22)
+    fn wired(&mut self, i: usize, seen: &mut Vec<Seen>) -> Option<(Op, Pin)> {
+        if i == 0 && is_end(self.w, self.op, "in") {
+            if let Some(p) = self.w.parent(self.op) {
+                let at = Pin::Of(self.op);
+                let from = link_at(&self.w.links(p), at);
+                seen.push(Seen::Wire(p, at, from));
+                if from.is_some() { return from; }
+            }
+        }
+        let at = Pin::Nr(i);
+        let from = link_at(self.links, at);
+        seen.push(Seen::Wire(self.op, at, from));
+        from
+    }
+
+    // full name of a parameter of this operator
+    fn called(&self, p: usize, b: Option<usize>) -> Result<(&'static ParDef, String), Stop> {
+        let no = Stop::Fail(String::from("no such parameter"));
+        let def = match self.w.def(self.op) { Some(d) => d, None => return Err(no) };
+        let d = match def.par(p) { Some(d) => d, None => return Err(no) };
+        match (d.seq, b) {
+            (None, None) => Ok((d, String::from(d.name))),
+            (Some(s), Some(b)) => match def.par(s) { Some(q) => Ok((d, format!("{}{}{}", q.name, b, d.name))), None => Err(no) },
+            _ => Err(no),
+        }
+    }
+
+    // noted; Fail as op.md 4
+    fn value(&mut self, name: &str, seen: &mut Vec<Seen>) -> Result<Val, Stop> {
+        seen.push(Seen::Par(self.op, String::from(name), self.c.par_version(self.w, self.op, name)));
+        match par_value(self.w, self.op, name) {
+            Ok(Some(v)) => Ok(v),
+            Ok(None) => Err(Stop::Fail(format!("parameter {}: not there", name))),
+            Err(t) => Err(Stop::Fail(format!("parameter {}: {}", name, t))),
+        }
+    }
+
+    fn fitting(&mut self, d: &ParDef, name: &str, seen: &mut Vec<Seen>) -> Result<Val, Stop> {
+        match entry(d, self.value(name, seen)?) {
+            Some(v) => Ok(v),
+            None => Err(Stop::Fail(format!("parameter {}: no such entry", name))),
+        }
+    }
+
+    fn text_of(&mut self, p: usize, seen: &mut Vec<Seen>) -> Result<String, Stop> {
+        let (_, name) = self.called(p, None)?;
+        match self.value(&name, seen)? { Val::S(s) => Ok(s), _ => wrong() }
+    }
+
+    // a Fail is an answer too: what was seen for it counts (R10)
+    fn give<T>(&mut self, c: Call, r: Result<(T, Answer), Stop>, seen: Vec<Seen>) -> Result<T, Stop> {
+        if self.wants.len() > 0 {
+            self.reads.wait();
+            return Err(Stop::Ask);
+        }
+        match r {
+            Ok((v, a)) => { self.reads.done(c, a, seen); Ok(v) }
+            Err(s) => { self.reads.done(c, Answer::Val(None), seen); Err(s) }
+        }
+    }
+
+    fn clocked(&mut self, c: Call, a: Answer, seen: Vec<Seen>) -> Option<Answer> {
+        match self.reads.next(&c) {
+            Ok(Next::Known(a)) => Some(a),
+            Ok(Next::Work) => { self.reads.done(c, a.clone(), seen); Some(a) }
+            Err(_) => None,
+        }
+    }
+}
+
+impl<'a> Host for Run<'a> {
+    fn input(&mut self, i: usize) -> Result<Option<Data>, Stop> {
+        let c = Call::Input(i);
+        match self.reads.next(&c)? { Next::Known(Answer::Data(d)) => return Ok(d), Next::Known(_) => return wrong(), Next::Work => {} }
+        let mut seen: Vec<Seen> = Vec::new();
+        let from = self.wired(i, &mut seen);
+        let d = self.fetch_wire(from, &mut seen);
+        self.give(c, Ok((d.clone(), Answer::Data(d))), seen)
+    }
+
+    fn inputs(&mut self) -> Result<usize, Stop> {
+        let c = Call::Inputs;
+        match self.reads.next(&c)? { Next::Known(Answer::Count(n)) => return Ok(n), Next::Known(_) => return wrong(), Next::Work => {} }
+        let n = wires(self.links, first_many(self.w, self.op));
+        self.give(c, Ok((n, Answer::Count(n))), vec![Seen::Wires(self.op, n)])
+    }
+
+    fn all(&mut self) -> Result<Vec<Option<Data>>, Stop> {
+        let c = Call::All;
+        match self.reads.next(&c)? { Next::Known(Answer::All(v)) => return Ok(v), Next::Known(_) => return wrong(), Next::Work => {} }
+        let first = first_many(self.w, self.op);
+        let n = wires(self.links, first);
+        let mut seen: Vec<Seen> = vec![Seen::Wires(self.op, n)];
+        let mut v: Vec<Option<Data>> = Vec::new();
+        while v.len() < n {
+            let from = self.wired(first.saturating_add(v.len()), &mut seen);
+            v.push(self.fetch_wire(from, &mut seen));
+        }
+        self.give(c, Ok((v.clone(), Answer::All(v))), seen)
+    }
+
+    fn par(&mut self, p: usize, b: Option<usize>) -> Result<Val, Stop> {
+        let c = Call::Par(p, b);
+        let (d, name) = self.called(p, b)?;
+        match self.reads.next(&c)? {
+            Next::Known(Answer::Val(Some(v))) => return Ok(v),
+            // failed in the start before, fails again with the same text
+            Next::Known(_) => return self.fitting(d, &name, &mut Vec::new()),
+            Next::Work => {}
+        }
+        let mut seen: Vec<Seen> = Vec::new();
+        let r = match self.fitting(d, &name, &mut seen) { Ok(v) => Ok((v.clone(), Answer::Val(Some(v)))), Err(s) => Err(s) };
+        self.give(c, r, seen)
+    }
+
+    fn blocks(&mut self, p: usize) -> Result<usize, Stop> {
+        let c = Call::Blocks(p);
+        let (_, name) = self.called(p, None)?;
+        match self.reads.next(&c)? { Next::Known(Answer::Count(n)) => return Ok(n), Next::Known(_) => return wrong(), Next::Work => {} }
+        let mut seen: Vec<Seen> = Vec::new();
+        let r = match self.value(&name, &mut seen) {
+            Ok(Val::I(n)) => { let n = if n > 0 { n as usize } else { 0 }; Ok((n, Answer::Count(n))) }
+            Ok(_) => wrong(),
+            Err(s) => Err(s),
+        };
+        self.give(c, r, seen)
+    }
+
+    // The press counts, not that it was taken: no second cook for the way back to 0
+    fn pulsed(&mut self, p: usize) -> Result<bool, Stop> {
+        let c = Call::Pulsed(p);
+        match self.reads.next(&c)? { Next::Known(Answer::Bool(b)) => return Ok(b), Next::Known(_) => return wrong(), Next::Work => {} }
+        let on = match self.c.look(self.w, self.op) { Some(k) => k.pressed.contains(&p), None => false };
+        let key = press_key(self.op, p);
+        let n = self.c.outside_version(&key);
+        self.give(c, Ok((on, Answer::Bool(on))), vec![Seen::Outside(key, n)])
+    }
+
+    fn find(&mut self, p: usize) -> Result<Option<Op>, Stop> {
+        let c = Call::Find(p);
+        match self.reads.next(&c)? { Next::Known(Answer::Op(o)) => return Ok(o), Next::Known(_) => return wrong(), Next::Work => {} }
+        let mut seen: Vec<Seen> = Vec::new();
+        let r = match self.text_of(p, &mut seen) {
+            Ok(t) => {
+                let o = find_path(self.w, self.op, &t);
+                seen.push(Seen::Path(t, self.op, o));
+                Ok((o, Answer::Op(o)))
+            }
+            Err(s) => Err(s),
+        };
+        self.give(c, r, seen)
+    }
+
+    // paths with blanks between; one with `/` at its end finds nothing (N R5). Patterns come with core.parameters
+    fn finds(&mut self, p: usize) -> Result<Vec<Op>, Stop> {
+        let c = Call::Finds(p);
+        match self.reads.next(&c)? { Next::Known(Answer::Ops(v)) => return Ok(v), Next::Known(_) => return wrong(), Next::Work => {} }
+        let mut seen: Vec<Seen> = Vec::new();
+        let r = match self.text_of(p, &mut seen) {
+            Ok(t) => {
+                let mut v: Vec<Op> = Vec::new();
+                for one in t.split_whitespace() {
+                    if one.len() > 1 && one.ends_with("/") { continue; }
+                    let o = find_path(self.w, self.op, one);
+                    seen.push(Seen::Path(String::from(one), self.op, o));
+                    if let Some(o) = o { if !v.contains(&o) { v.push(o); } }
+                }
+                Ok((v.clone(), Answer::Ops(v)))
+            }
+            Err(s) => Err(s),
+        };
+        self.give(c, r, seen)
+    }
+
+    fn data(&mut self, op: Op, out: usize) -> Result<Option<Data>, Stop> {
+        let c = Call::Data(op, out);
+        match self.reads.next(&c)? { Next::Known(Answer::Data(d)) => return Ok(d), Next::Known(_) => return wrong(), Next::Work => {} }
+        let mut seen: Vec<Seen> = Vec::new();
+        let d = self.fetch(op, out, &mut seen);
+        self.give(c, Ok((d.clone(), Answer::Data(d))), seen)
+    }
+
+    // R13
+    fn last(&mut self, op: Op, out: usize) -> Result<Option<Data>, Stop> {
+        let c = Call::Last(op, out);
+        match self.reads.next(&c)? { Next::Known(Answer::Data(d)) => return Ok(d), Next::Known(_) => return wrong(), Next::Work => {} }
+        let d = match behind(self.w, op, out) {
+            Some((src, k)) => {
+                self.c.earlier.want(src);
+                match self.c.earlier.get(src, self.w.birth(src), k) { Some(d) => Some(d), None => empty_out(self.w, src, k) }
+            }
+            None => None,
+        };
+        self.give(c, Ok((d.clone(), Answer::Data(d))), vec![Seen::Frame])
+    }
+
+    fn par_of(&mut self, op: Op, name: &str) -> Result<Option<Val>, Stop> {
+        let c = Call::ParOf(op, String::from(name));
+        match self.reads.next(&c)? { Next::Known(Answer::Val(v)) => return Ok(v), Next::Known(_) => return wrong(), Next::Work => {} }
+        let seen = vec![Seen::Par(op, String::from(name), self.c.par_version(self.w, op, name))];
+        let r = match par_value(self.w, op, name) {
+            Ok(v) => Ok((v.clone(), Answer::Val(v))),
+            Err(t) => Err(Stop::Fail(format!("parameter {}: {}", name, t))),
+        };
+        self.give(c, r, seen)
+    }
+
+    fn about(&mut self, op: Op) -> Result<About, Stop> {
+        let c = Call::About(op);
+        match self.reads.next(&c)? { Next::Known(Answer::About(a)) => return Ok(a), Next::Known(_) => return wrong(), Next::Work => {} }
+        let a = about_of(self.w, op);
+        let seen = vec![Seen::About(op, self.c.about_version(self.w, op))];
+        self.give(c, Ok((a.clone(), Answer::About(a))), seen)
+    }
+
+    fn frame(&mut self) -> u64 {
+        let now = self.c.clock.frame;
+        match self.clocked(Call::Frame, Answer::Frame(now), vec![Seen::Frame]) { Some(Answer::Frame(n)) => n, _ => now }
+    }
+
+    fn time(&mut self) -> f64 {
+        let now = self.c.clock.time;
+        match self.clocked(Call::Time, Answer::Time(now), vec![Seen::Time]) { Some(Answer::Time(t)) => t, _ => now }
+    }
+
+    fn step(&mut self) -> u32 {
+        let now = self.c.clock.step;
+        let seen = vec![Seen::Frame, Seen::Outside(String::from(STEP), now as u64)];
+        match self.clocked(Call::Step, Answer::Step(now), seen) { Some(Answer::Step(n)) => n, _ => now }
+    }
+
+    fn slice(&mut self, rate: Rate) -> Option<(i64, i64)> {
+        let k = self.c.clock;
+        let now = if k.step == 0 { None } else {
+            match (Rate::last(k.n.saturating_sub(k.step as i64), rate, k.rate), Rate::last(k.n, rate, k.rate)) {
+                (Some(a), Some(b)) => if a < b { Some((a.saturating_add(1), b)) } else { None },
+                _ => None,
+            }
+        };
+        let seen = vec![Seen::Frame, Seen::Outside(String::from(STEP), k.step as u64)];
+        match self.clocked(Call::Slice(rate), Answer::Slice(now), seen) { Some(Answer::Slice(s)) => s, _ => now }
+    }
+
+    // core.time comes later
+    fn timeline(&mut self, _op: Option<Op>) -> Result<Tl, Stop> { Err(Stop::Fail(String::from("no timeline yet"))) }
+    fn tl(&mut self, _t: Tl, _part: TlPart) -> Result<TlVal, Stop> { Err(Stop::Fail(String::from("no timeline yet"))) }
+
+    // none in a start that ends in Ask: nothing of it may go outside
+    fn service(&mut self, t: TypeId) -> Option<&mut dyn Any> {
+        self.reads.close();
+        if self.wants.len() > 0 { return None; }
+        for s in self.c.services.iter_mut() { if s.0 == t { return Some(&mut *s.1); } }
+        None
+    }
+}
+
+fn press_key(op: Op, p: usize) -> String { format!("\0press {} {}", op.id().raw(), p) }
+
+// as Host::par gives it: a menu with fixed entries by number. None: no such entry
+fn entry(d: &ParDef, v: Val) -> Option<Val> {
+    if d.kind != Kind::Menu || d.menu.len() == 0 { return Some(v); }
+    let mut i: i64 = 0;
+    for e in d.menu.iter() {
+        if v == Val::S(String::from(e.0)) { return Some(Val::I(i)); }
+        i = i.saturating_add(1);
+    }
+    None
+}

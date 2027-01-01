@@ -1,0 +1,140 @@
+// Shared by the tests of the network pieces: test types and shortcuts by path. They are one program, so the others
+// reach this one by `super::t_net`.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use graph::*;
+
+const TEXTS: &[ParDef] = &[
+    ParDef { name: "label", kind: Kind::Str, default: Def::S(""), ..ParDef::NONE },
+    ParDef { name: "connectorder", ..ParDef::NONE },
+];
+const CHOP_IN: &[InDef] = &[InDef { family: Family::Chop, need: false, label: "" }];
+const OBJECT: &[InDef] = &[InDef { family: Family::Comp, need: false, label: "object" }];
+const PANEL: &[InDef] = &[InDef { family: Family::Comp, need: false, label: "panel" }];
+const PANELS: &[InDef] = &[InDef { family: Family::Comp, need: false, label: "panel" }, InDef { family: Family::Comp, need: false, label: "panel" }];
+
+static BASE: OpDef = OpDef { name: "baseCOMP", ..OpDef::NONE };
+static OBJ: OpDef = OpDef { name: "testobjectCOMP", ins: OBJECT, outs: &[Family::Comp], ..OpDef::NONE };
+static PAN: OpDef = OpDef { name: "testpanelCOMP", ins: PANEL, outs: &[Family::Comp], ..OpDef::NONE };
+static TWO: OpDef = OpDef { name: "testtwoCOMP", ins: PANELS, outs: &[Family::Comp], ..OpDef::NONE };
+static IN: OpDef = OpDef { name: "inCHOP", family: Family::Chop, ins: CHOP_IN, outs: &[Family::Chop], pars: TEXTS, ..OpDef::NONE };
+static OUT: OpDef = OpDef { name: "outCHOP", family: Family::Chop, ins: CHOP_IN, outs: &[Family::Chop], pars: TEXTS, ..OpDef::NONE };
+static CONST: OpDef = OpDef {
+    name: "testconstCHOP", family: Family::Chop, outs: &[Family::Chop],
+    pars: &[ParDef { name: "value", default: Def::F(1.0), ..ParDef::NONE }], ..OpDef::NONE
+};
+static SUM: OpDef = OpDef { name: "testsumCHOP", family: Family::Chop, ins: CHOP_IN, many: true, outs: &[Family::Chop], ..OpDef::NONE };
+static FAILS: OpDef = OpDef { name: "testfailCHOP", family: Family::Chop, ins: CHOP_IN, outs: &[Family::Chop], ..OpDef::NONE };
+static LAST: OpDef = OpDef {
+    name: "testlastCHOP", family: Family::Chop, outs: &[Family::Chop],
+    pars: &[
+        ParDef { name: "op", kind: Kind::Op(None), default: Def::S(""), ..ParDef::NONE },
+        ParDef { name: "text", kind: Kind::Str, default: Def::S(""), ..ParDef::NONE },
+    ], ..OpDef::NONE
+};
+static TOP_IN: OpDef = OpDef { name: "testTOP", family: Family::Top, outs: &[Family::Top], ..OpDef::NONE };
+
+pub fn world() -> World {
+    let mut t = Types::new();
+    let defs: [&'static OpDef; 11] = [&BASE, &OBJ, &PAN, &TWO, &IN, &OUT, &CONST, &SUM, &FAILS, &LAST, &TOP_IN];
+    for d in defs.iter() { if t.add(*d).is_err() { println!("add {}", d.name); } }
+    World::new(t)
+}
+
+// the operator at a path from the root; one that is not there if none
+pub fn at(w: &World, path: &str) -> Op {
+    match find_path(w, w.root(), path) { Some(o) => o, None => Op::new(base::Id::NONE) }
+}
+
+pub fn ats(w: &World, paths: &[&str]) -> Vec<Op> {
+    let mut v = Vec::new();
+    for p in paths.iter() { v.push(at(w, p)); }
+    v
+}
+
+// name "": none wanted
+pub fn mk(w: &mut World, c: &str, type_name: &str, name: &str) -> Op {
+    let c = at(w, c);
+    match create_op(w, c, type_name, Some(name)) { Ok(o) => o, Err(f) => { println!("create {}: {}", name, f.msg); w.local() } }
+}
+
+pub fn wire(w: &mut World, src: &str, out: usize, dst: &str, input: Option<usize>) -> bool {
+    let s = at(w, src);
+    let d = at(w, dst);
+    connect(w, s, out, d, input).is_ok()
+}
+
+// names in a network, joined by blanks
+pub fn list(w: &World, c: &str) -> String {
+    let mut s = String::new();
+    for o in w.children(at(w, c)).iter() {
+        if s != "" { s.push(' '); }
+        s.push_str(w.name(*o));
+    }
+    s
+}
+
+// per input connector `path:out` or `-`
+pub fn into(w: &World, dst: &str) -> String {
+    let mut s = String::new();
+    for x in wires(w, at(w, dst)).iter() {
+        if s != "" { s.push(' '); }
+        match x { Some((o, k)) => s.push_str(&format!("{}:{}", w.path(*o), k)), None => s.push('-') }
+    }
+    s
+}
+
+pub fn set_text(w: &mut World, op: &str, name: &str, text: &str) -> bool {
+    let o = at(w, op);
+    w.set_par(o, name, Val::S(String::from(text))).is_ok()
+}
+
+pub fn text(w: &World, op: &str, name: &str) -> String {
+    match w.par(at(w, op), name) { Some(Val::S(s)) => s, _ => String::from("?") }
+}
+
+// path of what `path` seen from `from` finds, "" for nothing
+pub fn seen(w: &World, from: &str, path: &str) -> String {
+    match find_path(w, at(w, from), path) { Some(o) => w.path(o), None => String::new() }
+}
+
+pub fn is(label: &str, got: &str, want: &str) -> bool {
+    if got != want { println!("{}: got `{}` want `{}`", label, got, want); }
+    got == want
+}
+
+pub fn yes(label: &str, ok: bool) -> bool {
+    if !ok { println!("{} failed", label); }
+    ok
+}
+
+fn show(w: &World, c: Op, s: &mut String) {
+    for o in w.children(c).iter() {
+        s.push_str(&format!("{} {} {} {:?} {:?} {} dock", o.id().raw(), w.path(*o), w.type_name(*o), w.place(*o), w.size(*o), w.comment(*o)));
+        if let Some(d) = w.dock(*o) { s.push_str(w.name(d)); }
+        for f in Flag::ALL.iter() { s.push(if w.flag(*o, *f) { '1' } else { '0' }); }
+        for (n, v) in w.pars_set(*o).iter() {
+            s.push_str(n);
+            match v { Val::F(x) => s.push_str(&format!("={:?}", x)), Val::S(t) => s.push_str(t), _ => s.push('?') }
+        }
+        for l in w.links(*o).iter() {
+            let pin = |p: Pin| match p {
+                Pin::Nr(i) => format!("n{}", i), Pin::Of(x) => format!("o{}", x.id().raw()),
+                Pin::Top(i) => format!("t{}", i), Pin::Bottom(i) => format!("b{}", i),
+            };
+            s.push_str(&format!(" {}<", pin(l.at())));
+            match l.from() { Some((f, out)) => s.push_str(&format!("{}.{}", f.id().raw(), pin(out))), None => if let Some(n) = l.lost_name() { s.push_str(n) } }
+        }
+        s.push('\n');
+        show(w, *o, s);
+    }
+}
+
+// everything a command may change, for refused commands and undo
+pub fn all(w: &World) -> String {
+    let mut s = String::new();
+    show(w, w.root(), &mut s);
+    s
+}
+
+fn main() -> u8 { 0 }
