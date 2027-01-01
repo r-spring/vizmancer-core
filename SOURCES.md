@@ -82,6 +82,7 @@ build|proving steps, std options|rattle 3237c1496|rattle/bazel/{rules,proofs,log
 build|call table, logic hashes|rattle 3237c1496|rattle/bootstrap/steps.sh, bazel/hash_library.sh
 build|cache deletion|rattle 3237c1496|rattle/docs/THREAT_MODEL.md "Stale AnTT caches"
 specs|values, network, cooking, task plan|user-supplied spec pack core-1 (2026-12-27)|docs/specs/, hashes docs/specs/packs.jsonl
+graph|text, names, hash/rand|docs/specs/core/values.md (R2 R3 R11-R15 R17), network.md R3; Rattle std fmt/parse|docs/specs/core/
 base|Rate::near (bounded best fraction by continued fraction), Block/Chan (CHOP data, names, sameness)|user-supplied spec|docs/specs/core/values.md R1 R2 R8 R9 R16, docs/specs/tasks/core-1.md
 base|continued fraction convergents and intermediate fractions|plain maths|Khinchin, Continued Fractions, ch. 1-2
 base|to_pcm from_pcm, Pix/Store tables, flip_rows|user-supplied spec|docs/specs/core/values.md R10, docs/specs/tasks/core-1.md

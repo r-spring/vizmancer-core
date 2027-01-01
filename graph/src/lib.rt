@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// graph: node network + cooking, specs docs/specs/core/. Owner: graph. Rules: V values, N network, K cook.
+#![targets("x86_64-linux")]
+mod names;
+mod random;
+mod text;
+pub use names::*;
+pub use random::*;
+pub use text::*;
