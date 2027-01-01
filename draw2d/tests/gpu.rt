@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+//! shader == CPU reference on a scene with every op, clip, paint and blend; real font when one is installed
+
+use draw2d::*;
+use gfx::{E_DEVICE, Fmt, Gpu, Tex};
+
+const FONTS: [&str; 3] = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+];
+
+fn words(s: &mut Scene) -> Result<bool, Fail> {
+    for name in FONTS {
+        if let Ok(b) = std::fs::read(name) {
+            let f = match font::Font::parse(&b) {
+                Ok(f) => f,
+                Err(e) => return fail(FONT, e.msg.as_str()),
+            };
+            let p = text_path(&f, "Wave AV\ngr\u{e9}en &", &TextStyle::new(28.0))?;
+            if p.segs.is_empty() {
+                return fail(FONT, "no outlines");
+            }
+            s.fill(&p, &Affine::translate(20.0, 190.0), Rule::NonZero, &Paint::solid([1.0, 1.0, 1.0, 1.0]))?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn scene() -> Result<Scene, Fail> {
+    let id = Affine::identity();
+    let mut s = Scene::new(300, 200)?;
+    s.clear = [0.02, 0.02, 0.03, 0.8];
+    let stops = [(0.0f32, [1.0f32, 0.2, 0.1, 1.0]), (0.4, [0.1, 0.8, 0.3, 0.5]), (1.0, [0.1, 0.2, 1.0, 1.0])];
+    let mut lin = Paint::linear([10.0, 0.0], [60.0, 20.0], &stops);
+    lin.extend = Extend::Reflect;
+    s.fill(&Path::round_rect(10.0, 10.0, 110.0, 70.0, 14.0), &id, Rule::NonZero, &lin)?;
+    let mut rad = Paint::radial([170.0, 50.0], 13.0, &stops);
+    rad.extend = Extend::Repeat;
+    rad.blend = Blend::Screen;
+    s.fill(&Path::ellipse(150.0, 50.0, 60.0, 35.0), &id, Rule::NonZero, &rad)?;
+    let mut pen = Stroke::new(7.0);
+    pen.join = Join::Round;
+    pen.cap = Cap::Round;
+    pen.dash = vec![20.0, 11.0];
+    let mut mul = Paint::solid([0.9, 0.6, 0.2, 0.8]);
+    mul.blend = Blend::Multiply;
+    s.stroke(&Path::star(90.0, 60.0, 70.0, 30.0, 7), &Affine::rotate(0.2), &pen, &mul)?;
+    s.push_clip(&Path::ellipse(230.0, 110.0, 60.0, 60.0), &id, Rule::NonZero)?;
+    s.push_clip(&Path::star(230.0, 110.0, 75.0, 40.0, 9), &id, Rule::EvenOdd)?;
+    let mut near = Paint::image(0, 30.0, 40.0);
+    near.map = Affine::translate(200.0, 80.0);
+    if let Kind::Image { slot, w, h, smooth: _ } = near.kind {
+        near.kind = Kind::Image { slot, w, h, smooth: false };
+    }
+    s.fill(&Path::rect(160.0, 40.0, 140.0, 140.0), &id, Rule::NonZero, &near)?;
+    s.pop_clip()?;
+    let mut add = Paint::image(1, 60.0, 60.0);
+    add.map = Affine::translate(200.0, 80.0);
+    add.blend = Blend::Add;
+    s.fill(&Path::rect(195.0, 75.0, 80.0, 80.0), &Affine::rotate(0.05), Rule::NonZero, &add)?;
+    s.pop_clip()?;
+    Ok(s)
+}
+
+fn image(w: u32, h: u32) -> Img {
+    let mut px: Vec<[f32; 4]> = Vec::new();
+    for i in 0..w * h {
+        let a = 0.25 + 0.25 * (i % 4) as f32;
+        px.push([a * (i % 3) as f32 / 2.0, a * (i % 5) as f32 / 4.0, a * (i % 2) as f32, a]);
+    }
+    Img { w, h, px }
+}
+
+fn bytes(i: &Img) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    for p in &i.px {
+        for c in 0..4 {
+            v.extend_from_slice(&p[c].to_le_bytes());
+        }
+    }
+    v
+}
+
+fn ours<T>(r: Result<T, gfx::Fail>) -> Result<T, Fail> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => fail(GPU, e.msg.as_str()),
+    }
+}
+
+fn upload(g: &mut Gpu, i: &Img) -> Result<Tex, Fail> {
+    let t = ours(g.texture(i.w, i.h, Fmt::Rgba32f))?;
+    ours(g.upload(&t, &bytes(i)))?;
+    Ok(t)
+}
+
+/// largest difference of any channel; NaN counts as 1e9
+fn worst(raw: &[u8], want: &Img) -> f32 {
+    if raw.len() != want.px.len() * 16 {
+        return 1.0e9;
+    }
+    let mut most = 0.0f32;
+    for i in 0..want.px.len() {
+        for c in 0..4 {
+            let k = i * 16 + c * 4;
+            let v = f32::from_le_bytes([raw[k], raw[k + 1], raw[k + 2], raw[k + 3]]);
+            let d = (v - want.px[i][c]).abs();
+            if !(d <= most) {
+                most = if d.is_nan() { 1.0e9 } else { d };
+            }
+        }
+    }
+    most
+}
+
+fn run(g: &mut Gpu) -> Result<bool, Fail> {
+    let mut s = scene()?;
+    if !words(&mut s)? {
+        println!("SKIP text: no known font installed");
+    }
+    let (a, b) = (image(6, 5), image(9, 4));
+    let under = image(300, 200);
+    let (ta, tb) = (upload(g, &a)?, upload(g, &b)?);
+    let tu = upload(g, &under)?;
+    let dst = ours(g.texture(300, 200, Fmt::Rgba32f))?;
+    let mut r = Renderer::new(g, Fmt::Rgba32f)?;
+    let e = encode(&s)?;
+    let mut ok = true;
+    r.draw(g, &s, &dst, None, &[&ta, &tb])?;
+    let d = worst(&ours(g.readback(&dst))?, &soft::render(&e, None, &[&a, &b])?);
+    println!("clear: max difference {}", d);
+    ok = d < 0.002 && ok;
+    r.draw(g, &s, &dst, Some(&tu), &[&ta, &tb])?;
+    let d = worst(&ours(g.readback(&dst))?, &soft::render(&e, Some(&under), &[&a, &b])?);
+    println!("background: max difference {}", d);
+    ok = d < 0.002 && ok;
+    // an empty scene after a full one must not show old data
+    let blank = Scene::new(300, 200)?;
+    r.draw(g, &blank, &dst, None, &[])?;
+    let d = worst(&ours(g.readback(&dst))?, &soft::render(&encode(&blank)?, None, &[])?);
+    ok = d == 0.0 && ok;
+    ok = matches!(r.draw(g, &s, &dst, None, &[&ta]), Err(Fail { code: 1, .. })) && ok;
+    ok = matches!(r.draw(g, &s, &ta, None, &[&ta, &tb]), Err(Fail { code: 1, .. })) && ok;
+    Ok(ok)
+}
+
+fn main() -> u8 {
+    let mut g = match Gpu::new(false) {
+        Ok(g) => g,
+        Err(e) => {
+            println!("SKIP {}", e.msg);
+            return if e.code == E_DEVICE { 0 } else { 1 };
+        }
+    };
+    match run(&mut g) {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(e) => {
+            println!("error {}: {}", e.code, e.msg);
+            1
+        }
+    }
+}
