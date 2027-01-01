@@ -1,0 +1,408 @@
+// Cx over Host, op.md: reads, conversions, and what a start of a cook puts out. Nothing leaves Cx before `done`.
+#![dialect(Rust)]
+use super::{About, Data, Family, Host, Kind, Op, OpDef, ParDef, State, Stop, Tl, TlPart, TlVal, Val};
+use base::Rate;
+use std::any::{Any, TypeId};
+
+// What one start of a cook leaves. end = Err(Ask): everything else is empty (op.md 2)
+#[derive(Drop)]
+pub struct Cooked {
+    pub end: Result<(), Stop>,
+    pub outs: Vec<Option<Data>>, // one per `OpDef.outs`; None: empty data
+    pub keep: bool,
+    pub spare: bool,
+    pub again: bool, // counts as reading the frame number
+    pub warnings: Vec<String>,
+    pub info: Vec<(String, Val)>,
+    pub state: Option<Box<dyn State>>, // None: as it was
+}
+
+pub struct Cx<'a> {
+    host: &'a mut dyn Host,
+    old: Option<&'a dyn State>,
+    def: &'static OpDef,
+    outs: Vec<Option<Data>>,
+    keep: bool,
+    spare: bool,
+    again: bool,
+    warnings: Vec<String>,
+    info: Vec<(String, Val)>,
+    state: Option<Box<dyn State>>,
+    asked: bool,
+    served: bool,
+    fault: Option<String>, // Fail that stands even if the operator goes on
+}
+
+fn fail<T>(text: &str) -> Result<T, Stop> {
+    Err(Stop::Fail(String::from(text)))
+}
+
+fn par_fail(d: &ParDef, reason: &str) -> Stop {
+    Stop::Fail(format!("parameter {}: {}", d.name, reason))
+}
+
+impl<'a> Cx<'a> {
+    // for one start of a cook; old = state at the end of the last cooked frame (K R14)
+    pub fn new(host: &'a mut dyn Host, old: Option<&'a dyn State>, def: &'static OpDef) -> Cx<'a> {
+        let mut outs: Vec<Option<Data>> = Vec::new();
+        while outs.len() < def.outs.len() { outs.push(None); }
+        Cx {
+            host: host, old: old, def: def, outs: outs, keep: false, spare: false, again: false, warnings: Vec::new(),
+            info: Vec::new(), state: None, asked: false, served: false, fault: None,
+        }
+    }
+
+    pub fn def(&self) -> &'static OpDef { self.def }
+
+    // r = what cook returned. Ask, also one the operator swallowed: nothing is left. Fail: outputs empty, state as it was
+    pub fn done(self, r: Result<(), Stop>) -> Cooked {
+        let mut c = Cooked {
+            end: r, outs: self.outs, keep: self.keep, spare: self.spare, again: self.again, warnings: self.warnings,
+            info: self.info, state: self.state,
+        };
+        if self.asked || c.end == Err(Stop::Ask) {
+            c.end = Err(Stop::Ask);
+            c.again = false;
+            c.warnings = Vec::new();
+            c.info = Vec::new();
+        } else {
+            match self.fault { Some(t) => c.end = Err(Stop::Fail(t)), None => {} }
+        }
+        if c.end != Ok(()) {
+            let n = c.outs.len();
+            c.outs = Vec::new();
+            while c.outs.len() < n { c.outs.push(None); }
+            c.keep = false;
+            c.spare = false;
+            c.state = None;
+        }
+        c
+    }
+
+    fn fault(&mut self, text: &str) {
+        if self.fault.is_none() { self.fault = Some(String::from(text)); }
+    }
+
+    // op.md 7: false = the read is refused
+    fn may_read(&mut self) -> bool {
+        if self.served { self.fault("read after service"); }
+        !self.served
+    }
+
+    fn before(&mut self) -> Result<(), Stop> {
+        if self.may_read() { Ok(()) } else { fail("read after service") }
+    }
+
+    fn after<T>(&mut self, r: Result<T, Stop>) -> Result<T, Stop> {
+        match r {
+            Err(Stop::Ask) => { self.asked = true; Err(Stop::Ask) }
+            r => r,
+        }
+    }
+
+    fn missing(&self, i: usize) -> Stop {
+        Stop::Fail(format!("input {} missing", i))
+    }
+
+    // None: not wired
+    pub fn input(&mut self, i: usize) -> Result<Option<Data>, Stop> {
+        self.before()?;
+        let r = self.host.input(i);
+        let v = self.after(r)?;
+        let need = match self.def.ins.get(i) { Some(d) => d.need, None => false };
+        if v.is_none() && need { return Err(self.missing(i)); }
+        Ok(v)
+    }
+
+    // wires of the repeating input
+    pub fn inputs(&mut self) -> Result<usize, Stop> {
+        self.before()?;
+        let r = self.host.inputs();
+        self.after(r)
+    }
+
+    pub fn all(&mut self) -> Result<Vec<Option<Data>>, Stop> {
+        self.before()?;
+        let r = self.host.all();
+        let v = self.after(r)?;
+        let def = self.def;
+        match def.ins.len().checked_sub(1) {
+            Some(last) => {
+                let mut wired = false;
+                for d in v.iter() {
+                    if d.is_some() { wired = true; }
+                }
+                if def.ins[last].need && !wired { return Err(self.missing(last)); }
+            }
+            None => {}
+        }
+        Ok(v)
+    }
+
+    // the parameter p, in a sequence or not as `block` says
+    fn pdef(&self, p: usize, block: bool) -> Result<&'static ParDef, Stop> {
+        match self.def.par(p) {
+            Some(d) => if d.seq.is_some() == block { Ok(d) } else { Err(par_fail(d, "wrong kind")) },
+            None => fail("no such parameter"),
+        }
+    }
+
+    fn val(&mut self, p: usize, b: Option<usize>) -> Result<Val, Stop> {
+        self.before()?;
+        let r = self.host.par(p, b);
+        self.after(r)
+    }
+
+    fn get_num(&mut self, p: usize, b: Option<usize>) -> Result<f64, Stop> {
+        let d = self.pdef(p, b.is_some())?;
+        match d.kind {
+            Kind::Float | Kind::Color => match self.val(p, b)? { Val::F(x) => Ok(x), _ => Err(par_fail(d, "wrong kind")) },
+            Kind::Int => match self.val(p, b)? { Val::I(x) => Ok(x as f64), _ => Err(par_fail(d, "wrong kind")) },
+            _ => Err(par_fail(d, "wrong kind")),
+        }
+    }
+
+    fn get_int(&mut self, p: usize, b: Option<usize>) -> Result<i64, Stop> {
+        let d = self.pdef(p, b.is_some())?;
+        match d.kind {
+            Kind::Int => match self.val(p, b)? { Val::I(x) => Ok(x), _ => Err(par_fail(d, "wrong kind")) },
+            _ => Err(par_fail(d, "wrong kind")),
+        }
+    }
+
+    fn get_on(&mut self, p: usize, b: Option<usize>) -> Result<bool, Stop> {
+        let d = self.pdef(p, b.is_some())?;
+        match d.kind {
+            Kind::Toggle | Kind::Momentary => match self.val(p, b)? { Val::B(x) => Ok(x), _ => Err(par_fail(d, "wrong kind")) },
+            _ => Err(par_fail(d, "wrong kind")),
+        }
+    }
+
+    // a menu with fixed entries gives the name of the entry
+    fn get_text(&mut self, p: usize, b: Option<usize>) -> Result<String, Stop> {
+        let d = self.pdef(p, b.is_some())?;
+        match d.kind {
+            Kind::Str | Kind::File | Kind::FileSave | Kind::Folder | Kind::Python | Kind::StrMenu | Kind::Op(_) => {
+                match self.val(p, b)? { Val::S(s) => Ok(s), _ => Err(par_fail(d, "wrong kind")) }
+            }
+            Kind::Menu => {
+                if d.menu.len() == 0 {
+                    match self.val(p, b)? { Val::S(s) => Ok(s), _ => Err(par_fail(d, "wrong kind")) }
+                } else {
+                    let n = self.entry(d, p, b)?;
+                    match d.menu.get(n) { Some(e) => Ok(String::from(e.0)), None => Err(par_fail(d, "no such entry")) }
+                }
+            }
+            _ => Err(par_fail(d, "wrong kind")),
+        }
+    }
+
+    fn entry(&mut self, d: &'static ParDef, p: usize, b: Option<usize>) -> Result<usize, Stop> {
+        match self.val(p, b)? {
+            Val::I(x) => {
+                if x >= 0 && (x as u64) < (d.menu.len() as u64) { Ok(x as usize) } else { Err(par_fail(d, "no such entry")) }
+            }
+            _ => Err(par_fail(d, "wrong kind")),
+        }
+    }
+
+    // entry number; menus filled at run time are read with text
+    fn get_menu(&mut self, p: usize, b: Option<usize>) -> Result<usize, Stop> {
+        let d = self.pdef(p, b.is_some())?;
+        if d.kind != Kind::Menu || d.menu.len() == 0 { return Err(par_fail(d, "wrong kind")); }
+        self.entry(d, p, b)
+    }
+
+    pub fn num(&mut self, p: usize) -> Result<f64, Stop> { self.get_num(p, None) }
+    pub fn int(&mut self, p: usize) -> Result<i64, Stop> { self.get_int(p, None) }
+    pub fn on(&mut self, p: usize) -> Result<bool, Stop> { self.get_on(p, None) }
+    pub fn text(&mut self, p: usize) -> Result<String, Stop> { self.get_text(p, None) }
+    pub fn menu(&mut self, p: usize) -> Result<usize, Stop> { self.get_menu(p, None) }
+    pub fn num_at(&mut self, p: usize, b: usize) -> Result<f64, Stop> { self.get_num(p, Some(b)) }
+    pub fn int_at(&mut self, p: usize, b: usize) -> Result<i64, Stop> { self.get_int(p, Some(b)) }
+    pub fn on_at(&mut self, p: usize, b: usize) -> Result<bool, Stop> { self.get_on(p, Some(b)) }
+    pub fn text_at(&mut self, p: usize, b: usize) -> Result<String, Stop> { self.get_text(p, Some(b)) }
+    pub fn menu_at(&mut self, p: usize, b: usize) -> Result<usize, Stop> { self.get_menu(p, Some(b)) }
+
+    pub fn blocks(&mut self, p: usize) -> Result<usize, Stop> {
+        let d = self.pdef(p, false)?;
+        if d.kind != Kind::Sequence { return Err(par_fail(d, "wrong kind")); }
+        self.before()?;
+        let r = self.host.blocks(p);
+        self.after(r)
+    }
+
+    pub fn pulsed(&mut self, p: usize) -> Result<bool, Stop> {
+        let d = self.pdef(p, false)?;
+        if d.kind != Kind::Pulse && d.kind != Kind::Momentary { return Err(par_fail(d, "wrong kind")); }
+        self.before()?;
+        let r = self.host.pulsed(p);
+        self.after(r)
+    }
+
+    fn op_par(&mut self, p: usize) -> Result<(), Stop> {
+        let d = self.pdef(p, false)?;
+        match d.kind { Kind::Op(_) => self.before(), _ => Err(par_fail(d, "wrong kind")) }
+    }
+
+    pub fn find(&mut self, p: usize) -> Result<Option<Op>, Stop> {
+        self.op_par(p)?;
+        let r = self.host.find(p);
+        self.after(r)
+    }
+
+    pub fn finds(&mut self, p: usize) -> Result<Vec<Op>, Stop> {
+        self.op_par(p)?;
+        let r = self.host.finds(p);
+        self.after(r)
+    }
+
+    pub fn data(&mut self, op: Op, out: usize) -> Result<Option<Data>, Stop> {
+        self.before()?;
+        let r = self.host.data(op, out);
+        self.after(r)
+    }
+
+    // K R13
+    pub fn last(&mut self, op: Op, out: usize) -> Result<Option<Data>, Stop> {
+        self.before()?;
+        let r = self.host.last(op, out);
+        self.after(r)
+    }
+
+    pub fn par_of(&mut self, op: Op, name: &str) -> Result<Option<Val>, Stop> {
+        self.before()?;
+        let r = self.host.par_of(op, name);
+        self.after(r)
+    }
+
+    pub fn about(&mut self, op: Op) -> Result<About, Stop> {
+        self.before()?;
+        let r = self.host.about(op);
+        self.after(r)
+    }
+
+    // after service: 0, and the cook fails
+    pub fn frame(&mut self) -> u64 {
+        if self.may_read() { self.host.frame() } else { 0 }
+    }
+
+    pub fn time(&mut self) -> f64 {
+        if self.may_read() { self.host.time() } else { 0.0 }
+    }
+
+    pub fn step(&mut self) -> u32 {
+        if self.may_read() { self.host.step() } else { 0 }
+    }
+
+    // first and last sample due in this frame; None: keep()
+    pub fn slice(&mut self, rate: Rate) -> Option<(i64, i64)> {
+        if self.may_read() { self.host.slice(rate) } else { None }
+    }
+
+    pub fn timeline(&mut self, op: Option<Op>) -> Result<Tl, Stop> {
+        self.before()?;
+        let r = self.host.timeline(op);
+        self.after(r)
+    }
+
+    fn tl(&mut self, t: Tl, part: TlPart) -> Result<TlVal, Stop> {
+        self.before()?;
+        let r = self.host.tl(t, part);
+        self.after(r)
+    }
+
+    pub fn tl_frame(&mut self, t: Tl) -> Result<i64, Stop> {
+        match self.tl(t, TlPart::Frame)? { TlVal::Frame(x) => Ok(x), _ => fail("timeline: wrong answer") }
+    }
+
+    pub fn tl_pos(&mut self, t: Tl) -> Result<(i128, i128), Stop> {
+        match self.tl(t, TlPart::Pos)? { TlVal::Pos(n, d) => Ok((n, d)), _ => fail("timeline: wrong answer") }
+    }
+
+    pub fn tl_seconds(&mut self, t: Tl) -> Result<f64, Stop> {
+        match self.tl(t, TlPart::Seconds)? { TlVal::Seconds(x) => Ok(x), _ => fail("timeline: wrong answer") }
+    }
+
+    pub fn tl_rate(&mut self, t: Tl) -> Result<Rate, Stop> {
+        match self.tl(t, TlPart::Rate)? { TlVal::Rate(x) => Ok(x), _ => fail("timeline: wrong answer") }
+    }
+
+    pub fn tl_play(&mut self, t: Tl) -> Result<i8, Stop> {
+        match self.tl(t, TlPart::Play)? { TlVal::Play(x) => Ok(x), _ => fail("timeline: wrong answer") }
+    }
+
+    pub fn tl_range(&mut self, t: Tl) -> Result<[i64; 4], Stop> {
+        match self.tl(t, TlPart::Range)? { TlVal::Range(x) => Ok(x), _ => fail("timeline: wrong answer") }
+    }
+
+    pub fn tl_tempo(&mut self, t: Tl) -> Result<f64, Stop> {
+        match self.tl(t, TlPart::Tempo)? { TlVal::Tempo(x) => Ok(x), _ => fail("timeline: wrong answer") }
+    }
+
+    pub fn tl_sig(&mut self, t: Tl) -> Result<(i64, i64), Stop> {
+        match self.tl(t, TlPart::Sig)? { TlVal::Sig(a, b) => Ok((a, b)), _ => fail("timeline: wrong answer") }
+    }
+
+    pub fn tl_looped(&mut self, t: Tl) -> Result<bool, Stop> {
+        match self.tl(t, TlPart::Looped)? { TlVal::Looped(x) => Ok(x), _ => fail("timeline: wrong answer") }
+    }
+
+    // state at the end of the last cooked frame
+    pub fn state<T: Any>(&self) -> Option<&'a T> {
+        match self.old {
+            Some(s) => s.any().downcast_ref::<T>(),
+            None => None,
+        }
+    }
+
+    pub fn set_state<T: Any>(&mut self, v: T) {
+        self.state = Some(Box::new(v));
+    }
+
+    // wrong family or no such output: the cook fails
+    pub fn out(&mut self, k: usize, d: Data) {
+        let def = self.def;
+        match def.outs.get(k) {
+            Some(f) => {
+                let f: Family = *f;
+                if f != d.family() {
+                    self.fault("output of the wrong family");
+                } else if k < self.outs.len() {
+                    self.outs[k] = Some(d);
+                }
+            }
+            None => self.fault("no such output"),
+        }
+    }
+
+    pub fn keep(&mut self) { self.keep = true; }
+    pub fn spare_if_same(&mut self) { self.spare = true; }
+    pub fn again(&mut self) { self.again = true; }
+
+    pub fn warn(&mut self, text: &str) {
+        self.warnings.push(String::from(text));
+    }
+
+    // a second value for the same name replaces the first
+    pub fn info(&mut self, name: &str, v: Val) {
+        let mut i: usize = 0;
+        while i < self.info.len() {
+            if self.info[i].0.as_str() == name {
+                self.info[i].1 = v;
+                return;
+            }
+            i = i.saturating_add(1);
+        }
+        self.info.push((String::from(name), v));
+    }
+
+    // only after the last read. None: no such service
+    pub fn service<T: Any>(&mut self) -> Option<&mut T> {
+        self.served = true;
+        match self.host.service(TypeId::of::<T>()) {
+            Some(a) => a.downcast_mut::<T>(),
+            None => None,
+        }
+    }
+}

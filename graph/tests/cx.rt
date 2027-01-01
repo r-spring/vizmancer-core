@@ -1,0 +1,148 @@
+// op.md piece cx: conversions, nothing left of a start with Ask, read after service. Host made up here
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use base::{Id, Rate};
+use graph::*;
+use std::any::{Any, TypeId};
+
+static DEF: OpDef = OpDef {
+    name: "tryDAT",
+    family: Family::Dat,
+    ins: &[InDef { family: Family::Dat, need: true, label: "source" }],
+    outs: &[Family::Dat],
+    pars: &[
+        ParDef { name: "gain", ..ParDef::NONE },
+        ParDef { name: "mode", kind: Kind::Menu, default: Def::S("a"), menu: &[("a", "A"), ("b", "B")], ..ParDef::NONE },
+        ParDef { name: "const", kind: Kind::Sequence, default: Def::I(1), ..ParDef::NONE },
+        ParDef { name: "value", kind: Kind::Int, default: Def::I(0), seq: Some(2), ..ParDef::NONE },
+        ParDef { name: "file", kind: Kind::Menu, default: Def::S(""), ..ParDef::NONE },
+    ],
+    ..OpDef::NONE
+};
+
+struct Fake {
+    ask: bool, // frame-free reads of parameters are answered Ask
+    calls: u32,
+    word: u64, // the service
+}
+
+impl Host for Fake {
+    fn input(&mut self, _i: usize) -> Result<Option<Data>, Stop> { Ok(None) }
+    fn inputs(&mut self) -> Result<usize, Stop> { Ok(0) }
+    fn all(&mut self) -> Result<Vec<Option<Data>>, Stop> { Ok(Vec::new()) }
+    fn par(&mut self, p: usize, _b: Option<usize>) -> Result<Val, Stop> {
+        self.calls = self.calls.saturating_add(1);
+        if self.ask { return Err(Stop::Ask); }
+        if p == 0 { Ok(Val::F(1.5)) } else if p == 1 { Ok(Val::I(1)) } else if p == 3 { Ok(Val::I(7)) } else { Ok(Val::S(String::from("x"))) }
+    }
+    fn blocks(&mut self, _p: usize) -> Result<usize, Stop> { Ok(2) }
+    fn pulsed(&mut self, _p: usize) -> Result<bool, Stop> { Ok(false) }
+    fn find(&mut self, _p: usize) -> Result<Option<Op>, Stop> { Ok(None) }
+    fn finds(&mut self, _p: usize) -> Result<Vec<Op>, Stop> { Ok(Vec::new()) }
+    fn data(&mut self, _op: Op, _out: usize) -> Result<Option<Data>, Stop> { Ok(None) }
+    fn last(&mut self, _op: Op, _out: usize) -> Result<Option<Data>, Stop> { Ok(None) }
+    fn par_of(&mut self, _op: Op, _name: &str) -> Result<Option<Val>, Stop> { Ok(None) }
+    fn about(&mut self, _op: Op) -> Result<About, Stop> { Ok(About::NONE) }
+    fn frame(&mut self) -> u64 { self.calls = self.calls.saturating_add(1); 9 }
+    fn time(&mut self) -> f64 { 0.0 }
+    fn step(&mut self) -> u32 { 0 }
+    fn timeline(&mut self, _op: Option<Op>) -> Result<Tl, Stop> { Ok(Tl::new(Op::new(Id::NONE))) }
+    fn tl(&mut self, _t: Tl, _part: TlPart) -> Result<TlVal, Stop> { Ok(TlVal::Frame(4)) }
+    fn slice(&mut self, _rate: Rate) -> Option<(i64, i64)> { None }
+    fn service(&mut self, t: TypeId) -> Option<&mut dyn Any> {
+        if t == TypeId::of::<u64>() { Some(&mut self.word) } else { None }
+    }
+}
+
+fn bad(t: &str) -> u8 {
+    println!("{}", t);
+    1
+}
+
+fn failed<T>(r: Result<T, Stop>, text: &str) -> bool {
+    match r { Err(Stop::Fail(t)) => t.as_str() == text, _ => false }
+}
+
+// effects, then one read
+fn cook(cx: &mut Cx) -> Result<(), Stop> {
+    cx.out(0, Data::dat(Dat::text(String::from("new"))));
+    cx.warn("w");
+    cx.info("n", Val::I(1));
+    cx.info("n", Val::I(2));
+    cx.set_state(5u64);
+    cx.keep();
+    cx.spare_if_same();
+    cx.again();
+    cx.num(0)?;
+    Ok(())
+}
+
+fn main() -> u8 {
+    let old = 3u64;
+    let mut host = Fake { ask: false, calls: 0, word: 0 };
+    {
+        let mut cx = Cx::new(&mut host, Some(&old), &DEF);
+        if cx.state::<u64>() != Some(&3) || cx.state::<u32>().is_some() { return bad("state"); }
+        if cx.num(0) != Ok(1.5) || cx.menu(1) != Ok(1) || cx.text(1) != Ok(String::from("b")) { return bad("read"); }
+        if cx.blocks(2) != Ok(2) || cx.int_at(3, 1) != Ok(7) || cx.num_at(3, 0) != Ok(7.0) { return bad("sequence"); }
+        if cx.text(4) != Ok(String::from("x")) || !failed(cx.menu(4), "parameter file: wrong kind") { return bad("run-time menu"); }
+        if !failed(cx.int(0), "parameter gain: wrong kind") || !failed(cx.on(1), "parameter mode: wrong kind") { return bad("wrong kind"); }
+        if !failed(cx.int(3), "parameter value: wrong kind") || !failed(cx.blocks(0), "parameter gain: wrong kind") { return bad("wrong place"); }
+        if !failed(cx.find(0), "parameter gain: wrong kind") || !failed(cx.num(9), "no such parameter") { return bad("no parameter"); }
+        if !failed(cx.input(0), "input 0 missing") || !failed(cx.all(), "input 0 missing") { return bad("unwired"); }
+        match cx.input(1) { Ok(v) => if v.is_some() { return bad("optional input"); }, Err(_) => return bad("optional input") }
+        let t = match cx.timeline(None) { Ok(t) => t, Err(_) => return bad("timeline") };
+        if cx.tl_frame(t) != Ok(4) || !failed(cx.tl_seconds(t), "timeline: wrong answer") { return bad("timeline value"); }
+    }
+    {
+        let mut cx = Cx::new(&mut host, Some(&old), &DEF);
+        let r = cook(&mut cx);
+        let c = cx.done(r);
+        if c.end != Ok(()) || !c.keep || !c.spare || !c.again || c.warnings.len() != 1 || c.info.len() != 1 { return bad("done"); }
+        if c.info[0].1 != Val::I(2) { return bad("info"); }
+        match &c.outs[0] { Some(Data::Dat(d)) => if d.as_text() != Some("new") { return bad("out"); }, _ => return bad("out") }
+        match &c.state { Some(s) => if (**s).any().downcast_ref::<u64>() != Some(&5) { return bad("new state"); }, None => return bad("no state") }
+    }
+    // Ask, passed on and swallowed: no trace
+    host.ask = true;
+    let mut k = 0;
+    while k < 2 {
+        let mut cx = Cx::new(&mut host, Some(&old), &DEF);
+        let mut r = cook(&mut cx);
+        if k == 1 { r = Ok(()); }
+        let c = cx.done(r);
+        if c.end != Err(Stop::Ask) || c.keep || c.spare || c.again || c.warnings.len() != 0 || c.info.len() != 0 || c.state.is_some()
+            || c.outs.len() != 1 || c.outs[0].is_some() { return bad("ask leaves a trace"); }
+        k += 1;
+    }
+    host.ask = false;
+    // Fail: outputs empty, state as it was, warnings stay
+    {
+        let mut cx = Cx::new(&mut host, Some(&old), &DEF);
+        let r = cook(&mut cx);
+        if r != Ok(()) { return bad("cook"); }
+        let c = cx.done(Err(Stop::Fail(String::from("no"))));
+        if c.outs[0].is_some() || c.state.is_some() || c.warnings.len() != 1 { return bad("fail"); }
+    }
+    {
+        let mut cx = Cx::new(&mut host, None, &DEF);
+        cx.out(0, match Data::empty(Family::Chop) { Some(d) => d, None => return bad("empty") });
+        if !failed(cx.done(Ok(())).end, "output of the wrong family") { return bad("family"); }
+    }
+    // op.md 7
+    {
+        let mut cx = Cx::new(&mut host, None, &DEF);
+        match cx.service::<u64>() { Some(w) => *w = 8, None => return bad("service") }
+        if !failed(cx.num(0), "read after service") { return bad("read after service"); }
+        if !failed(cx.done(Ok(())).end, "read after service") { return bad("swallowed"); }
+    }
+    let before = host.calls;
+    {
+        let mut cx = Cx::new(&mut host, None, &DEF);
+        if cx.service::<u32>().is_some() { return bad("no service"); }
+        if cx.frame() != 0 { return bad("frame after service"); }
+        if !failed(cx.done(Ok(())).end, "read after service") { return bad("frame fails"); }
+    }
+    if host.calls != before || host.word != 8 { return bad("host reached"); }
+    0
+}

@@ -1,0 +1,268 @@
+// V R4-R9 E1-E4: what operators hand on. Made once, never changed; a clone shares the copy (R7).
+#![dialect(Rust)]
+use base::{Block, Chan, Fail, Pix, Rate, ARG, LIMIT};
+use std::any::Any;
+use std::sync::Arc;
+
+pub const MAX_CELLS: usize = 268435456; // E3, 2^28
+
+// R6: a COMP has no data of its own, so `Data` has no such case
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Family { Top, Chop, Sop, Pop, Dat, Mat, Comp }
+
+impl Family {
+    pub const ALL: [Family; 7] = [Family::Top, Family::Chop, Family::Sop, Family::Pop, Family::Dat, Family::Mat, Family::Comp];
+
+    // as at the end of a type name
+    pub fn name(self) -> &'static str {
+        match self {
+            Family::Top => "TOP",
+            Family::Chop => "CHOP",
+            Family::Sop => "SOP",
+            Family::Pop => "POP",
+            Family::Dat => "DAT",
+            Family::Mat => "MAT",
+            Family::Comp => "COMP",
+        }
+    }
+}
+
+// Content that another crate owns: pixels, geometry, material. T: a named struct without type parameters.
+#[derive(Clone, Drop)]
+pub struct Handle(Option<Arc<dyn Any + Send + Sync + Drop>>);
+
+impl Handle {
+    // empty data: image all 0, no points, no material
+    pub const NONE: Handle = Handle(None);
+
+    pub fn new<T: Any + Send + Sync + Drop>(v: T) -> Handle {
+        Handle(Some(Arc::new(v)))
+    }
+
+    pub fn is_none(&self) -> bool {
+        self.0.is_none()
+    }
+
+    // None: empty, or content of another type
+    pub fn get<T: Any>(&self) -> Option<&T> {
+        match &self.0 {
+            Some(a) => {
+                let x: &dyn Any = &**a;
+                x.downcast_ref::<T>()
+            }
+            None => None,
+        }
+    }
+
+    // R9: only the same copy
+    pub fn same(&self, o: &Handle) -> bool {
+        match (&self.0, &o.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+// R4. Row 0 at the bottom, colours already multiplied by alpha.
+#[derive(Clone, Drop)]
+pub struct Image {
+    w: u32,
+    h: u32,
+    slices: u32,
+    pix: Pix,
+    px: Handle,
+}
+
+impl Image {
+    // ARG if a size is 0. px NONE: all 0
+    pub fn new(w: u32, h: u32, slices: u32, pix: Pix, px: Handle) -> Result<Image, Fail> {
+        if w == 0 || h == 0 || slices == 0 {
+            return Err(Fail { code: ARG, msg: String::from("image without size") });
+        }
+        Ok(Image { w: w, h: h, slices: slices, pix: pix, px: px })
+    }
+
+    // R8
+    pub fn empty() -> Image {
+        Image { w: 128, h: 128, slices: 1, pix: Pix::Rgba8Fixed, px: Handle::NONE }
+    }
+
+    pub fn width(&self) -> u32 { self.w }
+    pub fn height(&self) -> u32 { self.h }
+    pub fn slices(&self) -> u32 { self.slices }
+    pub fn pix(&self) -> Pix { self.pix }
+    pub fn pixels(&self) -> &Handle { &self.px }
+
+    pub fn same(&self, o: &Image) -> bool {
+        self.w == o.w && self.h == o.h && self.slices == o.slices && self.pix == o.pix && self.px.same(&o.px)
+    }
+}
+
+#[derive(Drop)]
+enum Body {
+    Text(String),
+    // all rows `cols` long
+    Table { cols: usize, rows: Vec<Vec<String>> },
+}
+
+// R5: text or table
+#[derive(Drop)]
+pub struct Dat(Body);
+
+impl Dat {
+    pub fn text(s: String) -> Dat {
+        Dat(Body::Text(s))
+    }
+
+    // E2: short rows filled with empty cells to the longest, at least `cols` wide. E3: LIMIT above MAX_CELLS
+    pub fn table(rows: Vec<Vec<String>>, cols: usize) -> Result<Dat, Fail> {
+        let mut w = cols;
+        for r in rows.iter() {
+            if r.len() > w { w = r.len(); }
+        }
+        let big = match rows.len().checked_mul(w) { Some(n) => n > MAX_CELLS, None => true };
+        if big || w > MAX_CELLS {
+            return Err(Fail { code: LIMIT, msg: String::from("too large") });
+        }
+        let mut out: Vec<Vec<String>> = Vec::new();
+        for r in rows {
+            let mut r = r;
+            while r.len() < w { r.push(String::new()); }
+            out.push(r);
+        }
+        Ok(Dat(Body::Table { cols: w, rows: out }))
+    }
+
+    pub fn is_table(&self) -> bool {
+        match &self.0 { Body::Table { .. } => true, Body::Text(_) => false }
+    }
+
+    // None: a table
+    pub fn as_text(&self) -> Option<&str> {
+        match &self.0 { Body::Text(s) => Some(s.as_str()), Body::Table { .. } => None }
+    }
+
+    // a text has 0 rows, 0 columns
+    pub fn rows(&self) -> usize {
+        match &self.0 { Body::Table { rows, .. } => rows.len(), Body::Text(_) => 0 }
+    }
+
+    pub fn cols(&self) -> usize {
+        match &self.0 { Body::Table { cols, .. } => *cols, Body::Text(_) => 0 }
+    }
+
+    pub fn cell(&self, row: usize, col: usize) -> Option<&str> {
+        match &self.0 {
+            Body::Table { rows, .. } => match rows.get(row) {
+                Some(r) => match r.get(col) { Some(c) => Some(c.as_str()), None => None },
+                None => None,
+            },
+            Body::Text(_) => None,
+        }
+    }
+
+    // R9: kind and every character
+    pub fn same(&self, o: &Dat) -> bool {
+        match (&self.0, &o.0) {
+            (Body::Text(a), Body::Text(b)) => a == b,
+            (Body::Table { cols: c, rows: a }, Body::Table { cols: d, rows: b }) => {
+                if *c != *d || a.len() != b.len() { return false; }
+                let mut i: usize = 0;
+                while i < a.len() && i < b.len() {
+                    let (x, y) = (&a[i], &b[i]);
+                    if x.len() != y.len() { return false; }
+                    let mut k: usize = 0;
+                    while k < x.len() && k < y.len() {
+                        if x[k] != y[k] { return false; }
+                        k = k.saturating_add(1);
+                    }
+                    i = i.saturating_add(1);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+// One output. clone = the same copy, no content copied.
+#[derive(Clone, Drop)]
+pub enum Data {
+    Top(Arc<Image>),
+    Chop(Arc<Block>),
+    Sop(Handle),
+    Pop(Handle),
+    Dat(Arc<Dat>),
+    Mat(Handle),
+}
+
+impl Data {
+    // E1: `channel lengths differ`, E3: `too large`, each without the crate name of base
+    pub fn chop(rate: Rate, start: i64, sliced: bool, ch: Vec<Chan>) -> Result<Data, Fail> {
+        match Block::new(rate, start, sliced, ch) {
+            Ok(b) => Ok(Data::Chop(Arc::new(b))),
+            Err(f) => {
+                let msg = match f.msg.strip_prefix("base: ") { Some(s) => String::from(s), None => f.msg.clone() };
+                Err(Fail { code: f.code, msg: msg })
+            }
+        }
+    }
+
+    pub fn top(i: Image) -> Data { Data::Top(Arc::new(i)) }
+
+    pub fn dat(d: Dat) -> Data { Data::Dat(Arc::new(d)) }
+
+    // R8. None for Comp: name an output instead (R6)
+    pub fn empty(f: Family) -> Option<Data> {
+        match f {
+            Family::Top => Some(Data::top(Image::empty())),
+            Family::Chop => Some(Data::Chop(Arc::new(Block::empty()))),
+            Family::Sop => Some(Data::Sop(Handle::NONE)),
+            Family::Pop => Some(Data::Pop(Handle::NONE)),
+            Family::Dat => Some(Data::dat(Dat::text(String::new()))),
+            Family::Mat => Some(Data::Mat(Handle::NONE)),
+            Family::Comp => None,
+        }
+    }
+
+    // never Comp
+    pub fn family(&self) -> Family {
+        match self {
+            Data::Top(_) => Family::Top,
+            Data::Chop(_) => Family::Chop,
+            Data::Sop(_) => Family::Sop,
+            Data::Pop(_) => Family::Pop,
+            Data::Dat(_) => Family::Dat,
+            Data::Mat(_) => Family::Mat,
+        }
+    }
+
+    // R9, the test of `selective` (K R7)
+    pub fn same(&self, o: &Data) -> bool {
+        match (self, o) {
+            (Data::Top(a), Data::Top(b)) => a.same(b),
+            (Data::Chop(a), Data::Chop(b)) => a.same(b),
+            (Data::Sop(a), Data::Sop(b)) => a.same(b),
+            (Data::Pop(a), Data::Pop(b)) => a.same(b),
+            (Data::Dat(a), Data::Dat(b)) => a.same(b),
+            (Data::Mat(a), Data::Mat(b)) => a.same(b),
+            _ => false,
+        }
+    }
+
+    // R7: both read one and the same copy
+    pub fn shared(&self, o: &Data) -> bool {
+        match (self, o) {
+            (Data::Top(a), Data::Top(b)) => Arc::ptr_eq(a, b),
+            (Data::Chop(a), Data::Chop(b)) => Arc::ptr_eq(a, b),
+            (Data::Dat(a), Data::Dat(b)) => Arc::ptr_eq(a, b),
+            _ => self.same(o),
+        }
+    }
+}
+
+// R8: length a CHOP says; 1 without channels
+pub fn said_len(b: &Block) -> usize {
+    if b.chans().len() == 0 { 1 } else { b.len() }
+}

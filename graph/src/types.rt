@@ -1,0 +1,118 @@
+// Type table, op.md piece types.
+#![dialect(Rust)]
+use super::{legalname, Def, Kind, OpDef, ParDef, SHARED};
+use base::{Fail, ARG};
+
+pub struct Types {
+    defs: Vec<&'static OpDef>, // by name
+}
+
+fn no(def: &OpDef, why: &str, what: &str) -> Result<(), Fail> {
+    Err(Fail { code: ARG, msg: format!("type `{}`: {} `{}`", def.name, why, what) })
+}
+
+// i-th of own and shared parameters, with its number
+fn nth(def: &OpDef, i: usize) -> Option<(usize, &'static ParDef)> {
+    let p = if i < def.pars.len() { i } else { (i - def.pars.len()).saturating_add(SHARED) };
+    match def.par(p) { Some(d) => Some((p, d)), None => None }
+}
+
+// is `name` what people call parameter q: its name, in a sequence `const0value`
+fn called(def: &OpDef, q: &ParDef, name: &str) -> bool {
+    let seq = match q.seq {
+        None => return q.name == name,
+        Some(k) => match def.par(k) { Some(s) => s.name, None => return false },
+    };
+    let rest = match name.strip_prefix(seq) { Some(r) => r, None => return false };
+    let nr = match rest.strip_suffix(q.name) { Some(r) => r, None => return false };
+    let mut n: usize = 0;
+    let mut zero = false;
+    for c in nr.chars() {
+        if c < '0' || c > '9' || zero { return false; }
+        if n == 0 && c == '0' { zero = true; }
+        n = n.saturating_add(1);
+    }
+    n > 0 && n < 10
+}
+
+// Parameter with this full name. How many blocks a sequence has is not tested: M R14, a later pack.
+pub(crate) fn par_named(def: &OpDef, name: &str) -> Option<&'static ParDef> {
+    let mut i: usize = 0;
+    while let Some((_, q)) = nth(def, i) {
+        if called(def, q, name) { return Some(q); }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+// first part of a new operator's name (N R4)
+pub(crate) fn base_name(def: &OpDef) -> &'static str {
+    if def.base != "" { return def.base; }
+    match def.name.strip_suffix(def.family.name()) { Some(s) => s, None => def.name }
+}
+
+fn legal(s: &str) -> bool {
+    legalname(s) == s
+}
+
+impl Types {
+    pub fn new() -> Types { Types { defs: Vec::new() } }
+
+    // place of the name, or where it belongs
+    fn at(&self, name: &str) -> (usize, bool) {
+        let mut lo: usize = 0;
+        let mut hi = self.defs.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let n = self.defs[mid].name;
+            if n == name { return (mid, true); }
+            if n < name { lo = mid + 1; } else { hi = mid; }
+        }
+        (lo, false)
+    }
+
+    // refuses a double or malformed name, double parameter, default outside lo..hi, seq that is no Sequence
+    pub fn add(&mut self, def: &'static OpDef) -> Result<(), Fail> {
+        let stem = match def.name.strip_suffix(def.family.name()) { Some(s) => s, None => "" };
+        if !legal(stem) { return no(def, "malformed name", def.name); }
+        if !legal(base_name(def)) { return no(def, "malformed base name", def.base); }
+        let (at, there) = self.at(def.name);
+        if there { return no(def, "is there already", def.name); }
+        let mut i: usize = 0;
+        while let Some((p, q)) = nth(def, i) {
+            if q.name == "" { return no(def, "parameter without a name", ""); }
+            if let Some(k) = q.seq {
+                let ok = match def.par(k) { Some(s) => s.kind == Kind::Sequence && s.seq.is_none() && k != p, None => false };
+                if !ok { return no(def, "no sequence for parameter", q.name); }
+            }
+            let mut k: usize = 0;
+            while let Some((o, r)) = nth(def, k) {
+                let twice = if r.seq.is_some() && q.seq.is_some() { r.seq == q.seq && r.name == q.name }
+                    else if q.seq.is_none() { called(def, r, q.name) } else { false };
+                if o != p && twice { return no(def, "double parameter", q.name); }
+                k = k.saturating_add(1);
+            }
+            let x = match q.default { Def::F(x) => Some(x), Def::I(n) => Some(n as f64), _ => None };
+            if let Some(x) = x {
+                let low = match q.lo { Some(lo) => x >= lo, None => true };
+                let high = match q.hi { Some(hi) => x <= hi, None => true };
+                if !low || !high { return no(def, "default out of range", q.name); }
+            }
+            i = i.saturating_add(1);
+        }
+        self.defs.insert(at, def);
+        Ok(())
+    }
+
+    pub fn find(&self, name: &str) -> Option<&'static OpDef> {
+        let (at, there) = self.at(name);
+        if there { Some(self.defs[at]) } else { None }
+    }
+
+    // sorted
+    pub fn names(&self) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        for d in self.defs.iter() { v.push(d.name); }
+        v
+    }
+}

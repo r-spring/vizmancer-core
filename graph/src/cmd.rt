@@ -1,0 +1,71 @@
+// N R18-R20 R23 E1 E2: the commands. Signatures only: bodies are piece cmd. The `?` commands, watch, ask and frame
+// belong to piece runner.
+#![dialect(Rust)]
+use super::{Flag, Op, Step, Val, World};
+use base::{Fail, UNSUPPORTED};
+
+// of ["set",P,..]. Dock: path seen from P, None: no host
+#[derive(Clone, Drop, PartialEq)]
+pub enum Attr { Comment(String), Tags(Vec<String>), Dock(Option<String>), Width(f64), Height(f64) }
+
+// Operators by path from the root, connectors by number. None for a name: none wanted; as input: `null`, append (R9).
+#[derive(Clone, Drop, PartialEq)]
+pub enum Cmd {
+    Create(String, String, Option<String>),
+    Delete(Vec<String>),
+    Rename(String, String),
+    Move(Vec<String>, String),
+    Copy(Vec<String>, String),
+    Collapse(Vec<String>, Option<String>),
+    Wire(String, usize, String, Option<usize>),
+    Unwire(String, usize),
+    UnwireAll(String),
+    Par(String, String, Val),
+    Flag(String, Flag, bool),
+    Place(String, f64, f64),
+    Set(String, Attr),
+    Begin(String),
+    End,
+    Undo,
+    Redo,
+}
+
+// what a command did
+#[derive(Drop)]
+pub struct Done {
+    step: Step,
+    made: Vec<Op>,
+}
+
+impl Done {
+    // new operators in order, without those inside them
+    pub fn made(&self) -> &Vec<Op> { &self.made }
+    pub fn into_step(self) -> Step { self.step }
+}
+
+impl Cmd {
+    // one JSON list; unknown command, flag or attribute: refused
+    pub fn from_json(_s: &str) -> Result<Cmd, Fail> {
+        Err(Fail { code: UNSUPPORTED, msg: String::from("not built") })
+    }
+
+    // from_json of it gives the same command
+    pub fn to_json(&self) -> String { String::new() }
+
+    // completely or refused without a change. Begin End Undo Redo: refused, they go through piece undo
+    pub fn apply(&self, _w: &mut World) -> Result<Done, Fail> {
+        Err(Fail { code: UNSUPPORTED, msg: String::from("not built") })
+    }
+}
+
+// R23: commands given while an operator cooks, done in step 5 of the next frame
+pub struct Waiting {
+    cmds: Vec<Cmd>,
+}
+
+impl Waiting {
+    pub fn new() -> Waiting { Waiting { cmds: Vec::new() } }
+    pub fn push(&mut self, _c: Cmd) {}
+    // all so far, in order
+    pub fn take(&mut self) -> Vec<Cmd> { Vec::new() }
+}

@@ -1,0 +1,250 @@
+// K R4 R7, op.md rules 5-9: what a cook read, and versions.
+#![dialect(Rust)]
+use super::{About, Data, Op, Pin, Stop, Tl, TlPart, TlVal, Val};
+use base::Rate;
+use std::collections::HashMap;
+
+// one call of a Host read; equal calls at the same place of a restart get the listed answer
+#[derive(Clone, Drop, PartialEq)]
+pub enum Call {
+    Input(usize),
+    Inputs,
+    All,
+    Par(usize, Option<usize>),
+    Blocks(usize),
+    Pulsed(usize),
+    Find(usize),
+    Finds(usize),
+    Data(Op, usize),
+    Last(Op, usize),
+    ParOf(Op, String),
+    About(Op),
+    Frame,
+    Time,
+    Step,
+    Timeline(Option<Op>),
+    Tl(Tl, TlPart),
+    Slice(Rate),
+}
+
+#[derive(Clone, Drop)]
+pub enum Answer {
+    Data(Option<Data>),
+    All(Vec<Option<Data>>),
+    Val(Option<Val>),
+    Count(usize),
+    Bool(bool),
+    Op(Option<Op>),
+    Ops(Vec<Op>),
+    About(About),
+    Frame(u64),
+    Time(f64),
+    Step(u32),
+    Timeline(Tl),
+    Tl(TlVal),
+    Slice(Option<(i64, i64)>),
+}
+
+// R4: one thing written down, with what it was. Versions are those of `Versions`.
+#[derive(Clone, Drop, PartialEq)]
+pub enum Seen {
+    // input connector of op -> what it is wired to
+    Wire(Op, Pin, Option<(Op, Pin)>),
+    Wires(Op, usize),
+    // path, seen from -> found
+    Path(String, Op, Option<Op>),
+    // operator asked, output -> operator whose data it is (the Out operator behind a COMP, R7), version
+    Data(Op, usize, Op, u64),
+    Par(Op, String, u64),
+    About(Op, u64),
+    Frame,
+    Time,
+    Timeline(Tl, TlPart, TlVal),
+    // file or device -> version
+    Outside(String, u64),
+}
+
+#[derive(Drop)]
+pub enum Next { Known(Answer), Work }
+
+#[derive(Drop)]
+pub enum End { Restart, Done, Fail(String) }
+
+// one answered read; its `Seen` end before `end`
+#[derive(Drop)]
+struct Entry { call: Call, answer: Answer, end: usize }
+
+// Reads of one cook, kept over its restarts.
+#[derive(Drop)]
+pub struct Reads {
+    list: Vec<Entry>,
+    seen: Vec<Seen>,
+    at: usize, // reads answered in this start
+    starts: usize, // without those that only waited on for the same read
+    asked: Option<Call>, // call now being worked out
+    waited: Option<(usize, Call)>, // place and call that set the last mark
+    pending: bool,
+    closed: bool,
+    late: bool, // read after service
+}
+
+impl Reads {
+    // R6: a cook begins with an empty list
+    pub fn new() -> Reads {
+        Reads {
+            list: Vec::new(), seen: Vec::new(), at: 0, starts: 0, asked: None, waited: None, pending: false,
+            closed: false, late: false,
+        }
+    }
+
+    // before each start: back to the first read, mark off; Fail `cook does not settle` after more than reads+2 starts.
+    // reads = those in the list now. A start that waits for the same read as the one before is not counted (rule 9).
+    pub fn start(&mut self) -> Result<(), Stop> {
+        self.at = 0;
+        self.asked = None;
+        self.pending = false;
+        self.closed = false;
+        self.late = false;
+        self.starts = self.starts.saturating_add(1);
+        if self.starts > self.list.len().saturating_add(2) {
+            return Err(Stop::Fail(String::from("cook does not settle")));
+        }
+        Ok(())
+    }
+
+    // before each read. Known: give this answer. Work: the list is cut here, find the answer, then `done` or `wait`.
+    // Fail `read after service`. Ask: an Ask of this start was not passed on, nothing more is read in it
+    pub fn next(&mut self, c: &Call) -> Result<Next, Stop> {
+        if self.closed {
+            self.late = true;
+            return Err(Stop::Fail(String::from("read after service")));
+        }
+        if self.pending { return Err(Stop::Ask); }
+        if let Some(e) = self.list.get(self.at) {
+            if e.call == *c {
+                let a = e.answer.clone();
+                self.at = self.at.saturating_add(1);
+                return Ok(Next::Known(a));
+            }
+        }
+        self.cut();
+        self.asked = Some(c.clone());
+        Ok(Next::Work)
+    }
+
+    // the answer, with all that was seen for it, in order; a ring gives [Seen::Frame] (R12)
+    pub fn done(&mut self, c: Call, a: Answer, seen: Vec<Seen>) {
+        self.cut();
+        for s in seen { self.seen.push(s); }
+        self.list.push(Entry { call: c, answer: a, end: self.seen.len() });
+        self.at = self.list.len();
+        self.asked = None;
+    }
+
+    // sets the mark; the caller then returns Err(Stop::Ask)
+    pub fn wait(&mut self) {
+        if self.pending { return; }
+        self.pending = true;
+        if let Some(c) = self.asked.take() {
+            let again = match &self.waited { Some((at, w)) => *at == self.at && *w == c, None => false };
+            if again { self.starts = self.starts.saturating_sub(1); }
+            self.waited = Some((self.at, c));
+        }
+    }
+
+    // the operator took a service: no reads from here
+    pub fn close(&mut self) { self.closed = true; }
+
+    // after each start. Mark set: Restart whatever was returned; Ask without mark: Fail `ask without read`.
+    // A read after service fails the cook also when the operator went on
+    pub fn end(&self, r: &Result<(), Stop>) -> End {
+        if self.pending { return End::Restart; }
+        if self.late { return End::Fail(String::from("read after service")); }
+        match r {
+            Ok(_) => End::Done,
+            Err(Stop::Ask) => End::Fail(String::from("ask without read")),
+            Err(Stop::Fail(t)) => End::Fail(t.clone()),
+        }
+    }
+
+    // for the up-to-date test, in the order written down (R5); only what the last start read
+    pub fn seen(&self) -> &[Seen] {
+        match self.seen.get(..self.seen_end()) { Some(s) => s, None => self.seen.as_slice() }
+    }
+
+    // pulse parameters read: taken when the cook ends
+    pub fn pulses(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        for e in self.list.iter().take(self.at) {
+            if let Call::Pulsed(p) = &e.call {
+                if !out.contains(p) { out.push(*p); }
+            }
+        }
+        out
+    }
+
+    // where the `Seen` of the first `at` reads end
+    fn seen_end(&self) -> usize {
+        if self.at == 0 { return 0; }
+        match self.list.get(self.at.saturating_sub(1)) { Some(e) => e.end, None => self.seen.len() }
+    }
+
+    fn cut(&mut self) {
+        let n = self.seen_end();
+        self.seen.truncate(n);
+        self.list.truncate(self.at);
+    }
+}
+
+// R7: only ever goes up, also over delete and undo; 0: never cooked
+pub struct Versions {
+    top: u64, // newest version given, one count for all: nothing forgotten can come back
+    data: HashMap<Op, u64>,
+    pars: HashMap<Op, HashMap<String, (Val, u64)>>,
+}
+
+impl Versions {
+    pub fn new() -> Versions { Versions { top: 0, data: HashMap::new(), pars: HashMap::new() } }
+
+    pub fn data(&self, op: Op) -> u64 {
+        match self.data.get(&op) { Some(v) => *v, None => 0 }
+    }
+
+    // after each cook; `same`: operator is selective and its new data are the same, version stays
+    pub fn cooked(&mut self, op: Op, same: bool) -> u64 {
+        let old = self.data(op);
+        if same && old != 0 { return old; }
+        self.top = self.top.saturating_add(1);
+        self.data.insert(op, self.top);
+        self.top
+    }
+
+    // version of a parameter that now has this value; goes up only when it differs from the one before. Called at
+    // each change, not only when read: there and back again is a change too (case T32)
+    pub fn par(&mut self, op: Op, name: &str, v: &Val) -> u64 {
+        if let Some(m) = self.pars.get(&op) {
+            if let Some((old, n)) = m.get(name) {
+                if same_val(old, v) { return *n; }
+            }
+        }
+        self.top = self.top.saturating_add(1);
+        let now = (v.clone(), self.top);
+        match self.pars.get_mut(&op) {
+            Some(m) => { m.insert(String::from(name), now); }
+            None => {
+                let mut m: HashMap<String, (Val, u64)> = HashMap::new();
+                m.insert(String::from(name), now);
+                self.pars.insert(op, m);
+            }
+        }
+        self.top
+    }
+}
+
+// nan is nan; 0 is not -0: their texts differ (V R11)
+fn same_val(a: &Val, b: &Val) -> bool {
+    match (a, b) {
+        (Val::F(x), Val::F(y)) => x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()),
+        _ => *a == *b,
+    }
+}
