@@ -1,0 +1,31 @@
+// K R15-R18: what the flags bypass, lock and allowCooking do to cooking.
+#![dialect(Rust)]
+use super::{Flag, Gate, Op, World};
+
+// R17: the first that applies wins: allowCooking off above it, lock, bypass (R15: own or of a COMP above)
+pub(crate) fn gate(w: &World, op: Op) -> Gate {
+    let mut bypass = w.flag(op, Flag::Bypass);
+    let mut at = w.parent(op);
+    while let Some(c) = at {
+        if !w.flag(c, Flag::AllowCooking) { return Gate::Hold; }
+        if w.flag(c, Flag::Bypass) { bypass = true; }
+        at = w.parent(c);
+    }
+    if w.flag(op, Flag::Lock) { Gate::Hold } else if bypass { Gate::Pass } else { Gate::Cook }
+}
+
+// changes since the flag was made; versions start at 1
+fn changes(w: &World, op: Op, f: Flag) -> u64 { w.flag_version(op, f).saturating_sub(1) }
+
+// R18: goes up with each change of a flag that can make op out of date: its bypass and lock, bypass and allowCooking of
+// the COMPs above. Other than at the last look and op may cook: it is out of date. So nobody has to report a flag
+// change, also not undo. (Turning lock on or allowCooking off counts too, but then op is held.)
+pub(crate) fn stamp(w: &World, op: Op) -> u64 {
+    let mut n = changes(w, op, Flag::Bypass).saturating_add(changes(w, op, Flag::Lock));
+    let mut at = w.parent(op);
+    while let Some(c) = at {
+        n = n.saturating_add(changes(w, c, Flag::Bypass)).saturating_add(changes(w, c, Flag::AllowCooking));
+        at = w.parent(c);
+    }
+    n
+}

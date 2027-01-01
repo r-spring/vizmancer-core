@@ -1,0 +1,133 @@
+// K R20, N R22: the types for the cases of `core`. Each test type puts out one channel `v` with one sample.
+// Rattle has no test builds to hide them in: they are in a project's table only if someone adds `test_types()`.
+#![dialect(Rust)]
+use super::{Cooks, Cx, Data, Def, Family, InDef, Kind, Op, OpDef, ParDef, Stop, World};
+use base::{Chan, Rate};
+
+const CHOP_MAY: &[InDef] = &[InDef { family: Family::Chop, need: false, label: "" }];
+const CHOP_NEED: &[InDef] = &[InDef { family: Family::Chop, need: true, label: "" }];
+const CHOP_OUT: &[Family] = &[Family::Chop];
+const PORT: &[ParDef] = &[
+    ParDef { name: "label", kind: Kind::Str, default: Def::S(""), ..ParDef::NONE },
+    ParDef { name: "connectorder", ..ParDef::NONE },
+];
+const VALUE: &[ParDef] = &[ParDef { name: "value", ..ParDef::NONE }];
+const INDEX: &[ParDef] = &[ParDef { name: "index", kind: Kind::Int, default: Def::I(0), ..ParDef::NONE }];
+const OP_PAR: &[ParDef] = &[ParDef { name: "op", kind: Kind::Op(None), default: Def::S(""), ..ParDef::NONE }];
+
+static BASE_COMP: OpDef = OpDef { name: "baseCOMP", ..OpDef::NONE };
+static IN_CHOP: OpDef = OpDef {
+    name: "inCHOP", family: Family::Chop, ins: CHOP_MAY, outs: CHOP_OUT, pars: PORT, cook: pass, ..OpDef::NONE
+};
+static OUT_CHOP: OpDef = OpDef {
+    name: "outCHOP", family: Family::Chop, ins: CHOP_MAY, outs: CHOP_OUT, pars: PORT, cook: pass, ..OpDef::NONE
+};
+static CONST: OpDef = OpDef {
+    name: "testconstCHOP", family: Family::Chop, outs: CHOP_OUT, pars: VALUE, cook: konst, ..OpDef::NONE
+};
+static SUM: OpDef = OpDef {
+    name: "testsumCHOP", family: Family::Chop, ins: CHOP_MAY, many: true, outs: CHOP_OUT, cook: sum, ..OpDef::NONE
+};
+static PICK: OpDef = OpDef {
+    name: "testpickCHOP", family: Family::Chop, ins: CHOP_MAY, many: true, outs: CHOP_OUT, pars: INDEX, cook: pick,
+    ..OpDef::NONE
+};
+static FRAME: OpDef = OpDef { name: "testframeCHOP", family: Family::Chop, outs: CHOP_OUT, cook: frame, ..OpDef::NONE };
+static STEP: OpDef = OpDef {
+    name: "teststepCHOP", family: Family::Chop, ins: CHOP_MAY, outs: CHOP_OUT, cook: step, ..OpDef::NONE
+};
+static LAST: OpDef = OpDef {
+    name: "testlastCHOP", family: Family::Chop, outs: CHOP_OUT, pars: OP_PAR, cook: last, ..OpDef::NONE
+};
+static FAILS: OpDef = OpDef {
+    name: "testfailCHOP", family: Family::Chop, ins: CHOP_NEED, outs: CHOP_OUT, cook: fails, ..OpDef::NONE
+};
+
+pub fn test_types() -> Vec<&'static OpDef> {
+    let all: [&'static OpDef; 10] =
+        [&BASE_COMP, &IN_CHOP, &OUT_CHOP, &CONST, &SUM, &PICK, &FRAME, &STEP, &LAST, &FAILS];
+    let mut v: Vec<&'static OpDef> = Vec::new();
+    for d in all.iter() { v.push(*d); }
+    v
+}
+
+// one channel `v` with one sample
+pub fn test_sample(x: f64) -> Result<Data, Stop> {
+    let no = Stop::Fail(String::from("no sample"));
+    let c = match Chan::new("v", vec![x]) { Ok(c) => c, Err(_) => return Err(no) };
+    match Data::chop(Rate::near(60.0), 0, false, vec![c]) { Ok(d) => Ok(d), Err(_) => Err(no) }
+}
+
+// last sample of the first channel; None: there is none
+pub fn test_last(d: &Data) -> Option<f64> {
+    match d {
+        Data::Chop(b) => match b.chans().get(0) {
+            Some(c) => match c.samples().last() { Some(x) => Some(*x), None => None },
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+impl Cooks {
+    // K R19 `?value`: what a reader of output 0 would get now, without cooking. None: null
+    pub fn value(&self, w: &World, op: Op) -> Option<f64> {
+        match self.data(w, op, 0) { Some(d) => test_last(&d), None => None }
+    }
+}
+
+// empty data counts 0
+fn v_of(d: &Option<Data>) -> f64 {
+    match d { Some(d) => match test_last(d) { Some(x) => x, None => 0.0 }, None => 0.0 }
+}
+
+// inCHOP: its input 0 is the connector outside if that is wired (N R22, done by the cook)
+fn pass(cx: &mut Cx) -> Result<(), Stop> {
+    if let Some(d) = cx.input(0)? { cx.out(0, d); }
+    Ok(())
+}
+fn konst(cx: &mut Cx) -> Result<(), Stop> {
+    let x = cx.num(0)?;
+    cx.out(0, test_sample(x)?);
+    Ok(())
+}
+fn sum(cx: &mut Cx) -> Result<(), Stop> {
+    let mut s = 0.0;
+    for d in cx.all()?.iter() { s = s + v_of(d); }
+    cx.out(0, test_sample(s)?);
+    Ok(())
+}
+fn pick(cx: &mut Cx) -> Result<(), Stop> {
+    let i = cx.int(0)?;
+    let n = cx.inputs()?;
+    if i >= 0 && (i as u64) < (n as u64) {
+        if let Some(d) = cx.input(i as usize)? { cx.out(0, d); }
+    }
+    Ok(())
+}
+fn frame(cx: &mut Cx) -> Result<(), Stop> {
+    let n = cx.frame();
+    cx.out(0, test_sample(n as f64)?);
+    Ok(())
+}
+struct Total(f64);
+fn step(cx: &mut Cx) -> Result<(), Stop> {
+    cx.frame();
+    let add = match cx.input(0)? { Some(d) => v_of(&Some(d)), None => 1.0 };
+    let s = add + match cx.state::<Total>() { Some(s) => s.0, None => 0.0 };
+    cx.set_state(Total(s));
+    cx.out(0, test_sample(s)?);
+    Ok(())
+}
+fn last(cx: &mut Cx) -> Result<(), Stop> {
+    let d = match cx.find(0)? { Some(o) => cx.last(o, 0)?, None => None };
+    cx.out(0, test_sample(v_of(&d))?);
+    Ok(())
+}
+fn fails(cx: &mut Cx) -> Result<(), Stop> {
+    if let Some(d) = cx.input(0)? {
+        if v_of(&Some(d.clone())) < 0.0 { return Err(Stop::Fail(String::from("below 0"))); }
+        cx.out(0, d);
+    }
+    Ok(())
+}

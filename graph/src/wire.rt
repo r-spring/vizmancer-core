@@ -1,0 +1,208 @@
+// N R8 R9 R24: wires by connector number, and the names that inputs keep of deleted sources.
+#![dialect(Rust)]
+use super::{input_number, input_pin, output_number, output_pin, Family, Link, Op, Pin, World};
+use base::{Fail, ARG, MISSING};
+
+fn fail<T>(code: i32, msg: &str) -> Result<T, Fail> {
+    Err(Fail { code: code, msg: String::from(msg) })
+}
+
+// first of the connectors without gaps (`0..`), if the type has them
+fn repeats_from(w: &World, op: Op) -> Option<usize> {
+    if w.family(op) == Some(Family::Comp) { return None; }
+    match w.def(op) {
+        Some(d) => if d.many && d.ins.len() > 0 { Some(d.ins.len() - 1) } else { None },
+        None => None,
+    }
+}
+
+fn link_on(l: &Vec<Link>, at: Pin) -> Option<usize> {
+    let mut i: usize = 0;
+    while i < l.len() {
+        if l[i].at() == at { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+fn again(l: &Link, at: Pin) -> Link {
+    match l.from() {
+        Some((s, out)) => Link::wire(at, s, out),
+        None => Link::lost(at, match l.lost_name() { Some(n) => n, None => "" }),
+    }
+}
+
+// closes the gaps of the `0..` connectors, order kept
+pub(crate) fn packed(w: &World, op: Op, links: Vec<Link>) -> Vec<Link> {
+    let b = match repeats_from(w, op) { Some(b) => b, None => return links };
+    let mut out: Vec<Link> = Vec::new();
+    let mut many: Vec<(usize, Link)> = Vec::new();
+    for l in links.iter() {
+        match l.at() {
+            Pin::Nr(i) => if i < b {
+                out.push(l.clone());
+            } else {
+                let mut k: usize = 0;
+                while k < many.len() && many[k].0 < i { k += 1; }
+                many.insert(k, (i, l.clone()));
+            },
+            _ => out.push(l.clone()),
+        }
+    }
+    let mut n = b;
+    for (_, l) in many.iter() {
+        out.push(again(l, Pin::Nr(n)));
+        n = n.saturating_add(1);
+    }
+    out
+}
+
+// Ends the wires of `reader` that come from `src` (only: from this output). lost: the source is being deleted, so an
+// input with a fixed place keeps its name (R24).
+pub(crate) fn cut_wires(w: &mut World, reader: Op, src: Op, only: Option<Pin>, lost: bool) -> Result<(), Fail> {
+    let from = repeats_from(w, reader);
+    let name = String::from(w.name(src));
+    let mut keep: Vec<Link> = Vec::new();
+    for l in w.links(reader).iter() {
+        let mut gone = false;
+        if let Some((s, out)) = l.from() {
+            gone = s == src && match only { Some(p) => p == out, None => true };
+        }
+        if !gone {
+            keep.push(l.clone());
+        } else if lost {
+            let fixed = match l.at() {
+                Pin::Nr(i) => match from { Some(b) => i < b, None => true },
+                Pin::Of(_) => true,
+                _ => false,
+            };
+            if fixed { keep.push(Link::lost(l.at(), name.as_str())); }
+        }
+    }
+    let keep = packed(w, reader, keep);
+    w.set_links(reader, keep)
+}
+
+// wire from output `out` of `src` to input `input` of `dst`; None: `null`
+pub fn connect(w: &mut World, src: Op, out: usize, dst: Op, input: Option<usize>) -> Result<(), Fail> {
+    if !w.has(src) || !w.has(dst) { return fail(MISSING, "no such operator"); }
+    if src == dst { return fail(ARG, "wire to itself"); }
+    if w.parent(dst).is_none() || w.parent(src) != w.parent(dst) { return fail(ARG, "wire from another network"); }
+    let (from, family) = match output_pin(w, src, out) { Some(p) => p, None => return fail(MISSING, "no such output") };
+    let mut links = w.links(dst);
+    let many = repeats_from(w, dst);
+    // number of wires and names on the fixed places before `0..`, and behind them
+    let mut end: usize = match many { Some(b) => b, None => 0 };
+    if let Some(b) = many {
+        for l in links.iter() {
+            if let Pin::Nr(i) = l.at() { if i >= b { end = end.saturating_add(1); } }
+        }
+    }
+    let k = match input {
+        Some(k) => {
+            if many.is_some() && k > end && k >= match many { Some(b) => b, None => 0 } { return fail(MISSING, "no such input"); }
+            k
+        }
+        None => {
+            let mut k: usize = 0;
+            loop {
+                if let Some(b) = many { if k >= b { k = end; break; } }
+                let pin = match input_pin(w, dst, k) { Some((p, _)) => p, None => return fail(MISSING, "no free input") };
+                match link_on(&links, pin) {
+                    Some(i) => if links[i].from().is_none() { break; },
+                    None => break,
+                }
+                k = k.saturating_add(1);
+            }
+            k
+        }
+    };
+    let (at, wants) = match input_pin(w, dst, k) { Some(p) => p, None => return fail(MISSING, "no such input") };
+    if wants != family { return fail(ARG, "wire of another family"); }
+    match link_on(&links, at) {
+        Some(i) => links[i] = Link::wire(at, src, from),
+        None => links.push(Link::wire(at, src, from)),
+    }
+    w.set_links(dst, links)
+}
+
+// takes the wire, or the kept name, off input k
+pub fn unwire(w: &mut World, dst: Op, k: usize) -> Result<(), Fail> {
+    if !w.has(dst) { return fail(MISSING, "no such operator"); }
+    // an unknown type keeps its wires by number
+    let at = match input_pin(w, dst, k) { Some((p, _)) => p, None => Pin::Nr(k) };
+    let mut links = w.links(dst);
+    match link_on(&links, at) {
+        Some(i) => { links.remove(i); }
+        None => return fail(MISSING, "no wire there"),
+    }
+    let links = packed(w, dst, links);
+    w.set_links(dst, links)
+}
+
+// every input; parent-child wires stay
+pub fn unwire_all(w: &mut World, dst: Op) -> Result<(), Fail> {
+    if !w.has(dst) { return fail(MISSING, "no such operator"); }
+    let mut keep: Vec<Link> = Vec::new();
+    for l in w.links(dst).iter() {
+        if let Pin::Top(_) = l.at() { keep.push(l.clone()); }
+    }
+    if w.parent(dst).is_none() { return Ok(()); }
+    w.set_links(dst, keep)
+}
+
+// per input connector (source, output number), without closing empty ones
+pub fn wires(w: &World, dst: Op) -> Vec<Option<(Op, usize)>> {
+    let mut v: Vec<Option<(Op, usize)>> = Vec::new();
+    for l in w.links(dst).iter() {
+        if let Some((s, out)) = l.from() {
+            if let (Some(i), Some(o)) = (input_number(w, dst, l.at()), output_number(w, s, out)) {
+                while v.len() <= i { v.push(None); }
+                v[i] = Some((s, o));
+            }
+        }
+    }
+    v
+}
+
+// R24: after `op` was created or copied into its network
+pub(crate) fn arrived(w: &mut World, op: Op) -> Result<(), Fail> {
+    let c = match w.parent(op) { Some(c) => c, None => return Ok(()) };
+    let (from, family) = match output_pin(w, op, 0) { Some(p) => p, None => return Ok(()) };
+    let name = String::from(w.name(op));
+    let mut others = w.children(c);
+    if c == w.root() { others.push(w.local()); }
+    for r in others.iter() {
+        if *r == op { continue; }
+        let mut links = w.links(*r);
+        let mut changed = false;
+        let mut i: usize = 0;
+        while i < links.len() {
+            let waits = match links[i].lost_name() { Some(n) => n == name.as_str(), None => false };
+            if waits {
+                let at = links[i].at();
+                let fits = match input_number(w, *r, at) {
+                    Some(k) => match input_pin(w, *r, k) { Some((_, f)) => f == family, None => false },
+                    None => false,
+                };
+                if fits {
+                    links[i] = Link::wire(at, op, from);
+                    changed = true;
+                }
+            }
+            i += 1;
+        }
+        if changed { w.set_links(*r, links)?; }
+    }
+    Ok(())
+}
+
+// `create`: World::create, then the inputs that wait for this name are wired to it (R24)
+pub fn create_op(w: &mut World, c: Op, type_name: &str, want: Option<&str>) -> Result<Op, Fail> {
+    let m = w.mark();
+    let op = w.create(c, type_name, want)?;
+    match arrived(w, op) {
+        Ok(()) => Ok(op),
+        Err(f) => { w.back(m); Err(f) }
+    }
+}

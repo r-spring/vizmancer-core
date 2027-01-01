@@ -1,0 +1,535 @@
+// K R1 R4-R11 E1 E2, op.md 2 5-7. T.. = lines of docs/specs/cases/core/cook.jsonl; the runner runs them whole later
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use base::Rate;
+use graph::*;
+mod kit { pub mod ops; }
+use kit::ops::{first, sample, v_of, Rig};
+
+const TWO: &[InDef] = &[InDef { family: Family::Chop, need: false, label: "" }, InDef { family: Family::Chop, need: false, label: "" }];
+const ONE: &[InDef] = &[InDef { family: Family::Chop, need: false, label: "" }];
+const OUT: &[Family] = &[Family::Chop];
+
+static ALL: OpDef = OpDef { name: "allCHOP", family: Family::Chop, ins: ONE, many: true, outs: OUT, cook: all, ..OpDef::NONE };
+static SWALLOW: OpDef = OpDef { name: "swallowCHOP", family: Family::Chop, ins: TWO, outs: OUT, cook: swallow, ..OpDef::NONE };
+static SIGN: OpDef = OpDef { name: "signCHOP", family: Family::Chop, ins: ONE, outs: OUT, cook: sign, ..OpDef::NONE };
+static PARS: OpDef = OpDef {
+    name: "parsCHOP", family: Family::Chop, ins: ONE, outs: OUT, cook: pars,
+    pars: &[
+        ParDef { name: "go", kind: Kind::Pulse, ..ParDef::NONE },
+        ParDef { name: "mode", kind: Kind::Menu, default: Def::S("b"), menu: &[("a", "A"), ("b", "B")], ..ParDef::NONE },
+        ParDef { name: "k", kind: Kind::Sequence, default: Def::I(1), ..ParDef::NONE },
+        ParDef { name: "x", default: Def::F(0.5), seq: Some(2), ..ParDef::NONE },
+    ],
+    ..OpDef::NONE
+};
+static LOOK: OpDef = OpDef {
+    name: "lookCHOP", family: Family::Chop, outs: OUT, cook: look,
+    pars: &[ParDef { name: "op", kind: Kind::Op(None), default: Def::S(""), ..ParDef::NONE }], ..OpDef::NONE
+};
+static LOOKS: OpDef = OpDef {
+    name: "looksCHOP", family: Family::Chop, outs: OUT, cook: looks,
+    pars: &[ParDef { name: "op", kind: Kind::Op(None), default: Def::S(""), ..ParDef::NONE }], ..OpDef::NONE
+};
+static TIMES: OpDef = OpDef { name: "timesCHOP", family: Family::Chop, outs: OUT, cook: times, ..OpDef::NONE };
+static SERVE: OpDef = OpDef { name: "serveCHOP", family: Family::Chop, ins: ONE, outs: OUT, cook: serve, ..OpDef::NONE };
+static MADEUP: OpDef = OpDef { name: "madeupCHOP", family: Family::Chop, outs: OUT, cook: madeup, ..OpDef::NONE };
+
+fn all(cx: &mut Cx) -> Result<(), Stop> {
+    let mut s = 0.0;
+    for d in cx.all()?.iter() { s = s * 10.0 + v_of(d); }
+    cx.out(0, sample(s)?);
+    Ok(())
+}
+// goes on after an Ask
+fn swallow(cx: &mut Cx) -> Result<(), Stop> {
+    let a = match cx.input(0) { Ok(d) => v_of(&d), Err(_) => 1000.0 };
+    let b = match cx.input(1) { Ok(d) => v_of(&d), Err(_) => 1000.0 };
+    cx.warn("w");
+    cx.out(0, sample(a + b)?);
+    Ok(())
+}
+// selective
+fn sign(cx: &mut Cx) -> Result<(), Stop> {
+    let x = v_of(&cx.input(0)?);
+    if x == 99.0 { cx.keep(); }
+    cx.out(0, sample(if x < 0.0 { -1.0 } else { 1.0 })?);
+    cx.spare_if_same();
+    Ok(())
+}
+fn pars(cx: &mut Cx) -> Result<(), Stop> {
+    let go = cx.pulsed(0)?;
+    let m = cx.menu(1)?;
+    let n = cx.blocks(2)?;
+    let x = cx.num_at(3, 0)?;
+    cx.input(0)?;
+    cx.out(0, sample((if go { 100.0 } else { 0.0 }) + (m as f64) * 10.0 + (n as f64) + x)?);
+    Ok(())
+}
+// data, a parameter and the number of flags of another operator
+fn look(cx: &mut Cx) -> Result<(), Stop> {
+    let o = match cx.find(0)? { Some(o) => o, None => { cx.out(0, sample(-1.0)?); return Ok(()); } };
+    let v = match cx.par_of(o, "value")? { Some(Val::F(x)) => x, _ => 0.0 };
+    let f = cx.about(o)?.flags.len() as f64;
+    let d = v_of(&cx.data(o, 0)?);
+    cx.out(0, sample(d + 10.0 * v + 1000.0 * f)?);
+    Ok(())
+}
+fn looks(cx: &mut Cx) -> Result<(), Stop> {
+    let mut s = 0.0;
+    for o in cx.finds(0)?.iter() { s = s * 10.0 + v_of(&cx.data(*o, 0)?); }
+    cx.out(0, sample(s)?);
+    Ok(())
+}
+// samples due at 120 per second, 1000 with time standing
+fn times(cx: &mut Cx) -> Result<(), Stop> {
+    let t = cx.time();
+    let v = if cx.step() == 0 { 1000.0 } else {
+        match cx.slice(Rate::near(120.0)) { Some((a, b)) => (b - a) as f64 + 1.0, None => 0.0 }
+    };
+    cx.out(0, sample(v + t)?);
+    Ok(())
+}
+fn serve(cx: &mut Cx) -> Result<(), Stop> {
+    let r = cx.input(0);
+    let n = match cx.service::<u64>() { Some(n) => { *n = n.saturating_add(1); *n } None => 0 };
+    r?;
+    cx.out(0, sample(n as f64)?);
+    Ok(())
+}
+fn madeup(_cx: &mut Cx) -> Result<(), Stop> { Err(Stop::Ask) }
+
+fn sum_of(r: &mut Rig, a: f64, b: f64) -> (Op, Op, Op) {
+    let x = r.make("testconstCHOP", "a");
+    let y = r.make("testconstCHOP", "b");
+    let s = r.make("testsumCHOP", "s");
+    r.wire(x, s, 0);
+    r.wire(y, s, 1);
+    r.num(x, a);
+    r.num(y, b);
+    (x, y, s)
+}
+
+fn t1() -> bool {
+    let mut r = Rig::new(&[]);
+    let a = r.make("testconstCHOP", "a");
+    let s = r.make("testsumCHOP", "s");
+    r.wire(a, s, 0);
+    r.num(a, 2.0);
+    r.run(3);
+    let none = r.cooks(a) == 0 && r.cooks(s) == 0 && r.value(s).is_none();
+    r.ok("T1 not asked", none);
+    r.ask(s);
+    r.is("T1", s, 2.0, 1);
+    r.is("T1", a, 2.0, 1);
+    r.ask(s);
+    r.run(2);
+    r.ask(s);
+    r.is("T1 again", s, 2.0, 1);
+    r.is("T1 again", a, 2.0, 1);
+    !r.bad
+}
+
+fn t2_t3() -> bool {
+    let mut r = Rig::new(&[]);
+    let (a, b, s) = sum_of(&mut r, 1.0, 10.0);
+    r.watch(s);
+    r.run(5);
+    r.is("T2", s, 11.0, 1);
+    r.num(a, 4.0);
+    r.run(1);
+    r.is("T2", s, 14.0, 2);
+    r.is("T2", a, 4.0, 2);
+    r.is("T2", b, 10.0, 1);
+    r.num(a, 4.0);
+    r.run(1);
+    r.is("T3", s, 14.0, 2);
+    !r.bad
+}
+
+fn t4() -> bool {
+    let mut r = Rig::new(&[]);
+    let f = r.make("testframeCHOP", "f");
+    let s = r.make("testsumCHOP", "s");
+    let a = r.make("testconstCHOP", "a");
+    let t = r.make("testsumCHOP", "t");
+    r.wire(f, s, 0);
+    r.wire(a, t, 0);
+    r.watch(s);
+    r.watch(t);
+    r.run(4);
+    r.is("T4", s, 4.0, 4);
+    r.is("T4", f, 4.0, 4);
+    r.is("T4", t, 0.0, 1);
+    r.unwatch(s);
+    r.run(3);
+    r.is("T4 unwatched", s, 4.0, 4);
+    r.is("T4 unwatched", f, 4.0, 4);
+    !r.bad
+}
+
+fn t5() -> bool {
+    let mut r = Rig::new(&[]);
+    let a = r.make("testconstCHOP", "a");
+    let b = r.make("testframeCHOP", "b");
+    let p = r.make("testpickCHOP", "p");
+    r.wire(a, p, 0);
+    r.wire(b, p, 1);
+    r.num(a, 7.0);
+    r.watch(p);
+    r.run(3);
+    r.is("T5", p, 7.0, 1);
+    let none = r.cooks(a) == 1 && r.cooks(b) == 0;
+    r.ok("T5 b asked", none);
+    r.par(p, "index", Val::I(1));
+    r.run(2);
+    r.is("T5", p, 5.0, 3);
+    r.is("T5", b, 5.0, 2);
+    r.par(p, "index", Val::I(0));
+    r.run(2);
+    r.is("T5", p, 7.0, 4);
+    r.is("T5", a, 7.0, 1);
+    r.is("T5", b, 5.0, 2);
+    !r.bad
+}
+
+fn t6() -> bool {
+    let mut r = Rig::new(&[]);
+    let f = r.make("testframeCHOP", "f");
+    let s = r.make("testsumCHOP", "s");
+    let t = r.make("testsumCHOP", "t");
+    r.wire(f, s, 0);
+    r.wire(f, s, 1);
+    r.wire(s, t, 0);
+    r.wire(f, t, 1);
+    r.watch(t);
+    r.watch(s);
+    r.run(2);
+    r.is("T6", t, 6.0, 2);
+    r.is("T6", s, 4.0, 2);
+    r.is("T6", f, 2.0, 2);
+    !r.bad
+}
+
+fn t7_t8() -> bool {
+    let mut r = Rig::new(&[]);
+    let a = r.make("testconstCHOP", "a");
+    let x = r.make("testfailCHOP", "x");
+    let s = r.make("testsumCHOP", "s");
+    r.wire(x, s, 0);
+    r.watch(s);
+    r.run(1);
+    let e = r.c.error(&r.w, x) == Some(String::from("input 0 missing")) && r.c.error(&r.w, s).is_none() && r.value(x).is_none();
+    r.ok("T8", e);
+    r.is("T8", s, 0.0, 1);
+    r.wire(a, x, 0);
+    r.num(a, 5.0);
+    r.run(1);
+    r.is("T7", s, 5.0, 2);
+    r.num(a, -1.0);
+    r.run(2);
+    let e = r.c.error(&r.w, x).is_some() && r.c.error(&r.w, s).is_none() && r.cooks(x) == 3;
+    r.ok("T7 error", e);
+    r.is("T7", s, 0.0, 3);
+    r.num(a, 6.0);
+    r.run(1);
+    r.is("T7", s, 6.0, 4);
+    let e = r.c.error(&r.w, x).is_none();
+    r.ok("T7 over", e);
+    !r.bad
+}
+
+// data through the connectors of a COMP
+fn t18() -> bool {
+    let mut r = Rig::new(&[]);
+    let c = r.make("baseCOMP", "c");
+    let a = r.make("testconstCHOP", "a");
+    let s = r.make("testsumCHOP", "s");
+    let i = r.make_in(c, "inCHOP", "i");
+    let o = r.make_in(c, "outCHOP", "o");
+    r.wire(i, o, 0);
+    r.link(c, Link::wire(Pin::Of(i), a, Pin::Nr(0)));
+    r.link(s, Link::wire(Pin::Nr(0), c, Pin::Of(o)));
+    r.num(a, 8.0);
+    r.watch(s);
+    r.run(3);
+    r.is("T18", s, 8.0, 1);
+    r.is("T18", a, 8.0, 1);
+    // the COMP itself: its output, by number
+    let v = r.value(c);
+    r.ok("T18 value of the COMP", v == Some(8.0));
+    r.num(a, 9.0);
+    r.ask(c);
+    let v = r.value(c);
+    r.ok("T18 ask the COMP", v == Some(9.0) && r.cooks(s) == 1);
+    !r.bad
+}
+
+// `a` deleted and brought back
+fn t19() -> bool {
+    let mut r = Rig::new(&[]);
+    let (a, b, s) = sum_of(&mut r, 1.0, 2.0);
+    r.watch(s);
+    r.run(1);
+    r.is("T19", s, 3.0, 1);
+    let m = r.w.mark();
+    let gone = r.w.set_links(s, vec![Link::wire(Pin::Nr(0), b, Pin::Nr(0))]).is_ok() && r.w.remove(a).is_ok();
+    r.ok("T19 remove", gone);
+    let step = r.w.take(m);
+    r.run(2);
+    r.is("T19", s, 2.0, 2);
+    let back = r.w.revert(step).is_ok() && r.cooks(a) == 0;
+    r.ok("T19 back, never cooked", back);
+    r.run(1);
+    r.is("T19", s, 3.0, 3);
+    r.is("T19", a, 1.0, 1);
+    !r.bad
+}
+
+fn t27() -> bool {
+    let mut r = Rig::new(&[]);
+    let a = r.make("testconstCHOP", "a");
+    let b = r.make("testconstCHOP", "b");
+    let s = r.make("testsumCHOP", "s");
+    r.num(a, 1.0);
+    r.num(b, 2.0);
+    r.wire(a, s, 0);
+    r.watch(s);
+    r.run(1);
+    r.is("T27", s, 1.0, 1);
+    r.wire(b, s, 1);
+    r.run(1);
+    r.is("T27", s, 3.0, 2);
+    r.wire(b, s, 0);
+    r.run(2);
+    r.is("T27", s, 4.0, 3);
+    !r.bad
+}
+
+fn t32() -> bool {
+    let mut r = Rig::new(&[]);
+    let f = r.make("testframeCHOP", "f");
+    let p = r.make("testpickCHOP", "p");
+    let a = r.make("testconstCHOP", "a");
+    let s = r.make("testsumCHOP", "s");
+    r.wire(f, p, 0);
+    r.wire(a, p, 1);
+    r.wire(p, s, 0);
+    r.par(p, "index", Val::I(1));
+    r.watch(s);
+    r.run(2);
+    r.is("T32", s, 0.0, 1);
+    r.par(p, "index", Val::I(5));
+    r.par(p, "index", Val::I(1));
+    r.run(1);
+    r.is("T32 there and back", s, 0.0, 2);
+    let set = r.w.set_flag(s, Flag::Viewer, true).is_ok();
+    r.ok("T32 flag", set);
+    r.run(1);
+    r.is("T32 viewer", s, 0.0, 2);
+    !r.bad
+}
+
+// E2
+fn t25() -> bool {
+    let mut r = Rig::new(&[]);
+    let a = r.make("testconstCHOP", "a");
+    r.num(a, 1.0);
+    let mut at = a;
+    let mut i: usize = 0;
+    while i < 100000 {
+        let s = r.make("testsumCHOP", &format!("s{}", i));
+        r.wire(at, s, 0);
+        at = s;
+        i = i.saturating_add(1);
+    }
+    r.ask(at);
+    r.is("T25", at, 1.0, 1);
+    // the test goes as deep as the cook
+    r.run(1);
+    r.ask(at);
+    r.is("T25 up to date", at, 1.0, 1);
+    r.num(a, 2.0);
+    r.ask(at);
+    r.is("T25 changed", at, 2.0, 2);
+    !r.bad
+}
+
+// every operator read twice by the next: each asked once, not 2^60 times
+fn ladder() -> bool {
+    let mut r = Rig::new(&[]);
+    let a = r.make("testconstCHOP", "a");
+    r.num(a, 0.0);
+    let mut at = a;
+    let mut i: usize = 0;
+    while i < 60 {
+        let s = r.make("testsumCHOP", &format!("s{}", i));
+        r.wire(at, s, 0);
+        r.wire(at, s, 1);
+        at = s;
+        i = i.saturating_add(1);
+    }
+    r.ask(at);
+    r.run(2);
+    r.ask(at);
+    r.is("ladder", at, 0.0, 1);
+    !r.bad
+}
+
+fn waits() -> bool {
+    let mut r = Rig::new(&[&ALL, &SWALLOW, &SERVE, &MADEUP]);
+    let (a, b, _) = sum_of(&mut r, 3.0, 4.0);
+    let l = r.make("allCHOP", "l");
+    r.wire(a, l, 0);
+    r.wire(b, l, 1);
+    r.wire(a, l, 2);
+    r.ask(l);
+    r.is("all", l, 343.0, 1);
+    r.num(b, 5.0);
+    r.ask(l);
+    r.is("all", l, 353.0, 2);
+    r.num(a, 1.0);
+    r.num(b, 2.0);
+    let w = r.make("swallowCHOP", "w");
+    r.wire(a, w, 0);
+    r.wire(b, w, 1);
+    r.ask(w);
+    r.is("swallowed Ask", w, 3.0, 1);
+    let one = r.c.warnings(&r.w, w).len() == 1;
+    r.ok("warnings of a start with Ask", one);
+    // the service is reached by the last start only
+    r.c.set_service(5u64);
+    r.num(a, 6.0);
+    let v = r.make("serveCHOP", "v");
+    r.wire(a, v, 0);
+    r.ask(v);
+    r.is("service", v, 6.0, 1);
+    let m = r.make("madeupCHOP", "m");
+    r.ask(m);
+    let e = r.c.error(&r.w, m) == Some(String::from("ask without read"));
+    r.ok("made-up Ask", e);
+    !r.bad
+}
+
+// R7
+fn selective() -> bool {
+    let mut r = Rig::new(&[&SIGN]);
+    let a = r.make("testconstCHOP", "a");
+    let g = r.make("signCHOP", "g");
+    let s = r.make("testsumCHOP", "s");
+    r.wire(a, g, 0);
+    r.wire(g, s, 0);
+    r.num(a, 1.0);
+    r.watch(s);
+    r.run(1);
+    r.num(a, 2.0);
+    r.run(1);
+    r.is("same data", g, 1.0, 2);
+    r.is("same data", s, 1.0, 1);
+    r.num(a, -2.0);
+    r.run(1);
+    r.is("other data", s, -1.0, 2);
+    r.num(a, 99.0);
+    r.run(1);
+    r.is("keep", g, -1.0, 4);
+    r.is("keep", s, -1.0, 2);
+    !r.bad
+}
+
+fn parameters() -> bool {
+    let mut r = Rig::new(&[&PARS]);
+    let a = r.make("testframeCHOP", "a");
+    let p = r.make("parsCHOP", "p");
+    r.ask(p);
+    r.is("menu, sequence", p, 11.5, 1);
+    r.par(p, "k0x", Val::F(0.25));
+    r.par(p, "mode", Val::S(String::from("a")));
+    r.ask(p);
+    r.is("set", p, 1.25, 2);
+    // taken by the one cook, also over a restart
+    r.wire(a, p, 0);
+    r.c.press(&r.w, p, 0);
+    r.ask(p);
+    r.is("pulse", p, 101.25, 3);
+    r.ask(p);
+    r.is("taken", p, 101.25, 3);
+    r.run(1);
+    r.ask(p);
+    r.is("over", p, 1.25, 4);
+    !r.bad
+}
+
+fn others() -> bool {
+    let mut r = Rig::new(&[&LOOK, &LOOKS]);
+    let l = r.make("lookCHOP", "l");
+    r.path(l, "a");
+    r.ask(l);
+    r.is("nothing found", l, -1.0, 1);
+    let a = r.make("testconstCHOP", "a");
+    r.num(a, 2.0);
+    r.ask(l);
+    // expose showDocked allowCooking; the first operator, l, is current
+    r.is("found", l, 3022.0, 2);
+    r.ask(l);
+    r.is("found", l, 3022.0, 2);
+    let set = r.w.set_flag(a, Flag::Display, true).is_ok();
+    r.ok("flag", set);
+    r.ask(l);
+    r.is("about", l, 4022.0, 3);
+    r.is("about", a, 2.0, 1);
+    let named = r.w.set_name(a, "z").is_ok();
+    r.ok("name", named);
+    r.ask(l);
+    r.is("lost", l, -1.0, 4);
+    let b = r.make("testconstCHOP", "b");
+    r.num(b, 3.0);
+    let m = r.make("looksCHOP", "m");
+    r.path(m, "b no /z b b/");
+    r.ask(m);
+    r.is("list of paths", m, 32.0, 1);
+    !r.bad
+}
+
+fn clock() -> bool {
+    let mut r = Rig::new(&[&TIMES]);
+    let t = r.make("timesCHOP", "t");
+    r.run(60);
+    r.ask(t);
+    r.is("slice", t, 3.0, 1);
+    r.stand();
+    r.run(1);
+    r.ask(t);
+    r.is("time stands", t, 1001.0, 2);
+    r.run(3);
+    r.ask(t);
+    r.is("still stands", t, 1001.0, 2);
+    let l = r.c.last_cook(&r.w, t) == Some(60);
+    r.ok("last cook", l);
+    r.c.stale(&r.w, t);
+    r.ask(t);
+    r.is("stale", t, 1001.0, 3);
+    let none = match r.c.data(&r.w, t, 1) { Some(d) => first(&d).is_some(), None => true };
+    r.ok("no such output", none);
+    !r.bad
+}
+
+fn main() -> u8 {
+    let mut ok = t1();
+    ok = t2_t3() && ok;
+    ok = t4() && ok;
+    ok = t5() && ok;
+    ok = t6() && ok;
+    ok = t7_t8() && ok;
+    ok = t18() && ok;
+    ok = t19() && ok;
+    ok = t27() && ok;
+    ok = t32() && ok;
+    ok = ladder() && ok;
+    ok = waits() && ok;
+    ok = selective() && ok;
+    ok = parameters() && ok;
+    ok = others() && ok;
+    ok = clock() && ok;
+    ok = t25() && ok;
+    if ok { 0 } else { 1 }
+}

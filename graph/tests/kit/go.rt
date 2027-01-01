@@ -1,0 +1,15 @@
+#![dialect(Rust)]
+use graph::*;
+use super::net::all;
+
+// does the commands; `.` done, `x` refused
+pub fn go(w: &mut World, u: &mut Undo, lines: &[&str]) -> String {
+    let mut s = String::new();
+    for l in lines.iter() {
+        let before = all(w);
+        let ok = match Cmd::from_json(l) { Ok(c) => u.run(w, &c).is_ok(), Err(_) => false };
+        if !ok && all(w) != before { println!("changed by refused {}", l); s.push('!'); }
+        s.push(if ok { '.' } else { 'x' });
+    }
+    s
+}

@@ -1,0 +1,130 @@
+// N R18 R19 R23 E1 E2; T.. = lines of docs/specs/cases/core/network.jsonl. Also the small case runner that undo.rt uses.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use graph::*;
+mod kit { pub mod net; pub mod go; }
+use kit::net::*;
+use kit::go::go;
+
+// every form of R19 as JSON writes it
+const FORMS: &[&str] = &[
+    "[\"create\",\"/\",\"testconstCHOP\",\"a\"]", "[\"create\",\"/c/d\",\"baseCOMP\",null]", "[\"create\",\"/\",\"testconstCHOP\",\"\"]",
+    "[\"delete\",[\"/a\",\"/b/c\"]]", "[\"delete\",[]]", "[\"rename\",\"/a\",\"b\"]", "[\"move\",[\"/a\"],\"/c\"]",
+    "[\"copy\",[\"/a\",\"/b\"],\"/\"]", "[\"collapse\",[\"/a\"],null]", "[\"collapse\",[\"/a\"],\"g\"]",
+    "[\"wire\",\"/a\",0,\"/s\",null]", "[\"wire\",\"/a\",1,\"/s\",12]", "[\"unwire\",\"/s\",3]", "[\"unwireall\",\"/s\"]",
+    "[\"par\",\"/a\",\"value\",5]", "[\"par\",\"/a\",\"value\",-2.5]", "[\"par\",\"/a\",\"value\",5.0]", "[\"par\",\"/a\",\"value\",-0.0]",
+    "[\"par\",\"/a\",\"value\",1e-07]", "[\"par\",\"/a\",\"value\",1.5e+300]", "[\"par\",\"/a\",\"value\",-9223372036854775808]",
+    "[\"par\",\"/a\",\"value\",\"nan\"]", "[\"par\",\"/a\",\"on\",true]", "[\"par\",\"/a\",\"on\",false]",
+    "[\"par\",\"/a\",\"text\",\"q \\\" b \\\\ n \\n r \\r t \\t \\b \\f \\u0001 \\u001f / ä 𝄞\"]",
+    "[\"flag\",\"/a\",\"activeViewer\",1]", "[\"flag\",\"/a\",\"allowCooking\",0]", "[\"place\",\"/a\",10,-20]", "[\"place\",\"/a\",0.5,1e+16]",
+    "[\"set\",\"/a\",\"comment\",\"hi\"]", "[\"set\",\"/a\",\"tags\",[\"x\",\"y z\"]]", "[\"set\",\"/a\",\"tags\",[]]", "[\"set\",\"/a\",\"dock\",\"../b\"]",
+    "[\"set\",\"/a\",\"dock\",null]", "[\"set\",\"/a\",\"dock\",\"\"]", "[\"set\",\"/a\",\"width\",200]", "[\"set\",\"/a\",\"height\",90.5]",
+    "[\"begin\",\"x\"]", "[\"end\"]", "[\"undo\"]", "[\"redo\"]",
+];
+
+// T29
+fn same_text() -> bool {
+    for f in FORMS.iter() {
+        let c = match Cmd::from_json(f) { Ok(c) => c, Err(e) => { println!("{}: {}", f, e.msg); return false; } };
+        if !is("T29", &c.to_json(), f) { return false; }
+        if !yes("T29 same", match Cmd::from_json(&c.to_json()) { Ok(d) => d == c, Err(_) => false }) { return false; }
+    }
+    // other ways to write the same
+    let c = Cmd::Par(String::from("/a"), String::from("t"), Val::S(String::from("ä𝄞/A")));
+    yes("escapes", match Cmd::from_json(" [ \"par\" ,\t\"\\/a\",\"t\",\n\"\\u00e4\\uD834\\udd1e\\/\\u0041\" ] ") { Ok(d) => d == c, Err(_) => false })
+        && is("inf", &Cmd::Par(String::from("/a"), String::from("v"), Val::F(f64::NEG_INFINITY)).to_json(), "[\"par\",\"/a\",\"v\",\"-inf\"]")
+        && is("far", &Cmd::Place(String::from("/a"), -0.0, 3.0).to_json(), "[\"place\",\"/a\",-0.0,3]")
+}
+
+fn refused() -> bool {
+    let bad: &[&str] = &[
+        "", " ", "[]", "{}", "\"undo\"", "[\"undo\"", "[\"undo\"]]", "[\"undo\"] x", "[\"undo\",]", "[,\"undo\"]", "[\"undo\",1]", "[undo]", "[null]", "[1]",
+        "[\"nix\"]", "[\"?list\",\"/\"]", "[\"Undo\"]", "[\"create\",\"/\",\"t\"]", "[\"create\",\"/\",\"t\",1]", "[\"create\",\"/\",\"t\",\"a\",1]",
+        "[\"create\",null,\"t\",\"a\"]", "[\"delete\",\"/a\"]", "[\"delete\",[1]]", "[\"delete\",[\"/a\",]]", "[\"delete\",[\"/a\"", "[\"delete\",[[\"/a\"]]]",
+        "[\"wire\",\"/a\",-1,\"/b\",0]", "[\"wire\",\"/a\",null,\"/b\",0]", "[\"wire\",\"/a\",0,\"/b\",0.5]", "[\"unwire\",\"/a\",null]",
+        "[\"par\",\"/a\",\"v\",null]", "[\"par\",\"/a\",\"v\",[\"x\"]]", "[\"par\",\"/a\",\"v\",01]", "[\"par\",\"/a\",\"v\",+1]", "[\"par\",\"/a\",\"v\",.5]",
+        "[\"par\",\"/a\",\"v\",5.]", "[\"par\",\"/a\",\"v\",1e]", "[\"par\",\"/a\",\"v\",-]", "[\"par\",\"/a\",\"v\",1e999]", "[\"par\",\"/a\",\"v\",tru]",
+        "[\"par\",\"/a\",\"v\",\"\\x\"]", "[\"par\",\"/a\",\"v\",\"\\u12\"]", "[\"par\",\"/a\",\"v\",\"\\ud834\"]", "[\"par\",\"/a\",\"v\",\"\\udd1e\"]",
+        "[\"par\",\"/a\",\"v\",\"\\ud834\\u0041\"]", "[\"par\",\"/a\",\"v\",\"a\nb\"]", "[\"par\",\"/a\",\"v\",\"a]",
+        "[\"flag\",\"/a\",\"nix\",1]", "[\"flag\",\"/a\",\"bypass\",2]", "[\"flag\",\"/a\",\"bypass\",true]", "[\"place\",\"/a\",1]", "[\"place\",\"/a\",\"1\",1]",
+        "[\"set\",\"/a\",\"nix\",1]", "[\"set\",\"/a\",\"color\",[]]", "[\"set\",\"/a\",\"tags\",\"x\"]", "[\"set\",\"/a\",\"comment\",null]", "[\"begin\"]",
+    ];
+    for b in bad.iter() { if Cmd::from_json(b).is_ok() { println!("taken: {}", b); return false; } }
+    let mut w = world();
+    for c in [Cmd::Begin(String::from("x")), Cmd::End, Cmd::Undo, Cmd::Redo].iter() { if !yes("only through undo", c.apply(&mut w).is_err()) { return false; } }
+    true
+}
+
+// T24 T25 T27 T47, E2
+fn e2() -> bool {
+    let mut w = world();
+    let mut u = Undo::new();
+    is("T25", &go(&mut w, &mut u, &["[\"create\",\"/\",\"nixCHOP\",\"a\"]", "[\"create\",\"/nix\",\"testconstCHOP\",\"a\"]"]), "xx") && is("T25", &list(&w, "/"), "")
+        && is("T24", &go(&mut w, &mut u, &["[\"create\",\"/\",\"baseCOMP\",\"c\"]", "[\"create\",\"/c\",\"testconstCHOP\",\"a\"]", "[\"copy\",[\"/c\",\"/c/a\"],\"/\"]"]), "...")
+        && is("T24", &list(&w, "/"), "c c1")
+        && is("E2", &go(&mut w, &mut u, &[
+            "[\"delete\",[\"/x\"]]", "[\"delete\",[]]", "[\"par\",\"/c/a\",\"nix\",1]", "[\"collapse\",[],\"g\"]", "[\"collapse\",[\"/c\",\"/c1/a\"],\"g\"]",
+            "[\"delete\",[\"/c/\"]]", "[\"delete\",[\"/c\",\"/x\"]]", "[\"copy\",[\"/c\"],\"/c\"]", "[\"move\",[\"/c\"],\"/c/a\"]", "[\"flag\",\"/c/a\",\"pickable\",1]",
+            "[\"unwire\",\"/c/a\",0]", "[\"par\",\"/c/a\",\"value\",\"x\"]", "[\"par\",\"/c/a\",\"value\",true]", "[\"place\",\"/c\",\"inf\",0]", "[\"rename\",\"/c\",\"\"]",
+            "[\"rename\",\"/c\",\"c1\"]", "[\"rename\",\"/c\",\"7\"]", "[\"delete\",[\"/\"]]", "[\"delete\",[\"/local\"]]", "[\"set\",\"/c\",\"dock\",\"/c\"]",
+        ]), "xxxxxxxxxxxxxxxxxxxx")
+        && is("T27", &go(&mut w, &mut u, &["[\"create\",\"/\",\"testfailCHOP\",\"f\"]", "[\"create\",\"/\",\"testconstCHOP\",\"k\"]", "[\"wire\",\"/k\",0,\"/f\",1]",
+            "[\"wire\",\"/k\",0,\"/k\",0]", "[\"wire\",\"/k\",1,\"/f\",0]"]), "..xxx")
+        && is("nan", &go(&mut w, &mut u, &["[\"par\",\"/k\",\"value\",\"nan\"]"]), ".")
+        && yes("nan", match w.par(at(&w, "/k"), "value") { Some(Val::F(x)) => x.is_nan(), _ => false })
+}
+
+// T30 T54, the fields of `set`
+fn sets() -> bool {
+    let mut w = world();
+    let mut u = Undo::new();
+    if !is("T30", &go(&mut w, &mut u, &["[\"create\",\"/\",\"baseCOMP\",\"c\"]", "[\"place\",\"/c\",10,-20]", "[\"set\",\"/c\",\"comment\",\"hi\"]", "[\"set\",\"/c\",\"tags\",[\"x\"]]",
+        "[\"set\",\"/c\",\"width\",200]", "[\"set\",\"/c\",\"height\",99]"]), "......") { return false; }
+    let c = at(&w, "/c");
+    if !yes("T30", w.place(c) == (10.0, -20.0) && w.comment(c) == "hi" && w.tags(c) == vec![String::from("x")] && w.size(c) == (200.0, 99.0)) { return false; }
+    let mut w = world();
+    let mut u = Undo::new();
+    if !is("T54", &go(&mut w, &mut u, &["[\"create\",\"/\",\"testconstCHOP\",\"a\"]", "[\"create\",\"/\",\"baseCOMP\",\"c\"]", "[\"create\",\"/c\",\"testconstCHOP\",\"b\"]",
+        "[\"set\",\"/a\",\"dock\",\"nix\"]", "[\"set\",\"/a\",\"dock\",\"c/b\"]", "[\"set\",\"/a\",\"dock\",\"c\"]", "[\"rename\",\"/c\",\"e\"]"]), "...xx..") { return false; }
+    if !yes("T54", w.dock(at(&w, "/a")) == Some(at(&w, "/e"))) { return false; }
+    is("T54", &go(&mut w, &mut u, &["[\"set\",\"/a\",\"dock\",null]", "[\"rename\",\"/local\",\"x\"]", "[\"delete\",[\"/local\"]]"]), ".xx") && yes("T54", w.dock(at(&w, "/a")).is_none())
+}
+
+// what `apply` gives
+fn made() -> bool {
+    let mut w = world();
+    let mut u = Undo::new();
+    go(&mut w, &mut u, &["[\"create\",\"/\",\"testconstCHOP\",\"a\"]", "[\"create\",\"/\",\"testconstCHOP\",\"b\"]"]);
+    let before = all(&w);
+    let c = Cmd::Copy(vec![String::from("/b"), String::from("/a")], String::from("/"));
+    let d = match c.apply(&mut w) { Ok(d) => d, Err(f) => { println!("{}", f.msg); return false; } };
+    if !yes("made", *d.made() == ats(&w, &["/a1", "/b1"])) { return false; }
+    yes("inverse", w.revert(d.into_step()).is_ok() && all(&w) == before)
+}
+
+// E1: nothing is refused because the type is not known
+fn unknown() -> bool {
+    let mut w = world();
+    let mut u = Undo::new();
+    let root = w.root();
+    if !yes("E1", w.create_any(root, "nosuchCHOP", Some("n")).is_ok()) { return false; }
+    is("E1", &go(&mut w, &mut u, &["[\"par\",\"/n\",\"x\",1.5]", "[\"par\",\"/n\",\"y\",\"t\"]", "[\"rename\",\"/n\",\"m\"]", "[\"create\",\"/\",\"testsumCHOP\",\"s\"]",
+        "[\"wire\",\"/m\",0,\"/s\",null]", "[\"copy\",[\"/m\"],\"/\"]"]), "......")
+        && is("E1", &text(&w, "/m1", "y"), "t") && is("E1", &into(&w, "/s"), "/m:0")
+}
+
+// R23
+fn waiting() -> bool {
+    let mut q = Waiting::new();
+    q.push(Cmd::Begin(String::from("x")));
+    q.push(Cmd::End);
+    yes("R23", q.take() == vec![Cmd::Begin(String::from("x")), Cmd::End] && q.take().len() == 0)
+}
+
+fn main() -> u8 {
+    let mut bad = 0;
+    for (name, ok) in [("T29", same_text()), ("refused", refused()), ("E2", e2()), ("set", sets()), ("made", made()), ("E1", unknown()), ("R23", waiting())].iter() {
+        if !*ok { println!("cmd: {} failed", name); bad = 1; }
+    }
+    bad
+}

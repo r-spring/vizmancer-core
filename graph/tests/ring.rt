@@ -1,0 +1,261 @@
+// K R12 R13 R14. T.. = lines of docs/specs/cases/core/cook.jsonl; the runner runs them whole later
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use graph::*;
+mod kit { pub mod ops; }
+use kit::ops::{sample, v_of, Rig};
+
+static SIGN: OpDef = OpDef {
+    name: "signCHOP", family: Family::Chop, ins: &[InDef { family: Family::Chop, need: false, label: "" }],
+    outs: &[Family::Chop], cook: sign, ..OpDef::NONE
+};
+
+// selective
+fn sign(cx: &mut Cx) -> Result<(), Stop> {
+    let x = v_of(&cx.input(0)?);
+    cx.out(0, sample(if x < 0.0 { -1.0 } else { 1.0 })?);
+    cx.spare_if_same();
+    Ok(())
+}
+
+fn t9() -> bool {
+    let mut r = Rig::new(&[]);
+    let a = r.make("testconstCHOP", "a");
+    let s = r.make("testsumCHOP", "s");
+    let p = r.make("testsumCHOP", "p");
+    r.wire(a, s, 0);
+    r.wire(p, s, 1);
+    r.wire(s, p, 0);
+    r.num(a, 1.0);
+    r.watch(s);
+    r.run(1);
+    r.is("T9", s, 1.0, 1);
+    let w = r.warned(s) && !r.warned(p) && r.c.error(&r.w, s).is_none();
+    r.ok("T9 warning", w);
+    r.run(3);
+    r.is("T9", s, 4.0, 4);
+    r.is("T9", p, 3.0, 4);
+    r.is("T9", a, 1.0, 1);
+    let w = r.warned(s) && !r.warned(p);
+    r.ok("T9 warning stays", w);
+    // ring cut: no warning any more, and no cook after that
+    let cut = r.w.set_links(p, Vec::new()).is_ok();
+    r.ok("cut", cut);
+    r.run(3);
+    r.is("cut", s, 1.0, 5);
+    let w = r.warned(s);
+    r.ok("warning over", !w);
+    !r.bad
+}
+
+fn t10() -> bool {
+    let mut r = Rig::new(&[]);
+    let a = r.make("testconstCHOP", "a");
+    let s = r.make("testsumCHOP", "s");
+    let t = r.make("testsumCHOP", "t");
+    r.wire(a, s, 0);
+    r.wire(t, s, 1);
+    r.wire(s, t, 0);
+    r.num(a, 1.0);
+    r.watch(t);
+    r.run(3);
+    r.is("T10", s, 3.0, 3);
+    r.is("T10", t, 3.0, 3);
+    let w = !r.warned(s) && r.warned(t);
+    r.ok("T10 warning", w);
+    !r.bad
+}
+
+fn t37() -> bool {
+    let mut r = Rig::new(&[]);
+    let k = r.make("testconstCHOP", "k");
+    let a = r.make("testsumCHOP", "m1");
+    let b = r.make("testsumCHOP", "m2");
+    r.num(k, 1.0);
+    r.wire(k, a, 0);
+    r.wire(b, a, 1);
+    r.wire(a, b, 0);
+    r.watch(a);
+    r.watch(b);
+    r.run(1);
+    r.is("T37", a, 1.0, 1);
+    let w = r.warned(a) && !r.warned(b);
+    r.ok("T37 warning", w);
+    r.run(1);
+    r.is("T37", a, 2.0, 2);
+    r.is("T37", b, 1.0, 2);
+    r.run(3);
+    r.is("T37", a, 5.0, 5);
+    r.is("T37", b, 4.0, 5);
+    // entered from the other side: the request comes back in the test of m1, which then counts as having read the frame
+    r.unwatch(a);
+    r.run(1);
+    r.is("T37 other side", a, 5.0, 5);
+    r.is("T37 other side", b, 5.0, 6);
+    r.run(1);
+    r.is("T37 other side", a, 6.0, 6);
+    r.is("T37 other side", b, 6.0, 7);
+    let w = !r.warned(a) && r.warned(b);
+    r.ok("T37 other warning", w);
+    !r.bad
+}
+
+fn t11_t34() -> bool {
+    let mut r = Rig::new(&[]);
+    let f = r.make("testframeCHOP", "f");
+    let l = r.make("testlastCHOP", "l");
+    r.path(l, "f");
+    r.watch(l);
+    r.run(1);
+    r.is("T11", l, 0.0, 1);
+    r.run(1);
+    r.is("T11", l, 1.0, 2);
+    r.is("T11", f, 2.0, 2);
+    r.run(3);
+    r.is("T11", l, 4.0, 5);
+    r.is("T11", f, 5.0, 5);
+    // T34: f cooks all the time, but nobody read it this way in the frame before
+    r.watch(f);
+    let m = r.make("testlastCHOP", "m");
+    r.unwatch(l);
+    r.run(2);
+    r.path(m, "f");
+    r.watch(m);
+    r.run(1);
+    r.is("T34", m, 0.0, 1);
+    r.run(1);
+    r.is("T34", m, 8.0, 2);
+    !r.bad
+}
+
+fn t12() -> bool {
+    let mut r = Rig::new(&[]);
+    let a = r.make("testconstCHOP", "a");
+    let l = r.make("testlastCHOP", "l");
+    let s = r.make("testsumCHOP", "s");
+    r.wire(a, s, 0);
+    r.wire(l, s, 1);
+    r.path(l, "s");
+    r.num(a, 1.0);
+    r.watch(s);
+    r.run(4);
+    r.is("T12", s, 4.0, 4);
+    let w = r.warned(s);
+    r.ok("T12 warning", !w);
+    !r.bad
+}
+
+fn t13_t14() -> bool {
+    let mut r = Rig::new(&[]);
+    let t = r.make("teststepCHOP", "t");
+    r.run(2);
+    r.watch(t);
+    r.run(3);
+    r.is("T13", t, 3.0, 3);
+    r.ask(t);
+    r.is("T13", t, 3.0, 3);
+    r.unwatch(t);
+    r.run(5);
+    r.ask(t);
+    r.is("T13", t, 4.0, 4);
+
+    let a = r.make("testconstCHOP", "a");
+    let u = r.make("teststepCHOP", "u");
+    r.wire(a, u, 0);
+    r.num(a, 10.0);
+    r.watch(u);
+    r.run(2);
+    r.is("T14", u, 20.0, 2);
+    r.num(a, 20.0);
+    r.ask(u);
+    r.is("T14 same frame", u, 30.0, 3);
+    r.run(1);
+    r.is("T14", u, 50.0, 4);
+    // brought back by undo: state new
+    let m = r.w.mark();
+    let gone = r.w.set_links(u, Vec::new()).is_ok() && r.w.remove(u).is_ok();
+    r.ok("remove", gone);
+    let step = r.w.take(m);
+    r.unwatch(u);
+    r.run(1);
+    let back = r.w.revert(step).is_ok();
+    r.ok("back", back);
+    r.ask(u);
+    r.is("undo", u, 20.0, 1);
+    !r.bad
+}
+
+fn t22_t28_t40() -> bool {
+    let mut r = Rig::new(&[]);
+    let a = r.make("testconstCHOP", "a");
+    let l = r.make("testlastCHOP", "l");
+    let m = r.make("testlastCHOP", "m");
+    r.path(l, "a");
+    r.num(a, 4.0);
+    r.watch(l);
+    r.run(2);
+    r.is("T40", l, 4.0, 2);
+    r.path(m, "a");
+    r.run(1);
+    let none = r.cooks(a) == 1 && r.cooks(m) == 0;
+    r.ok("T22", none);
+    let gone = r.w.remove(a).is_ok();
+    r.ok("T40 remove", gone);
+    r.run(2);
+    let v = r.value(l);
+    r.ok("T40 gone", v == Some(0.0));
+    let b = r.make("testconstCHOP", "a");
+    r.num(b, 7.0);
+    r.run(1);
+    let v = r.value(l);
+    r.ok("T28", v == Some(0.0));
+    r.run(1);
+    let v = r.value(l);
+    r.ok("T28 T40", v == Some(7.0));
+    !r.bad
+}
+
+// the request comes back in a test and the version is the same: s counts as having read the frame, so it cooks in the next
+fn in_test() -> bool {
+    let mut r = Rig::new(&[&SIGN]);
+    let s = r.make("testsumCHOP", "s");
+    let g = r.make("signCHOP", "g");
+    r.wire(g, s, 0);
+    r.wire(s, g, 0);
+    r.watch(s);
+    r.run(1);
+    r.is("in test", s, 1.0, 1);
+    r.unwatch(s);
+    r.watch(g);
+    r.run(1);
+    r.is("in test, same", s, 1.0, 1);
+    r.run(1);
+    r.is("in test, next frame", s, 1.0, 2);
+    !r.bad
+}
+
+// an operator that reads itself
+fn own() -> bool {
+    let mut r = Rig::new(&[]);
+    let a = r.make("testlastCHOP", "a");
+    r.path(a, "a");
+    r.watch(a);
+    r.run(3);
+    r.is("own", a, 0.0, 3);
+    let w = r.warned(a);
+    r.ok("own warning", !w);
+    !r.bad
+}
+
+fn main() -> u8 {
+    let mut ok = t9();
+    ok = t10() && ok;
+    ok = t37() && ok;
+    ok = t11_t34() && ok;
+    ok = t12() && ok;
+    ok = t13_t14() && ok;
+    ok = t22_t28_t40() && ok;
+    ok = in_test() && ok;
+    ok = own() && ok;
+    if ok { 0 } else { 1 }
+}

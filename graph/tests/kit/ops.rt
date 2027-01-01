@@ -1,0 +1,82 @@
+// For the cook tests: a small runner over the API, with the test types of piece testops.
+#![dialect(Rust)]
+use base::Rate;
+use graph::*;
+
+// one channel `v` with one sample
+pub fn sample(x: f64) -> Result<Data, Stop> { test_sample(x) }
+
+// None: empty
+pub fn first(d: &Data) -> Option<f64> { test_last(d) }
+
+pub fn v_of(d: &Option<Data>) -> f64 {
+    match d { Some(d) => match first(d) { Some(x) => x, None => 0.0 }, None => 0.0 }
+}
+
+pub struct Rig { pub w: World, pub c: Cooks, pub f: Frames, pub bad: bool }
+
+impl Rig {
+    pub fn new(more: &[&'static OpDef]) -> Rig {
+        let mut t = Types::new();
+        let mut bad = false;
+        for d in test_types().iter() { if t.add(*d).is_err() { bad = true; } }
+        for d in more.iter() { if t.add(*d).is_err() { bad = true; } }
+        let f = Frames::new(Rate::near(60.0));
+        Rig { w: World::new(t), c: Cooks::new(f.clock()), f: f, bad: bad }
+    }
+
+    pub fn make_in(&mut self, c: Op, t: &str, name: &str) -> Op {
+        match self.w.create(c, t, Some(name)) { Ok(o) => o, Err(_) => { self.bad = true; self.w.root() } }
+    }
+    pub fn make(&mut self, t: &str, name: &str) -> Op {
+        let root = self.w.root();
+        self.make_in(root, t, name)
+    }
+
+    // replaces what is at the connector
+    pub fn link(&mut self, op: Op, k: Link) {
+        let mut v: Vec<Link> = Vec::new();
+        for l in self.w.links(op).iter() { if l.at() != k.at() { v.push(l.clone()); } }
+        v.push(k);
+        if self.w.set_links(op, v).is_err() { self.bad = true; }
+    }
+    pub fn wire(&mut self, from: Op, to: Op, i: usize) { self.link(to, Link::wire(Pin::Nr(i), from, Pin::Nr(0))); }
+
+    pub fn par(&mut self, op: Op, name: &str, v: Val) {
+        if self.w.set_par(op, name, v).is_err() { self.bad = true; }
+        self.c.par_set(&self.w, op, name);
+    }
+    pub fn num(&mut self, op: Op, x: f64) { self.par(op, "value", Val::F(x)); }
+    pub fn path(&mut self, op: Op, s: &str) { self.par(op, "op", Val::S(String::from(s))); }
+
+    pub fn watch(&mut self, op: Op) { self.f.watch(op, true); }
+    pub fn unwatch(&mut self, op: Op) { self.f.watch(op, false); }
+    // the main timeline stands from now on
+    pub fn stand(&mut self) { self.f.stand(true); }
+
+    pub fn flag(&mut self, op: Op, f: Flag, on: bool) { if self.w.set_flag(op, f, on).is_err() { self.bad = true; } }
+
+    pub fn ask(&mut self, op: Op) { self.c.ask(&self.w, op); }
+    pub fn run(&mut self, n: usize) {
+        let mut s = NoSteps;
+        let mut i: usize = 0;
+        while i < n {
+            self.f.run(&mut self.w, &mut self.c, &mut s);
+            i = i.saturating_add(1);
+        }
+    }
+
+    pub fn cooks(&self, op: Op) -> u64 { self.c.cooks(&self.w, op) }
+    // None: no sample
+    pub fn value(&self, op: Op) -> Option<f64> { match self.c.data(&self.w, op, 0) { Some(d) => first(&d), None => None } }
+
+    // value and number of cooks
+    pub fn is(&mut self, what: &str, op: Op, v: f64, cooks: u64) {
+        if self.value(op) != Some(v) || self.cooks(op) != cooks {
+            println!("{}: {} got {} cooks {}", what, self.w.name(op), match self.value(op) { Some(x) => x, None => f64::NAN }, self.cooks(op));
+            self.bad = true;
+        }
+    }
+    pub fn ok(&mut self, what: &str, b: bool) { if !b { println!("{}", what); self.bad = true; } }
+    pub fn warned(&self, op: Op) -> bool { self.c.warnings(&self.w, op).contains(&String::from("cook loop")) }
+}

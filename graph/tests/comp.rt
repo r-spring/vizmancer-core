@@ -1,0 +1,121 @@
+// N R10 R11; T.. = lines of docs/specs/cases/core/network.jsonl
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use graph::*;
+mod kit { pub mod net; }
+use kit::net::*;
+
+fn inputs(w: &World, c: &str) -> String {
+    let mut s = String::new();
+    for o in comp_inputs(w, at(w, c)).iter() {
+        if s != "" { s.push(' '); }
+        s.push_str(w.name(*o));
+    }
+    s
+}
+
+fn order(w: &mut World, op: &str, x: f64) -> bool {
+    let o = at(w, op);
+    w.set_par(o, "connectorder", Val::F(x)).is_ok()
+}
+
+// T9
+fn sorted() -> bool {
+    let mut w = world();
+    mk(&mut w, "/", "baseCOMP", "c");
+    for n in ["in10", "in2", "in1", "IN3", "b", "B2"].iter() { mk(&mut w, "/c", "inCHOP", n); }
+    if !is("T9 1", &inputs(&w, "/c"), "B2 IN3 b in1 in2 in10") { return false; }
+    if !yes("T9", order(&mut w, "/c/in1", 5.0)) || !is("T9 2", &inputs(&w, "/c"), "B2 IN3 b in2 in10 in1") { return false; }
+    if !yes("T9", order(&mut w, "/c/in1", -1.0)) || !is("T9 3", &inputs(&w, "/c"), "in1 B2 IN3 b in2 in10") { return false; }
+    if !yes("T9", order(&mut w, "/c/b", -1.0)) || !is("T9 4", &inputs(&w, "/c"), "b in1 B2 IN3 in2 in10") { return false; }
+    let o = at(&w, "/c/in2");
+    yes("T9", w.set_place(o, -900.0, 900.0).is_ok() && order(&mut w, "/c/in1", 0.0) && order(&mut w, "/c/b", 0.0))
+        && is("T9 5", &inputs(&w, "/c"), "B2 IN3 b in1 in2 in10")
+}
+
+// T10 T45 T53
+fn wired() -> bool {
+    let mut w = world();
+    mk(&mut w, "/", "baseCOMP", "c");
+    mk(&mut w, "/", "testconstCHOP", "a");
+    mk(&mut w, "/", "testconstCHOP", "b");
+    mk(&mut w, "/c", "inCHOP", "x");
+    mk(&mut w, "/c", "inCHOP", "y");
+    let x = at(&w, "/c/x");
+    if !yes("T10", wire(&mut w, "/a", 0, "/c", Some(0)) && wire(&mut w, "/b", 0, "/c", Some(1)) && rename_op(&mut w, x, "z").is_ok())
+        || !is("T10 1", &into(&w, "/c"), "/b:0 /a:0") { return false; }
+    let y = vec![at(&w, "/c/y")];
+    if !yes("T10", delete_ops(&mut w, &y).is_ok()) || !is("T10 2", &into(&w, "/c"), "/a:0") { return false; }
+
+    let mut w = world();
+    mk(&mut w, "/", "baseCOMP", "c");
+    mk(&mut w, "/", "testconstCHOP", "a");
+    mk(&mut w, "/", "testconstCHOP", "b");
+    mk(&mut w, "/c", "inCHOP", "i");
+    mk(&mut w, "/c", "inCHOP", "j");
+    let i = vec![at(&w, "/c/i")];
+    let r = w.root();
+    if !yes("T45", wire(&mut w, "/a", 0, "/c", Some(0)) && wire(&mut w, "/b", 0, "/c", Some(1)) && move_ops(&mut w, &i, r).is_ok())
+        || !is("T45 c", &into(&w, "/c"), "/b:0") || !is("T45 i", &into(&w, "/i"), "") { return false; }
+
+    let mut w = world();
+    mk(&mut w, "/", "baseCOMP", "c");
+    mk(&mut w, "/c", "inCHOP", "in1");
+    mk(&mut w, "/c", "inCHOP", "in2");
+    mk(&mut w, "/", "testconstCHOP", "x");
+    let o = at(&w, "/c/in2");
+    if !yes("T53", wire(&mut w, "/x", 0, "/c", Some(1)) && rename_op(&mut w, o, "zz").is_ok()) || !is("T53 1", &into(&w, "/c"), "- /x:0") { return false; }
+    let z = vec![o];
+    yes("T53", delete_ops(&mut w, &z).is_ok()) && is("T53 2", &into(&w, "/c"), "") && is("T53 3", &inputs(&w, "/c"), "in1")
+}
+
+// an Out operator: wires from it keep with it through a new order, and end with it
+fn outputs() -> bool {
+    let mut w = world();
+    mk(&mut w, "/", "baseCOMP", "c");
+    mk(&mut w, "/c", "outCHOP", "a");
+    mk(&mut w, "/c", "outCHOP", "b");
+    mk(&mut w, "/", "testsumCHOP", "s");
+    if !yes("out", wire(&mut w, "/c", 1, "/s", None) && wire(&mut w, "/c", 0, "/s", None) && !wire(&mut w, "/c", 2, "/s", None))
+        || !is("out 1", &into(&w, "/s"), "/c:1 /c:0") { return false; }
+    if !yes("order", order(&mut w, "/c/a", 3.0)) || !is("out 2", &into(&w, "/s"), "/c:0 /c:1") { return false; }
+    let b = vec![at(&w, "/c/b")];
+    let before = all(&w);
+    let m = w.mark();
+    if !yes("delete", delete_ops(&mut w, &b).is_ok()) || !is("out 3", &into(&w, "/s"), "/c:0") { return false; }
+    let step = w.take(m);
+    yes("undo", w.revert(step).is_ok() && all(&w) == before)
+}
+
+// T28
+fn parents() -> bool {
+    let mut w = world();
+    for n in ["a", "b", "c"].iter() { mk(&mut w, "/", "testpanelCOMP", n); }
+    mk(&mut w, "/", "testobjectCOMP", "o");
+    mk(&mut w, "/", "baseCOMP", "plain");
+    mk(&mut w, "/plain", "testpanelCOMP", "far");
+    mk(&mut w, "/", "testtwoCOMP", "two");
+    let v = ats(&w, &["/a", "/b", "/c", "/o", "/plain", "/plain/far", "/two"]);
+    let (a, b, c, o, plain, far, two) = (v[0], v[1], v[2], v[3], v[4], v[5], v[6]);
+    if !yes("children", set_object_parent(&mut w, b, 0, a).is_ok() && set_object_parent(&mut w, c, 0, a).is_ok()) { return false; }
+    if !yes("second", set_object_parent(&mut w, b, 0, c).is_ok() && object_parent(&w, b, 0) == Some(c) && w.links(b).len() == 1) { return false; }
+    let before = all(&w);
+    if !yes("refused", set_object_parent(&mut w, a, 0, c).is_err() && set_object_parent(&mut w, a, 0, b).is_err()
+        && set_object_parent(&mut w, a, 0, a).is_err() && set_object_parent(&mut w, a, 0, o).is_err()
+        && set_object_parent(&mut w, a, 0, plain).is_err() && set_object_parent(&mut w, a, 0, far).is_err()
+        && set_object_parent(&mut w, a, 1, two).is_err() && clear_object_parent(&mut w, a, 0).is_err() && all(&w) == before) { return false; }
+    // two connectors on top, no ring over either; unwireall leaves these wires
+    if !yes("two", set_object_parent(&mut w, two, 0, a).is_ok() && set_object_parent(&mut w, two, 1, b).is_ok()
+        && set_object_parent(&mut w, a, 0, two).is_err() && unwire_all(&mut w, two).is_ok() && w.links(two).len() == 2) { return false; }
+    let gone = vec![c];
+    yes("delete", delete_ops(&mut w, &gone).is_ok() && object_parent(&w, b, 0).is_none() && w.links(b).len() == 0)
+        && yes("clear", clear_object_parent(&mut w, two, 1).is_ok() && object_parent(&w, two, 1).is_none())
+}
+
+fn main() -> u8 {
+    let mut bad = 0;
+    for (name, ok) in [("order", sorted()), ("wired", wired()), ("outputs", outputs()), ("parents", parents())].iter() {
+        if !*ok { println!("comp: {} failed", name); bad = 1; }
+    }
+    bad
+}

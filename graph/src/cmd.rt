@@ -1,10 +1,11 @@
-// N R18-R20 R23 E1 E2: the commands. Signatures only: bodies are piece cmd. The `?` commands, watch, ask and frame
-// belong to piece runner.
+// N R18 R19 R23 E1 E2: the commands, as JSON lists and as changes of the world. The `?` commands, watch, ask and frame
+// belong to piece runner. Not there yet: `color` and storage (the world has none), `par` of toggles by 0 and 1.
 #![dialect(Rust)]
-use super::{Flag, Op, Step, Val, World};
-use base::{Fail, UNSUPPORTED};
+use super::{collapse_ops, connect, copy_ops, create_op, delete_ops, find_exact, find_path, move_ops, par_named, rename_op,
+    str_text, unwire, unwire_all, Flag, Kind, Op, Step, Val, World};
+use base::{Fail, ARG, MISSING, UNSUPPORTED};
 
-// of ["set",P,..]. Dock: path seen from P, None: no host
+// of ["set",P,..]. Dock: path seen from P, None or "": no host
 #[derive(Clone, Drop, PartialEq)]
 pub enum Attr { Comment(String), Tags(Vec<String>), Dock(Option<String>), Width(f64), Height(f64) }
 
@@ -43,18 +44,492 @@ impl Done {
     pub fn into_step(self) -> Step { self.step }
 }
 
-impl Cmd {
-    // one JSON list; unknown command, flag or attribute: refused
-    pub fn from_json(_s: &str) -> Result<Cmd, Fail> {
-        Err(Fail { code: UNSUPPORTED, msg: String::from("not built") })
+fn fail<T>(code: i32, msg: &str) -> Result<T, Fail> {
+    Err(Fail { code: code, msg: String::from(msg) })
+}
+
+// ---- JSON (RFC 8259), as far as a command needs it: one list of plain values and lists of texts
+
+#[derive(Clone, Drop)]
+enum Item { Null, Bool(bool), Num(Val), Text(String), Texts(Vec<String>) }
+
+struct Reader {
+    c: Vec<char>,
+    at: usize,
+}
+
+fn digit(c: char) -> bool { c >= '0' && c <= '9' }
+
+fn hex(c: char) -> Option<u32> {
+    let n = c as u32;
+    if digit(c) { Some(n.wrapping_sub('0' as u32)) }
+    else if c >= 'a' && c <= 'f' { Some(n.wrapping_sub('a' as u32).wrapping_add(10)) }
+    else if c >= 'A' && c <= 'F' { Some(n.wrapping_sub('A' as u32).wrapping_add(10)) }
+    else { None }
+}
+
+impl Reader {
+    // '\0' at the end; a real one is allowed nowhere
+    fn peek(&self) -> char { if self.at < self.c.len() { self.c[self.at] } else { '\0' } }
+
+    fn next(&mut self) -> char {
+        let c = self.peek();
+        if self.at < self.c.len() { self.at += 1; }
+        c
     }
 
-    // from_json of it gives the same command
-    pub fn to_json(&self) -> String { String::new() }
+    fn blanks(&mut self) {
+        loop {
+            let c = self.peek();
+            if c != ' ' && c != '\t' && c != '\n' && c != '\r' { return; }
+            self.at += 1;
+        }
+    }
+
+    // c, after blanks
+    fn eat(&mut self, c: char) -> bool {
+        self.blanks();
+        if self.peek() != c { return false; }
+        self.at += 1;
+        true
+    }
+
+    fn word(&mut self, s: &str) -> bool {
+        for c in s.chars() { if self.next() != c { return false; } }
+        true
+    }
+
+    fn hex4(&mut self) -> Result<u32, Fail> {
+        let mut n: u32 = 0;
+        let mut i: usize = 0;
+        while i < 4 {
+            let d = match hex(self.next()) { Some(d) => d, None => return fail(ARG, "bad \\u in a text") };
+            n = n.wrapping_mul(16).wrapping_add(d);
+            i += 1;
+        }
+        Ok(n)
+    }
+
+    // after the opening quote
+    fn text(&mut self) -> Result<String, Fail> {
+        let mut s = String::new();
+        loop {
+            if self.at >= self.c.len() { return fail(ARG, "text without an end"); }
+            let c = self.next();
+            if c == '"' { return Ok(s); }
+            if (c as u32) < 32 { return fail(ARG, "control character in a text"); }
+            if c != '\\' { s.push(c); continue; }
+            let e = self.next();
+            let c = match e {
+                '"' => '"',
+                '\\' => '\\',
+                '/' => '/',
+                'b' => '\u{8}',
+                'f' => '\u{c}',
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'u' => {
+                    let mut n = self.hex4()?;
+                    // two halves of one character
+                    if n >= 0xD800 && n < 0xDC00 {
+                        if self.next() != '\\' || self.next() != 'u' { return fail(ARG, "half a character in a text"); }
+                        let low = self.hex4()?;
+                        if low < 0xDC00 || low > 0xDFFF { return fail(ARG, "half a character in a text"); }
+                        n = 0x10000u32.wrapping_add((n - 0xD800).wrapping_mul(1024)).wrapping_add(low - 0xDC00);
+                    }
+                    match char::from_u32(n) { Some(c) => c, None => return fail(ARG, "half a character in a text") }
+                }
+                _ => return fail(ARG, "bad \\ in a text"),
+            };
+            s.push(c);
+        }
+    }
+
+    // at least one digit
+    fn digits(&mut self, s: &mut String) -> Result<(), Fail> {
+        if !digit(self.peek()) { return fail(ARG, "bad number"); }
+        while digit(self.peek()) { s.push(self.next()); }
+        Ok(())
+    }
+
+    // I if written without point and exponent, as far as it goes
+    fn number(&mut self) -> Result<Val, Fail> {
+        let mut s = String::new();
+        let mut whole = true;
+        if self.peek() == '-' { s.push(self.next()); }
+        if self.peek() == '0' { s.push(self.next()); } else { self.digits(&mut s)?; }
+        if self.peek() == '.' {
+            whole = false;
+            s.push(self.next());
+            self.digits(&mut s)?;
+        }
+        if self.peek() == 'e' || self.peek() == 'E' {
+            whole = false;
+            s.push(self.next());
+            if self.peek() == '+' || self.peek() == '-' { s.push(self.next()); }
+            self.digits(&mut s)?;
+        }
+        if whole && s != "-0" {
+            if let Ok(n) = s.parse::<i64>() { return Ok(Val::I(n)); }
+        }
+        match s.parse::<f64>() {
+            Ok(x) => if x.is_finite() { Ok(Val::F(x)) } else { fail(ARG, "number too large") },
+            Err(_) => fail(ARG, "bad number"),
+        }
+    }
+
+    // after the opening bracket
+    fn texts(&mut self) -> Result<Vec<String>, Fail> {
+        let mut v: Vec<String> = Vec::new();
+        if self.eat(']') { return Ok(v); }
+        loop {
+            if !self.eat('"') { return fail(ARG, "only texts can be in a list"); }
+            let s = self.text()?;
+            v.push(s);
+            if self.eat(']') { return Ok(v); }
+            if !self.eat(',') { return fail(ARG, "`,` or `]` expected"); }
+        }
+    }
+
+    fn item(&mut self) -> Result<Item, Fail> {
+        if self.eat('"') { return Ok(Item::Text(self.text()?)); }
+        if self.eat('[') { return Ok(Item::Texts(self.texts()?)); }
+        let c = self.peek();
+        if c == '-' || digit(c) { return Ok(Item::Num(self.number()?)); }
+        if c == 'n' && self.word("null") { return Ok(Item::Null); }
+        if c == 't' && self.word("true") { return Ok(Item::Bool(true)); }
+        if c == 'f' && self.word("false") { return Ok(Item::Bool(false)); }
+        fail(ARG, "not a value for a command")
+    }
+
+    fn list(&mut self) -> Result<Vec<Item>, Fail> {
+        if !self.eat('[') { return fail(ARG, "a command is a list"); }
+        let mut v: Vec<Item> = Vec::new();
+        loop {
+            let x = self.item()?;
+            v.push(x);
+            if self.eat(']') { break; }
+            if !self.eat(',') { return fail(ARG, "`,` or `]` expected"); }
+        }
+        self.blanks();
+        if self.at < self.c.len() { return fail(ARG, "something behind the command"); }
+        Ok(v)
+    }
+}
+
+// FORMAT: nan and infinity as text
+fn special(s: &str) -> Option<f64> {
+    if s == "nan" { Some(f64::NAN) } else if s == "inf" { Some(f64::INFINITY) } else if s == "-inf" { Some(f64::NEG_INFINITY) } else { None }
+}
+
+// what stands behind the name of a command
+struct Args {
+    v: Vec<Item>, // last one first
+}
+
+impl Args {
+    fn next(&mut self) -> Result<Item, Fail> {
+        match self.v.pop() { Some(x) => Ok(x), None => fail(ARG, "something is missing in the command") }
+    }
+    fn text(&mut self) -> Result<String, Fail> {
+        match self.next()? { Item::Text(s) => Ok(s), _ => fail(ARG, "text expected") }
+    }
+    fn maybe(&mut self) -> Result<Option<String>, Fail> {
+        match self.next()? { Item::Text(s) => Ok(Some(s)), Item::Null => Ok(None), _ => fail(ARG, "text or null expected") }
+    }
+    fn texts(&mut self) -> Result<Vec<String>, Fail> {
+        match self.next()? { Item::Texts(v) => Ok(v), _ => fail(ARG, "list of texts expected") }
+    }
+    fn number(&mut self) -> Result<f64, Fail> {
+        match self.next()? {
+            Item::Num(Val::F(x)) => Ok(x),
+            Item::Num(Val::I(n)) => Ok(n as f64),
+            Item::Text(s) => match special(s.as_str()) { Some(x) => Ok(x), None => fail(ARG, "number expected") },
+            _ => fail(ARG, "number expected"),
+        }
+    }
+    fn connector(&mut self) -> Result<Option<usize>, Fail> {
+        match self.next()? {
+            Item::Null => Ok(None),
+            Item::Num(Val::I(n)) => if n >= 0 { Ok(Some(n as usize)) } else { fail(MISSING, "no such connector") },
+            _ => fail(ARG, "number of a connector expected"),
+        }
+    }
+    fn must_connector(&mut self) -> Result<usize, Fail> {
+        match self.connector()? { Some(n) => Ok(n), None => fail(ARG, "number of a connector expected") }
+    }
+    fn value(&mut self) -> Result<Val, Fail> {
+        match self.next()? {
+            Item::Num(v) => Ok(v),
+            Item::Text(s) => Ok(Val::S(s)),
+            Item::Bool(b) => Ok(Val::B(b)),
+            _ => fail(ARG, "not a value for a parameter"),
+        }
+    }
+    fn switch(&mut self) -> Result<bool, Fail> {
+        match self.next()? {
+            Item::Num(Val::I(0)) => Ok(false),
+            Item::Num(Val::I(1)) => Ok(true),
+            _ => fail(ARG, "0 or 1 expected"),
+        }
+    }
+    fn attr(&mut self) -> Result<Attr, Fail> {
+        let what = self.text()?;
+        match what.as_str() {
+            "comment" => Ok(Attr::Comment(self.text()?)),
+            "tags" => Ok(Attr::Tags(self.texts()?)),
+            "dock" => Ok(Attr::Dock(self.maybe()?)),
+            "width" => Ok(Attr::Width(self.number()?)),
+            "height" => Ok(Attr::Height(self.number()?)),
+            "color" => fail(UNSUPPORTED, "colour is not built yet"),
+            _ => fail(MISSING, "nothing of this name can be set"),
+        }
+    }
+    fn cmd(&mut self, name: &str) -> Result<Cmd, Fail> {
+        match name {
+            "create" => { let c = self.text()?; let t = self.text()?; Ok(Cmd::Create(c, t, self.maybe()?)) }
+            "delete" => Ok(Cmd::Delete(self.texts()?)),
+            "rename" => { let p = self.text()?; Ok(Cmd::Rename(p, self.text()?)) }
+            "move" => { let v = self.texts()?; Ok(Cmd::Move(v, self.text()?)) }
+            "copy" => { let v = self.texts()?; Ok(Cmd::Copy(v, self.text()?)) }
+            "collapse" => { let v = self.texts()?; Ok(Cmd::Collapse(v, self.maybe()?)) }
+            "wire" => {
+                let s = self.text()?;
+                let out = self.must_connector()?;
+                let d = self.text()?;
+                Ok(Cmd::Wire(s, out, d, self.connector()?))
+            }
+            "unwire" => { let p = self.text()?; Ok(Cmd::Unwire(p, self.must_connector()?)) }
+            "unwireall" => Ok(Cmd::UnwireAll(self.text()?)),
+            "par" => { let p = self.text()?; let n = self.text()?; Ok(Cmd::Par(p, n, self.value()?)) }
+            "flag" => {
+                let p = self.text()?;
+                let n = self.text()?;
+                let f = match Flag::find(n.as_str()) { Some(f) => f, None => return fail(MISSING, "no such flag") };
+                Ok(Cmd::Flag(p, f, self.switch()?))
+            }
+            "place" => { let p = self.text()?; let x = self.number()?; Ok(Cmd::Place(p, x, self.number()?)) }
+            "set" => { let p = self.text()?; Ok(Cmd::Set(p, self.attr()?)) }
+            "begin" => Ok(Cmd::Begin(self.text()?)),
+            "end" => Ok(Cmd::End),
+            "undo" => Ok(Cmd::Undo),
+            "redo" => Ok(Cmd::Redo),
+            _ => fail(MISSING, "no such command"),
+        }
+    }
+}
+
+const HEX: [char; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'];
+
+fn put_text(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            _ => if (c as u32) < 32 {
+                out.push_str("\\u00");
+                out.push(HEX[((c as u32) / 16) as usize]);
+                out.push(HEX[((c as u32) % 16) as usize]);
+            } else { out.push(c); },
+        }
+    }
+    out.push('"');
+}
+
+fn put_texts(out: &mut String, v: &Vec<String>) {
+    out.push('[');
+    let mut i: usize = 0;
+    while i < v.len() {
+        if i > 0 { out.push(','); }
+        put_text(out, v[i].as_str());
+        i += 1;
+    }
+    out.push(']');
+}
+
+// short: a whole number without `.0`
+fn put_number(out: &mut String, x: f64, short: bool) {
+    let s = str_text(x);
+    if !x.is_finite() { put_text(out, s.as_str()); return; }
+    match s.as_str().strip_suffix(".0") {
+        Some(t) => if short && t != "-0" { out.push_str(t) } else { out.push_str(s.as_str()) },
+        None => out.push_str(s.as_str()),
+    }
+}
+
+// the list, piece by piece
+struct Writer {
+    s: String,
+}
+
+impl Writer {
+    fn new(name: &str) -> Writer {
+        let mut s = String::from("[");
+        put_text(&mut s, name);
+        Writer { s: s }
+    }
+    fn text(mut self, t: &str) -> Writer { self.s.push(','); put_text(&mut self.s, t); self }
+    fn texts(mut self, v: &Vec<String>) -> Writer { self.s.push(','); put_texts(&mut self.s, v); self }
+    fn maybe(mut self, t: &Option<String>) -> Writer {
+        self.s.push(',');
+        match t { Some(t) => put_text(&mut self.s, t.as_str()), None => self.s.push_str("null") }
+        self
+    }
+    fn count(mut self, n: usize) -> Writer { self.s.push_str(&format!(",{}", n)); self }
+    fn number(mut self, x: f64) -> Writer { self.s.push(','); put_number(&mut self.s, x, true); self }
+    fn value(mut self, v: &Val) -> Writer {
+        self.s.push(',');
+        match v {
+            Val::F(x) => put_number(&mut self.s, *x, false),
+            Val::I(n) => self.s.push_str(&format!("{}", *n)),
+            Val::B(b) => self.s.push_str(if *b { "true" } else { "false" }),
+            Val::S(t) => put_text(&mut self.s, t.as_str()),
+        }
+        self
+    }
+    fn end(mut self) -> String { self.s.push(']'); self.s }
+}
+
+// ---- doing them
+
+fn one(w: &World, path: &str) -> Result<Op, Fail> {
+    match find_path(w, w.root(), path) { Some(o) => Ok(o), None => fail(MISSING, "no operator at this path") }
+}
+
+// R5: in a list a path with `/` at its end finds nothing
+fn set(w: &World, paths: &Vec<String>) -> Result<Vec<Op>, Fail> {
+    let mut v: Vec<Op> = Vec::new();
+    for p in paths.iter() {
+        match find_exact(w, w.root(), p.as_str()) { Some(o) => v.push(o), None => return fail(MISSING, "no operator at this path") }
+    }
+    Ok(v)
+}
+
+fn wanted(name: &Option<String>) -> Option<&str> {
+    match name { Some(s) => Some(s.as_str()), None => None }
+}
+
+// FORMAT writes nan and infinity of a number as text
+fn for_par(w: &World, op: Op, name: &str, v: &Val) -> Val {
+    if let Val::S(s) = v {
+        if let (Some(x), Some(d)) = (special(s.as_str()), w.def(op)) {
+            if let Some(p) = par_named(d, name) {
+                if p.kind == Kind::Float || p.kind == Kind::Color { return Val::F(x); }
+            }
+        }
+    }
+    v.clone()
+}
+
+impl Cmd {
+    // one JSON list; unknown command, flag or attribute: refused
+    pub fn from_json(s: &str) -> Result<Cmd, Fail> {
+        let mut c: Vec<char> = Vec::new();
+        for x in s.chars() { c.push(x); }
+        let mut r = Reader { c: c, at: 0 };
+        let mut v = r.list()?;
+        v.reverse();
+        let mut a = Args { v: v };
+        let name = a.text()?;
+        let cmd = a.cmd(name.as_str())?;
+        if a.v.len() > 0 { return fail(ARG, "too much in the command"); }
+        Ok(cmd)
+    }
+
+    // from_json of it gives the same command; only nan and infinity of a parameter come back as the texts they are
+    // written as, which mean the same to `apply`
+    pub fn to_json(&self) -> String {
+        match self {
+            Cmd::Create(c, t, n) => Writer::new("create").text(c.as_str()).text(t.as_str()).maybe(n).end(),
+            Cmd::Delete(v) => Writer::new("delete").texts(v).end(),
+            Cmd::Rename(p, n) => Writer::new("rename").text(p.as_str()).text(n.as_str()).end(),
+            Cmd::Move(v, c) => Writer::new("move").texts(v).text(c.as_str()).end(),
+            Cmd::Copy(v, c) => Writer::new("copy").texts(v).text(c.as_str()).end(),
+            Cmd::Collapse(v, n) => Writer::new("collapse").texts(v).maybe(n).end(),
+            Cmd::Wire(s, out, d, i) => {
+                let t = Writer::new("wire").text(s.as_str()).count(*out).text(d.as_str());
+                match i { Some(i) => t.count(*i).end(), None => t.maybe(&None).end() }
+            }
+            Cmd::Unwire(p, i) => Writer::new("unwire").text(p.as_str()).count(*i).end(),
+            Cmd::UnwireAll(p) => Writer::new("unwireall").text(p.as_str()).end(),
+            Cmd::Par(p, n, v) => Writer::new("par").text(p.as_str()).text(n.as_str()).value(v).end(),
+            Cmd::Flag(p, f, on) => Writer::new("flag").text(p.as_str()).text(f.name()).count(if *on { 1 } else { 0 }).end(),
+            Cmd::Place(p, x, y) => Writer::new("place").text(p.as_str()).number(*x).number(*y).end(),
+            Cmd::Set(p, a) => {
+                let t = Writer::new("set").text(p.as_str());
+                match a {
+                    Attr::Comment(s) => t.text("comment").text(s.as_str()).end(),
+                    Attr::Tags(v) => t.text("tags").texts(v).end(),
+                    Attr::Dock(d) => t.text("dock").maybe(d).end(),
+                    Attr::Width(x) => t.text("width").number(*x).end(),
+                    Attr::Height(x) => t.text("height").number(*x).end(),
+                }
+            }
+            Cmd::Begin(n) => Writer::new("begin").text(n.as_str()).end(),
+            Cmd::End => Writer::new("end").end(),
+            Cmd::Undo => Writer::new("undo").end(),
+            Cmd::Redo => Writer::new("redo").end(),
+        }
+    }
+
+    fn run(&self, w: &mut World) -> Result<Vec<Op>, Fail> {
+        match self {
+            Cmd::Create(c, t, n) => {
+                let c = one(w, c.as_str())?;
+                return Ok(vec![create_op(w, c, t.as_str(), wanted(n))?]);
+            }
+            Cmd::Delete(v) => { let v = set(w, v)?; delete_ops(w, &v)?; }
+            Cmd::Rename(p, n) => { let o = one(w, p.as_str())?; rename_op(w, o, n.as_str())?; }
+            Cmd::Move(v, c) => { let v = set(w, v)?; let c = one(w, c.as_str())?; move_ops(w, &v, c)?; }
+            Cmd::Copy(v, c) => { let v = set(w, v)?; let c = one(w, c.as_str())?; return copy_ops(w, &v, c); }
+            Cmd::Collapse(v, n) => { let v = set(w, v)?; return Ok(vec![collapse_ops(w, &v, wanted(n))?]); }
+            Cmd::Wire(s, out, d, i) => { let s = one(w, s.as_str())?; let d = one(w, d.as_str())?; connect(w, s, *out, d, *i)?; }
+            Cmd::Unwire(p, i) => { let o = one(w, p.as_str())?; unwire(w, o, *i)?; }
+            Cmd::UnwireAll(p) => { let o = one(w, p.as_str())?; unwire_all(w, o)?; }
+            Cmd::Par(p, n, v) => {
+                let o = one(w, p.as_str())?;
+                let v = for_par(w, o, n.as_str(), v);
+                w.set_par(o, n.as_str(), v)?;
+            }
+            Cmd::Flag(p, f, on) => { let o = one(w, p.as_str())?; w.set_flag(o, *f, *on)?; }
+            Cmd::Place(p, x, y) => { let o = one(w, p.as_str())?; w.set_place(o, *x, *y)?; }
+            Cmd::Set(p, a) => {
+                let o = one(w, p.as_str())?;
+                match a {
+                    Attr::Comment(s) => w.set_comment(o, s.as_str())?,
+                    Attr::Tags(v) => w.set_tags(o, v.clone())?,
+                    Attr::Dock(d) => {
+                        let path = match d { Some(s) => s.as_str(), None => "" };
+                        if path == "" { w.set_dock(o, None)?; } else {
+                            match find_path(w, o, path) {
+                                Some(h) => w.set_dock(o, Some(h))?,
+                                None => return fail(MISSING, "no operator at this path"),
+                            }
+                        }
+                    }
+                    Attr::Width(x) => { let (_, h) = w.size(o); w.set_size(o, *x, h)?; }
+                    Attr::Height(x) => { let (b, _) = w.size(o); w.set_size(o, b, *x)?; }
+                }
+            }
+            Cmd::Begin(_) | Cmd::End | Cmd::Undo | Cmd::Redo => return fail(ARG, "only possible through undo"),
+        }
+        Ok(Vec::new())
+    }
 
     // completely or refused without a change. Begin End Undo Redo: refused, they go through piece undo
-    pub fn apply(&self, _w: &mut World) -> Result<Done, Fail> {
-        Err(Fail { code: UNSUPPORTED, msg: String::from("not built") })
+    pub fn apply(&self, w: &mut World) -> Result<Done, Fail> {
+        let m = w.mark();
+        match self.run(w) {
+            Ok(made) => Ok(Done { step: w.take(m), made: made }),
+            Err(f) => { w.back(m); Err(f) }
+        }
     }
 }
 
@@ -65,7 +540,7 @@ pub struct Waiting {
 
 impl Waiting {
     pub fn new() -> Waiting { Waiting { cmds: Vec::new() } }
-    pub fn push(&mut self, _c: Cmd) {}
+    pub fn push(&mut self, c: Cmd) { self.cmds.push(c); }
     // all so far, in order
-    pub fn take(&mut self) -> Vec<Cmd> { Vec::new() }
+    pub fn take(&mut self) -> Vec<Cmd> { std::mem::replace(&mut self.cmds, Vec::new()) }
 }

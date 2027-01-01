@@ -1,0 +1,78 @@
+// K R10 R11. T.. = lines of docs/specs/cases/core/cook.jsonl
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use graph::*;
+mod kit { pub mod ops; }
+use kit::ops::Rig;
+
+static WARN: OpDef = OpDef {
+    name: "warnCHOP", family: Family::Chop, ins: &[InDef { family: Family::Chop, need: false, label: "" }],
+    outs: &[Family::Chop], cook: warn, ..OpDef::NONE
+};
+// warns while its input is not wired
+fn warn(cx: &mut Cx) -> Result<(), Stop> {
+    if cx.input(0)?.is_none() { cx.warn("no input"); }
+    Ok(())
+}
+
+fn t7() -> bool {
+    let mut r = Rig::new(&[]);
+    let a = r.make("testconstCHOP", "a");
+    let x = r.make("testfailCHOP", "x");
+    let s = r.make("testsumCHOP", "s");
+    r.wire(a, x, 0);
+    r.wire(x, s, 0);
+    r.num(a, 5.0);
+    r.watch(s);
+    r.run(1);
+    r.num(a, -1.0);
+    r.run(2);
+    r.is("T7", s, 0.0, 2);
+    let e = r.c.has_error(&r.w, x) && !r.c.has_error(&r.w, s) && r.c.value(&r.w, x).is_none() && r.cooks(x) == 2;
+    r.ok("T7 errors", e);
+    let t = r.c.error(&r.w, x) == Some(String::from("below 0"));
+    r.ok("T7 text", t);
+    r.num(a, 6.0);
+    r.run(1);
+    r.is("T7 again", s, 6.0, 3);
+    let e = !r.c.has_error(&r.w, x);
+    r.ok("T7 error over", e);
+    !r.bad
+}
+
+fn t8() -> bool {
+    let mut r = Rig::new(&[]);
+    let x = r.make("testfailCHOP", "x");
+    let s = r.make("testsumCHOP", "s");
+    r.wire(x, s, 0);
+    r.watch(s);
+    r.run(1);
+    let e = r.c.error(&r.w, x) == Some(String::from("input 0 missing")) && !r.c.has_error(&r.w, s);
+    r.ok("T8 errors", e);
+    let v = r.value(x).is_none() && r.value(s) == Some(0.0);
+    r.ok("T8 values", v);
+    !r.bad
+}
+
+// R10: a warning changes nothing and is gone with the next cook
+fn warnings() -> bool {
+    let mut r = Rig::new(&[&WARN]);
+    let a = r.make("testconstCHOP", "a");
+    let n = r.make("warnCHOP", "n");
+    r.watch(n);
+    r.run(1);
+    let w = r.c.has_warning(&r.w, n) && !r.c.has_error(&r.w, n);
+    r.ok("warned", w);
+    r.wire(a, n, 0);
+    r.run(1);
+    let w = !r.c.has_warning(&r.w, n) && r.cooks(n) == 2;
+    r.ok("warning over", w);
+    !r.bad
+}
+
+fn main() -> u8 {
+    let mut ok = t7();
+    ok = t8() && ok;
+    ok = warnings() && ok;
+    if ok { 0 } else { 1 }
+}

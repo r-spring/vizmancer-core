@@ -1,0 +1,229 @@
+// K R15-R18. T.. = lines of docs/specs/cases/core/cook.jsonl
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use graph::*;
+mod kit { pub mod ops; }
+use kit::ops::Rig;
+
+fn t15() -> bool {
+    let mut r = Rig::new(&[]);
+    let a = r.make("testconstCHOP", "a");
+    let b = r.make("testconstCHOP", "b");
+    let s = r.make("testsumCHOP", "s");
+    r.wire(a, s, 0);
+    r.wire(b, s, 1);
+    r.num(a, 1.0);
+    r.num(b, 2.0);
+    r.watch(s);
+    r.run(1);
+    r.is("T15", s, 3.0, 1);
+    r.flag(s, Flag::Bypass, true);
+    r.run(1);
+    r.is("T15 bypass", s, 1.0, 2);
+    r.flag(s, Flag::Bypass, false);
+    r.run(1);
+    r.is("T15 off", s, 3.0, 3);
+    // R18: there and back between two looks is a change too
+    r.flag(s, Flag::Bypass, true);
+    r.flag(s, Flag::Bypass, false);
+    r.run(1);
+    r.is("R18 bypass", s, 3.0, 4);
+    r.flag(s, Flag::Lock, true);
+    r.run(1);
+    r.flag(s, Flag::Lock, false);
+    r.run(1);
+    r.is("R18 lock off", s, 3.0, 5);
+    !r.bad
+}
+
+fn t16_t39() -> bool {
+    let mut r = Rig::new(&[]);
+    let f = r.make("testframeCHOP", "f");
+    let s = r.make("testsumCHOP", "s");
+    let t = r.make("testsumCHOP", "t");
+    r.wire(f, s, 0);
+    r.wire(s, t, 0);
+    r.watch(t);
+    r.run(2);
+    r.flag(s, Flag::Lock, true);
+    r.run(3);
+    r.is("T16", t, 2.0, 2);
+    r.is("T16", f, 2.0, 2);
+    r.is("T16", s, 2.0, 2);
+    r.flag(s, Flag::Lock, false);
+    r.run(1);
+    r.is("T16 off", t, 6.0, 3);
+    r.is("T16 off", f, 6.0, 3);
+    r.is("T16 off", s, 6.0, 3);
+    // T39: wires of a locked operator change nothing
+    r.flag(s, Flag::Lock, true);
+    r.run(1);
+    let cut = r.w.set_links(s, Vec::new()).is_ok();
+    r.ok("T39 cut", cut);
+    r.run(1);
+    r.is("T39", t, 6.0, 3);
+    r.wire(f, s, 0);
+    r.flag(s, Flag::Lock, false);
+    r.run(1);
+    r.is("T39 off", t, 9.0, 4);
+    !r.bad
+}
+
+fn t17() -> bool {
+    let mut r = Rig::new(&[]);
+    let c = r.make("baseCOMP", "c");
+    let f = r.make_in(c, "testframeCHOP", "f");
+    let o = r.make_in(c, "outCHOP", "o");
+    let s = r.make("testsumCHOP", "s");
+    r.wire(f, o, 0);
+    r.wire(c, s, 0);
+    r.watch(s);
+    r.run(2);
+    r.is("T17", s, 2.0, 2);
+    r.flag(c, Flag::AllowCooking, false);
+    r.run(3);
+    r.is("T17 held", s, 2.0, 2);
+    r.is("T17 held", f, 2.0, 2);
+    r.flag(c, Flag::AllowCooking, true);
+    r.run(1);
+    r.is("T17 on", s, 6.0, 3);
+    !r.bad
+}
+
+fn t38() -> bool {
+    let mut r = Rig::new(&[]);
+    let c = r.make("baseCOMP", "c");
+    let f = r.make_in(c, "testframeCHOP", "f");
+    let o = r.make_in(c, "outCHOP", "o");
+    r.wire(f, o, 0);
+    r.watch(o);
+    r.run(2);
+    r.flag(c, Flag::AllowCooking, false);
+    r.ask(f);
+    r.run(2);
+    r.is("T38 held", f, 2.0, 2);
+    r.flag(c, Flag::AllowCooking, true);
+    r.run(1);
+    r.is("T38 on", f, 5.0, 3);
+    !r.bad
+}
+
+fn t29_t35_t36() -> bool {
+    let mut r = Rig::new(&[]);
+    let a = r.make("testconstCHOP", "a");
+    let s = r.make("testsumCHOP", "s");
+    let t = r.make("testsumCHOP", "t");
+    r.wire(a, s, 0);
+    r.wire(s, t, 0);
+    r.flag(s, Flag::Bypass, true);
+    r.num(a, 1.0);
+    r.watch(t);
+    r.run(1);
+    r.is("T29", t, 1.0, 1);
+    r.num(a, 5.0);
+    r.run(1);
+    r.is("T29", t, 5.0, 2);
+    r.is("T29", s, 5.0, 2);
+    // T35: nothing to pass on
+    r.flag(a, Flag::Bypass, true);
+    r.run(1);
+    let v = r.value(a).is_none() && r.value(t) == Some(0.0) && !r.c.has_error(&r.w, a);
+    r.ok("T35", v);
+    let x = r.make("testfailCHOP", "x");
+    r.ask(x);
+    let e = r.c.has_error(&r.w, x);
+    r.ok("T36 error", e);
+    r.flag(x, Flag::Bypass, true);
+    r.ask(x);
+    let e = !r.c.has_error(&r.w, x) && r.value(x).is_none();
+    r.ok("T36 bypass", e);
+    !r.bad
+}
+
+fn t30() -> bool {
+    let mut r = Rig::new(&[]);
+    let c = r.make("baseCOMP", "c");
+    let a = r.make("testconstCHOP", "a");
+    r.num(a, 2.0);
+    let i = r.make_in(c, "inCHOP", "i");
+    let s = r.make_in(c, "testsumCHOP", "s");
+    let o = r.make_in(c, "outCHOP", "o");
+    r.wire(i, s, 0);
+    r.wire(i, s, 1);
+    r.wire(s, o, 0);
+    r.link(c, Link::wire(Pin::Of(i), a, Pin::Nr(0)));
+    let t = r.make("testsumCHOP", "t");
+    r.wire(c, t, 0);
+    r.watch(t);
+    r.run(1);
+    r.is("T30", t, 4.0, 1);
+    r.flag(c, Flag::Bypass, true);
+    r.run(1);
+    r.is("T30 bypass", t, 2.0, 2);
+    r.flag(c, Flag::Bypass, false);
+    r.run(1);
+    r.is("T30 off", t, 4.0, 3);
+    !r.bad
+}
+
+fn t31_t33() -> bool {
+    let mut r = Rig::new(&[]);
+    let f = r.make("testframeCHOP", "f");
+    let s = r.make("testsumCHOP", "s");
+    r.wire(f, s, 0);
+    r.wire(f, s, 1);
+    r.watch(s);
+    r.run(2);
+    r.flag(s, Flag::Lock, true);
+    r.flag(s, Flag::Bypass, true);
+    r.run(2);
+    r.is("T31 lock first", s, 4.0, 2);
+    r.flag(s, Flag::Lock, false);
+    r.run(1);
+    r.is("T31 bypass", s, 5.0, 3);
+    let a = r.make("testconstCHOP", "a");
+    r.flag(a, Flag::Lock, true);
+    r.ask(a);
+    let none = r.value(a).is_none() && r.cooks(a) == 0;
+    r.ok("T33", none);
+    r.flag(a, Flag::Lock, false);
+    r.ask(a);
+    r.is("T33 off", a, 0.0, 1);
+    !r.bad
+}
+
+// R18: other flags do not make it cook
+fn t32() -> bool {
+    let mut r = Rig::new(&[]);
+    let f = r.make("testframeCHOP", "f");
+    let p = r.make("testpickCHOP", "p");
+    let a = r.make("testconstCHOP", "a");
+    let s = r.make("testsumCHOP", "s");
+    r.wire(f, p, 0);
+    r.wire(a, p, 1);
+    r.wire(p, s, 0);
+    r.par(p, "index", Val::I(1));
+    r.watch(s);
+    r.run(2);
+    r.is("T32", s, 0.0, 1);
+    r.par(p, "index", Val::I(5));
+    r.par(p, "index", Val::I(1));
+    r.run(1);
+    r.is("T32 there and back", s, 0.0, 2);
+    r.flag(s, Flag::Viewer, true);
+    r.run(1);
+    r.is("T32 viewer", s, 0.0, 2);
+    !r.bad
+}
+
+fn main() -> u8 {
+    let mut ok = t15();
+    ok = t16_t39() && ok;
+    ok = t17() && ok;
+    ok = t38() && ok;
+    ok = t29_t35_t36() && ok;
+    ok = t30() && ok;
+    ok = t31_t33() && ok;
+    ok = t32() && ok;
+    if ok { 0 } else { 1 }
+}

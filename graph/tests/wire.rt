@@ -1,0 +1,106 @@
+// N R8 R9 R24; T.. = lines of docs/specs/cases/core/network.jsonl
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use graph::*;
+mod kit { pub mod net; }
+use kit::net::*;
+
+fn consts(w: &mut World, names: &[&str]) {
+    for n in names.iter() { mk(w, "/", "testconstCHOP", n); }
+}
+
+// T5 T27
+fn one() -> bool {
+    let mut w = world();
+    consts(&mut w, &["a", "b"]);
+    mk(&mut w, "/", "testfailCHOP", "f");
+    if !yes("T5", wire(&mut w, "/a", 0, "/f", Some(0))) || !is("T5 a", &into(&w, "/f"), "/a:0") { return false; }
+    if !yes("T5", wire(&mut w, "/b", 0, "/f", Some(0))) || !is("T5 b", &into(&w, "/f"), "/b:0") { return false; }
+    let f = at(&w, "/f");
+    if !yes("T5 unwire", unwire(&mut w, f, 0).is_ok()) || !is("T5 empty", &into(&w, "/f"), "") { return false; }
+    let before = all(&w);
+    yes("T27", !wire(&mut w, "/a", 0, "/f", Some(1)) && !wire(&mut w, "/a", 0, "/a", Some(0)) && !wire(&mut w, "/a", 1, "/f", Some(0))
+        && unwire(&mut w, f, 0).is_err() && all(&w) == before)
+        && yes("null", wire(&mut w, "/a", 0, "/f", None) && !wire(&mut w, "/b", 0, "/f", None))
+}
+
+// T6 T48
+fn many() -> bool {
+    let mut w = world();
+    consts(&mut w, &["a", "b", "c"]);
+    mk(&mut w, "/", "testsumCHOP", "s");
+    if !yes("T6", wire(&mut w, "/a", 0, "/s", None) && wire(&mut w, "/b", 0, "/s", None) && wire(&mut w, "/c", 0, "/s", Some(2))) { return false; }
+    if !is("T6 1", &into(&w, "/s"), "/a:0 /b:0 /c:0") || !yes("T6", wire(&mut w, "/a", 0, "/s", Some(1))) || !is("T6 2", &into(&w, "/s"), "/a:0 /a:0 /c:0") { return false; }
+    let s = at(&w, "/s");
+    if !yes("T6", unwire(&mut w, s, 0).is_ok()) || !is("T6 3", &into(&w, "/s"), "/a:0 /c:0") { return false; }
+    if !yes("T6 beyond", !wire(&mut w, "/b", 0, "/s", Some(5)) && !wire(&mut w, "/b", 0, "/s", Some(3)) && wire(&mut w, "/b", 0, "/s", Some(2))) { return false; }
+    let mut w = world();
+    consts(&mut w, &["a", "b", "c", "z"]);
+    mk(&mut w, "/", "testsumCHOP", "m");
+    for (n, k) in [("/a", None), ("/b", None), ("/c", None), ("/z", Some(1)), ("/b", None), ("/b", None)].iter() {
+        if !yes("T48 wire", wire(&mut w, n, 0, "/m", *k)) { return false; }
+    }
+    if !is("T48 1", &into(&w, "/m"), "/a:0 /z:0 /c:0 /b:0 /b:0") { return false; }
+    let m = at(&w, "/m");
+    if !yes("T48", unwire(&mut w, m, 2).is_ok()) || !is("T48 2", &into(&w, "/m"), "/a:0 /z:0 /b:0 /b:0") { return false; }
+    let a = vec![at(&w, "/a")];
+    if !yes("T48", delete_ops(&mut w, &a).is_ok()) || !is("T48 3", &into(&w, "/m"), "/z:0 /b:0 /b:0") { return false; }
+    // T34
+    yes("T34", unwire_all(&mut w, m).is_ok() && into(&w, "/m") == "" && unwire_all(&mut w, m).is_ok())
+}
+
+// T7 T8 T49
+fn refused() -> bool {
+    let mut w = world();
+    mk(&mut w, "/", "baseCOMP", "c");
+    consts(&mut w, &["a"]);
+    mk(&mut w, "/c", "testsumCHOP", "s");
+    mk(&mut w, "/", "testsumCHOP", "m1");
+    mk(&mut w, "/", "testsumCHOP", "m2");
+    mk(&mut w, "/", "testTOP", "t");
+    let before = all(&w);
+    if !yes("T7", !wire(&mut w, "/a", 0, "/c/s", Some(0)) && !wire(&mut w, "/a", 1, "/a", Some(0)) && !wire(&mut w, "/c", 0, "/c", Some(0))) { return false; }
+    if !yes("T8", !wire(&mut w, "/m1", 0, "/m1", Some(0))) { return false; }
+    if !yes("family", !wire(&mut w, "/t", 0, "/m1", Some(0)) && !wire(&mut w, "/a", 0, "/c", Some(0)) && all(&w) == before) { return false; }
+    yes("T49", wire(&mut w, "/m1", 0, "/m2", Some(0)) && wire(&mut w, "/m2", 0, "/m1", Some(0))) && is("T49", &into(&w, "/m1"), "/m2:0")
+}
+
+// T70, E2, and a name that waits on a connector of a COMP
+fn lost() -> bool {
+    let mut w = world();
+    consts(&mut w, &["a"]);
+    mk(&mut w, "/", "testfailCHOP", "f");
+    let a = vec![at(&w, "/a")];
+    if !yes("T70", wire(&mut w, "/a", 0, "/f", Some(0)) && delete_ops(&mut w, &a).is_ok()) || !is("T70 1", &into(&w, "/f"), "") { return false; }
+    consts(&mut w, &["a"]);
+    if !is("T70 2", &into(&w, "/f"), "/a:0") { return false; }
+    let a = vec![at(&w, "/a")];
+    let f = at(&w, "/f");
+    if !yes("T70", delete_ops(&mut w, &a).is_ok() && unwire(&mut w, f, 0).is_ok()) { return false; }
+    consts(&mut w, &["a"]);
+    if !is("T70 3", &into(&w, "/f"), "") { return false; }
+    // another family does not take the place, copy does
+    mk(&mut w, "/", "baseCOMP", "c");
+    mk(&mut w, "/c", "inCHOP", "i");
+    mk(&mut w, "/c", "testconstCHOP", "a");
+    let m = w.mark();
+    let a = vec![at(&w, "/a")];
+    if !yes("comp", wire(&mut w, "/a", 0, "/c", Some(0)) && delete_ops(&mut w, &a).is_ok()) || !is("lost", &into(&w, "/c"), "") { return false; }
+    mk(&mut w, "/", "testTOP", "a");
+    if !is("family", &into(&w, "/c"), "") { return false; }
+    let a = vec![at(&w, "/a")];
+    if !yes("delete", delete_ops(&mut w, &a).is_ok()) { return false; }
+    let b = vec![at(&w, "/c/a")];
+    let root = w.root();
+    if !yes("copy", copy_ops(&mut w, &b, root).is_ok()) || !is("copied", &into(&w, "/c"), "/a:0") { return false; }
+    let s = w.take(m);
+    yes("undo", w.revert(s).is_ok())
+}
+
+fn main() -> u8 {
+    let mut bad = 0;
+    for (name, ok) in [("one", one()), ("many", many()), ("refused", refused()), ("lost", lost())].iter() {
+        if !*ok { println!("wire: {} failed", name); bad = 1; }
+    }
+    bad
+}
