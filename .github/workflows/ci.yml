@@ -150,7 +150,7 @@ jobs:
         run: |
           log=$RUNNER_TEMP/vz-$CRATE.log
           cmd=(build/vz test "$CRATE")
-          if [ "$CRATE" = win ]; then cmd=(xvfb-run -a "${cmd[@]}"); fi
+          if [ "$CRATE" = win ]; then cmd=(xvfb-run -a -s "-screen 0 1600x1200x24" "${cmd[@]}"); fi
           rc=0
           "${cmd[@]}" 2>&1 | tee "$log" || rc=$?
           mkdir -p out && cp "$log" out/
