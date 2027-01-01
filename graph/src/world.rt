@@ -1,13 +1,10 @@
-// N R1-R4 R7 R17: operators, networks, names, flags. Signatures only: bodies are piece world.
+// N R1-R4 R7 R17: operators, networks, names, flags.
 // Each call keeps the world whole or is refused without a change. Every change is noted, so a command = mark, calls,
 // then take (its exact inverse) or back. Reads of an operator that is not there give nothing, "", 0, false.
 #![dialect(Rust)]
-use super::{Family, Flag, Op, OpDef, Types, Val};
-use base::{Fail, Id, UNSUPPORTED};
-
-fn todo<T>() -> Result<T, Fail> {
-    Err(Fail { code: UNSUPPORTED, msg: String::from("not built") })
-}
+use super::{base_name, legalname, name_split, par_named, Def, Family, Flag, Kind, Op, OpDef, ParDef, Types, Val};
+use base::{Fail, Id, Ids, ARG, LIMIT, MISSING, STALE};
+use std::collections::HashMap;
 
 // A connector. That of an In or Out operator of a COMP goes by the operator, so a new order changes no wire (R10);
 // piece comp turns it into a number.
@@ -30,100 +27,713 @@ impl Link {
     pub fn lost_name(&self) -> Option<&str> { if self.from.is_none() { Some(self.lost.as_str()) } else { None } }
 }
 
+// inside of a COMP
+struct Net {
+    kids: Vec<Op>,               // by id, without /local
+    names: HashMap<String, Op>,  // with /local
+    current: Option<Op>,
+}
+
+struct Node {
+    type_name: String,
+    def: Option<&'static OpDef>,
+    family: Option<Family>,
+    name: String,
+    parent: Option<Op>,
+    net: Option<Net>,            // COMPs only
+    birth: u64,
+    links: Vec<Link>,
+    fed: Vec<Op>,                // those with a wire from this one, by id
+    pars: Vec<(String, Val)>,    // in the order first set
+    flags: [bool; 18],           // Current: see Net
+    versions: [u64; 18],
+    place: (f64, f64),
+    size: (f64, f64),
+    comment: String,
+    tags: Vec<String>,
+    dock: Option<Op>,
+    docked: Vec<Op>,             // by id
+}
+
+// What can change, as the new state; `World::put` does one and gives the one that takes it back.
+enum Change {
+    Make(Op, Box<Node>),
+    Gone(Op),
+    Nothing,
+    // network and name
+    Home(Op, Op, String),
+    Links(Op, Vec<Link>),
+    Par(Op, String, Option<Val>),
+    Flag(Op, Flag, bool),
+    Current(Op, Option<Op>),
+    Place(Op, (f64, f64)),
+    Size(Op, (f64, f64)),
+    Comment(Op, String),
+    Tags(Op, Vec<String>),
+    Dock(Op, Option<Op>),
+}
+
+// Each state of the world has a number; `back` leads from state `after` to state `before`.
+struct Note {
+    before: u64,
+    after: u64,
+    back: Change,
+}
+
 // place in the notes
 pub struct Mark(usize);
 
 // Changes of one command; World::revert takes them back with ids, order, wires, place (R18).
 #[derive(Drop)]
 pub struct Step {
-    size: usize,
+    notes: Vec<Note>,
 }
 
 impl Step {
     // the command changed nothing: no undo step (R20)
-    pub fn is_empty(&self) -> bool { self.size == 0 }
+    pub fn is_empty(&self) -> bool { self.notes.len() == 0 }
 }
 
 pub struct World {
     types: Types,
+    ids: Ids,
+    nodes: Vec<Option<Box<Node>>>, // by id
+    root: Op,
+    local: Op,
+    births: u64,
+    state: u64,
+    states: u64,
+    notes: Vec<Note>,
+}
+
+fn fail<T>(code: i32, msg: &str) -> Result<T, Fail> {
+    Err(Fail { code: code, msg: String::from(msg) })
+}
+
+fn no_op<T>() -> Result<T, Fail> { fail(MISSING, "no such operator") }
+
+fn raw(op: Op) -> u64 { op.id().raw() }
+
+fn nr(f: Flag) -> usize { f as usize }
+
+// place of op in a list by id, or where it belongs
+fn spot(v: &Vec<Op>, op: Op) -> (usize, bool) {
+    let mut lo: usize = 0;
+    let mut hi = v.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if v[mid] == op { return (mid, true); }
+        if raw(v[mid]) < raw(op) { lo = mid + 1; } else { hi = mid; }
+    }
+    (lo, false)
+}
+
+fn put_in(v: &mut Vec<Op>, op: Op) {
+    let (at, there) = spot(v, op);
+    if !there { v.insert(at, op); }
+}
+
+fn take_out(v: &mut Vec<Op>, op: Op) {
+    let (at, there) = spot(v, op);
+    if there { v.remove(at); }
+}
+
+// of a type that is not in the table
+fn family_of(type_name: &str) -> Option<Family> {
+    for f in Family::ALL.iter() {
+        if type_name.ends_with(f.name()) { return Some(*f); }
+    }
+    None
+}
+
+fn same(a: &Val, b: &Val) -> bool {
+    match (a, b) {
+        (Val::F(x), Val::F(y)) => x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()),
+        _ => a == b,
+    }
+}
+
+// Value as a parameter of this kind keeps it: F Float Color, I Int Sequence, B Toggle, else S (Menu: name of the
+// item). None: does not fit; further conversions, range and presses are M's, a later pack.
+fn fit(p: &ParDef, v: Val) -> Option<Val> {
+    match p.kind {
+        Kind::Float | Kind::Color => match v { Val::F(x) => Some(Val::F(x)), Val::I(n) => Some(Val::F(n as f64)), _ => None },
+        Kind::Int | Kind::Sequence => match v {
+            Val::I(n) => Some(Val::I(n)),
+            Val::F(x) => if x.abs() <= 9007199254740992.0 && x.floor() == x { Some(Val::I(x as i64)) } else { None },
+            _ => None,
+        },
+        Kind::Toggle => match v { Val::B(b) => Some(Val::B(b)), _ => None },
+        Kind::Menu => match v {
+            Val::S(s) => {
+                let mut ok = p.menu.len() == 0; // entries made at run time
+                for (name, _) in p.menu.iter() { if *name == s.as_str() { ok = true; } }
+                if ok { Some(Val::S(s)) } else { None }
+            }
+            _ => None,
+        },
+        Kind::Pulse | Kind::Momentary | Kind::Header => None,
+        Kind::Str | Kind::File | Kind::FileSave | Kind::Folder | Kind::Python | Kind::StrMenu | Kind::Op(_) =>
+            match v { Val::S(s) => Some(Val::S(s)), _ => None },
+    }
+}
+
+fn default_of(p: &ParDef) -> Val {
+    let v = match p.default {
+        Def::F(x) => Val::F(x),
+        Def::I(n) => Val::I(n),
+        Def::B(b) => Val::B(b),
+        Def::S(s) => Val::S(String::from(s)),
+    };
+    match fit(p, v) {
+        Some(v) => v,
+        // left out in the table
+        None => match p.kind {
+            Kind::Toggle | Kind::Pulse | Kind::Momentary => Val::B(p.default == Def::B(true)),
+            Kind::Float | Kind::Color => Val::F(0.0),
+            Kind::Int | Kind::Sequence => Val::I(0),
+            Kind::Menu => Val::S(match p.menu.get(0) { Some((name, _)) => String::from(*name), None => String::new() }),
+            _ => Val::S(String::new()),
+        },
+    }
+}
+
+fn new_node(type_name: &str, def: Option<&'static OpDef>, family: Option<Family>, name: String, parent: Option<Op>) -> Box<Node> {
+    let comp = family == Some(Family::Comp);
+    let mut flags = [false; 18];
+    for f in Flag::ALL.iter() { flags[nr(*f)] = f.start(); }
+    if let Some(d) = def {
+        for f in d.flags.iter() {
+            if f.on(d.family) && *f != Flag::Current { flags[nr(*f)] = true; }
+        }
+    }
+    Box::new(Node {
+        type_name: String::from(type_name), def: def, family: family, name: name, parent: parent,
+        net: if comp { Some(Net { kids: Vec::new(), names: HashMap::new(), current: None }) } else { None },
+        birth: 0, links: Vec::new(), fed: Vec::new(), pars: Vec::new(), flags: flags, versions: [1; 18],
+        place: (0.0, 0.0), size: if comp { (160.0, 130.0) } else { (130.0, 90.0) },
+        comment: String::new(), tags: Vec::new(), dock: None, docked: Vec::new(),
+    })
 }
 
 impl World {
     // `/` and `/local`
-    pub fn new(types: Types) -> World { World { types: types } }
+    pub fn new(types: Types) -> World {
+        let mut ids = Ids::new();
+        let root = Op::new(match ids.next() { Some(i) => i, None => Id::NONE });
+        let local = Op::new(match ids.next() { Some(i) => i, None => Id::NONE });
+        let def = types.find("baseCOMP");
+        let mut w = World {
+            types: types, ids: ids, nodes: Vec::new(), root: root, local: local, births: 0, state: 0, states: 0,
+            notes: Vec::new(),
+        };
+        w.put(Change::Make(root, new_node("", None, Some(Family::Comp), String::new(), None)));
+        w.put(Change::Make(local, new_node("baseCOMP", def, Some(Family::Comp), String::from("local"), Some(root))));
+        w
+    }
+
+    fn node(&self, op: Op) -> Option<&Node> {
+        match self.nodes.get(raw(op) as usize) {
+            Some(Some(n)) => Some(&**n),
+            _ => None,
+        }
+    }
+
+    fn node_mut(&mut self, op: Op) -> Option<&mut Node> {
+        match self.nodes.get_mut(raw(op) as usize) {
+            Some(Some(n)) => Some(&mut **n),
+            _ => None,
+        }
+    }
+
+    fn net(&self, c: Op) -> Option<&Net> {
+        match self.node(c) { Some(n) => n.net.as_ref(), None => None }
+    }
+
+    fn net_mut(&mut self, c: Op) -> Option<&mut Net> {
+        match self.node_mut(c) { Some(n) => n.net.as_mut(), None => None }
+    }
+
+    // into or out of the lists of its COMP
+    fn enter(&mut self, c: Op, op: Op, name: &str) {
+        let hidden = op == self.local;
+        if let Some(net) = self.net_mut(c) {
+            net.names.insert(String::from(name), op);
+            if !hidden { put_in(&mut net.kids, op); }
+        }
+    }
+
+    fn leave(&mut self, c: Op, op: Op, name: &str) {
+        if let Some(net) = self.net_mut(c) {
+            net.names.remove(name);
+            take_out(&mut net.kids, op);
+        }
+    }
+
+    fn touch(&mut self, op: Op, f: Flag) {
+        if let Some(n) = self.node_mut(op) { n.versions[nr(f)] = n.versions[nr(f)].saturating_add(1); }
+    }
+
+    // the only place where operators change
+    fn put(&mut self, c: Change) -> Change {
+        match c {
+            Change::Nothing => Change::Nothing,
+            Change::Make(op, node) => {
+                let mut node = node;
+                self.births = self.births.saturating_add(1);
+                node.birth = self.births;
+                if let Some(p) = node.parent {
+                    let name = node.name.clone();
+                    self.enter(p, op, &name);
+                }
+                let i = raw(op) as usize;
+                while self.nodes.len() <= i { self.nodes.push(None); }
+                self.nodes[i] = Some(node);
+                Change::Gone(op)
+            }
+            Change::Gone(op) => {
+                let old = match self.nodes.get_mut(raw(op) as usize) { Some(s) => s.take(), None => None };
+                match old {
+                    Some(n) => {
+                        if let Some(p) = n.parent { self.leave(p, op, &n.name); }
+                        Change::Make(op, n)
+                    }
+                    None => Change::Nothing,
+                }
+            }
+            Change::Home(op, c, name) => {
+                let (p, old) = match self.node(op) {
+                    Some(n) => match n.parent { Some(p) => (p, n.name.clone()), None => return Change::Nothing },
+                    None => return Change::Nothing,
+                };
+                self.leave(p, op, &old);
+                self.enter(c, op, &name);
+                if let Some(n) = self.node_mut(op) { n.parent = Some(c); n.name = name; }
+                Change::Home(op, p, old)
+            }
+            Change::Links(op, l) => {
+                let old = match self.node(op) { Some(n) => n.links.clone(), None => return Change::Nothing };
+                for k in old.iter() {
+                    if let Some((s, _)) = k.from { if let Some(n) = self.node_mut(s) { take_out(&mut n.fed, op); } }
+                }
+                for k in l.iter() {
+                    if let Some((s, _)) = k.from { if let Some(n) = self.node_mut(s) { put_in(&mut n.fed, op); } }
+                }
+                if let Some(n) = self.node_mut(op) { n.links = l; }
+                Change::Links(op, old)
+            }
+            Change::Par(op, name, v) => {
+                let n = match self.node_mut(op) { Some(n) => n, None => return Change::Nothing };
+                let mut i: usize = 0;
+                while i < n.pars.len() && n.pars[i].0 != name { i += 1; }
+                let old = if i < n.pars.len() { Some(n.pars[i].1.clone()) } else { None };
+                match v {
+                    Some(v) => if i < n.pars.len() { n.pars[i].1 = v; } else { n.pars.push((name.clone(), v)); },
+                    // only as the way back of a push, so it is the last one
+                    None => if i < n.pars.len() { n.pars.remove(i); },
+                }
+                Change::Par(op, name, old)
+            }
+            Change::Flag(op, f, on) => {
+                let old = match self.node_mut(op) {
+                    Some(n) => { let old = n.flags[nr(f)]; n.flags[nr(f)] = on; old }
+                    None => return Change::Nothing,
+                };
+                self.touch(op, f);
+                Change::Flag(op, f, old)
+            }
+            Change::Current(c, new) => {
+                let old = match self.net_mut(c) {
+                    Some(net) => { let old = net.current; net.current = new; old }
+                    None => return Change::Nothing,
+                };
+                if let Some(o) = old { self.touch(o, Flag::Current); }
+                if let Some(o) = new { self.touch(o, Flag::Current); }
+                Change::Current(c, old)
+            }
+            Change::Place(op, p) => match self.node_mut(op) {
+                Some(n) => { let old = n.place; n.place = p; Change::Place(op, old) }
+                None => Change::Nothing,
+            },
+            Change::Size(op, p) => match self.node_mut(op) {
+                Some(n) => { let old = n.size; n.size = p; Change::Size(op, old) }
+                None => Change::Nothing,
+            },
+            Change::Comment(op, s) => match self.node_mut(op) {
+                Some(n) => { let old = n.comment.clone(); n.comment = s; Change::Comment(op, old) }
+                None => Change::Nothing,
+            },
+            Change::Tags(op, t) => match self.node_mut(op) {
+                Some(n) => { let old = n.tags.clone(); n.tags = t; Change::Tags(op, old) }
+                None => Change::Nothing,
+            },
+            Change::Dock(op, h) => {
+                let old = match self.node_mut(op) {
+                    Some(n) => { let old = n.dock; n.dock = h; old }
+                    None => return Change::Nothing,
+                };
+                if let Some(o) = old { if let Some(n) = self.node_mut(o) { take_out(&mut n.docked, op); } }
+                if let Some(o) = h { if let Some(n) = self.node_mut(o) { put_in(&mut n.docked, op); } }
+                Change::Dock(op, old)
+            }
+        }
+    }
+
+    fn change(&mut self, c: Change) {
+        let back = self.put(c);
+        let before = self.state;
+        self.states = self.states.saturating_add(1);
+        self.state = self.states;
+        self.notes.push(Note { before: before, after: self.state, back: back });
+    }
 
     pub fn types(&self) -> &Types { &self.types }
-    pub fn root(&self) -> Op { Op::new(Id::NONE) }
-    pub fn local(&self) -> Op { Op::new(Id::NONE) }
-    pub fn has(&self, _op: Op) -> bool { false }
+    pub fn root(&self) -> Op { self.root }
+    pub fn local(&self) -> Op { self.local }
+    pub fn has(&self, op: Op) -> bool { self.node(op).is_some() }
 
     // goes up when an operator is made or brought back by undo: what was kept for it before is void (R20, K R14)
-    pub fn birth(&self, _op: Op) -> u64 { 0 }
+    pub fn birth(&self, op: Op) -> u64 { match self.node(op) { Some(n) => n.birth, None => 0 } }
 
     // None: unknown type (E1), or root
-    pub fn def(&self, _op: Op) -> Option<&'static OpDef> { None }
-    pub fn type_name(&self, _op: Op) -> &str { "" }
+    pub fn def(&self, op: Op) -> Option<&'static OpDef> { match self.node(op) { Some(n) => n.def, None => None } }
+    // "" for root
+    pub fn type_name(&self, op: Op) -> &str { match self.node(op) { Some(n) => n.type_name.as_str(), None => "" } }
     // unknown type: by the end of its name
-    pub fn family(&self, _op: Op) -> Option<Family> { None }
+    pub fn family(&self, op: Op) -> Option<Family> { match self.node(op) { Some(n) => n.family, None => None } }
 
-    pub fn name(&self, _op: Op) -> &str { "" }
-    pub fn path(&self, _op: Op) -> String { String::new() }
+    pub fn name(&self, op: Op) -> &str { match self.node(op) { Some(n) => n.name.as_str(), None => "" } }
+    pub fn path(&self, op: Op) -> String {
+        if op == self.root { return String::from("/"); }
+        let mut up: Vec<Op> = Vec::new();
+        let mut at = op;
+        while let Some(p) = self.parent(at) {
+            up.push(at);
+            at = p;
+        }
+        let mut s = String::new();
+        while let Some(o) = up.pop() {
+            s.push('/');
+            s.push_str(self.name(o));
+        }
+        s
+    }
     // None: root
-    pub fn parent(&self, _op: Op) -> Option<Op> { None }
+    pub fn parent(&self, op: Op) -> Option<Op> { match self.node(op) { Some(n) => n.parent, None => None } }
     // in order of creation = of ids; without /local (R2)
-    pub fn children(&self, _c: Op) -> Vec<Op> { Vec::new() }
+    pub fn children(&self, c: Op) -> Vec<Op> { match self.net(c) { Some(n) => n.kids.clone(), None => Vec::new() } }
     // finds /local too
-    pub fn child(&self, _c: Op, _name: &str) -> Option<Op> { None }
+    pub fn child(&self, c: Op, name: &str) -> Option<Op> {
+        match self.net(c) {
+            Some(n) => match n.names.get(name) { Some(o) => Some(*o), None => None },
+            None => None,
+        }
+    }
 
     // connectors without an entry are empty
-    pub fn links(&self, _op: Op) -> Vec<Link> { Vec::new() }
+    pub fn links(&self, op: Op) -> Vec<Link> { match self.node(op) { Some(n) => n.links.clone(), None => Vec::new() } }
     // input connectors fed by op
-    pub fn readers(&self, _op: Op) -> Vec<(Op, Pin)> { Vec::new() }
+    pub fn readers(&self, op: Op) -> Vec<(Op, Pin)> {
+        let mut v = Vec::new();
+        if let Some(n) = self.node(op) {
+            for r in n.fed.iter() {
+                if let Some(m) = self.node(*r) {
+                    for l in m.links.iter() {
+                        if let Some((s, _)) = l.from { if s == op { v.push((*r, l.at)); } }
+                    }
+                }
+            }
+        }
+        v
+    }
 
     // value in constant mode, else the default; None: no such parameter
-    pub fn par(&self, _op: Op, _name: &str) -> Option<Val> { None }
+    pub fn par(&self, op: Op, name: &str) -> Option<Val> {
+        let n = match self.node(op) { Some(n) => n, None => return None };
+        for (k, v) in n.pars.iter() { if k.as_str() == name { return Some(v.clone()); } }
+        match n.def {
+            Some(d) => match par_named(d, name) { Some(p) => Some(default_of(p)), None => None },
+            None => None,
+        }
+    }
     // those set by someone
-    pub fn pars_set(&self, _op: Op) -> Vec<(String, Val)> { Vec::new() }
+    pub fn pars_set(&self, op: Op) -> Vec<(String, Val)> {
+        match self.node(op) { Some(n) => n.pars.clone(), None => Vec::new() }
+    }
 
-    pub fn flag(&self, _op: Op, _f: Flag) -> bool { false }
+    pub fn flag(&self, op: Op, f: Flag) -> bool {
+        match self.node(op) {
+            Some(n) => if f == Flag::Current {
+                match n.parent { Some(p) => self.current(p) == Some(op), None => false }
+            } else { n.flags[nr(f)] },
+            None => false,
+        }
+    }
     // goes up at each change of the flag (K R18)
-    pub fn flag_version(&self, _op: Op, _f: Flag) -> u64 { 0 }
-    pub fn current(&self, _c: Op) -> Option<Op> { None }
+    pub fn flag_version(&self, op: Op, f: Flag) -> u64 { match self.node(op) { Some(n) => n.versions[nr(f)], None => 0 } }
+    pub fn current(&self, c: Op) -> Option<Op> { match self.net(c) { Some(n) => n.current, None => None } }
 
-    pub fn place(&self, _op: Op) -> (f64, f64) { (0.0, 0.0) }
+    pub fn place(&self, op: Op) -> (f64, f64) { match self.node(op) { Some(n) => n.place, None => (0.0, 0.0) } }
     // width, height
-    pub fn size(&self, _op: Op) -> (f64, f64) { (0.0, 0.0) }
-    pub fn comment(&self, _op: Op) -> &str { "" }
-    pub fn tags(&self, _op: Op) -> Vec<String> { Vec::new() }
-    pub fn dock(&self, _op: Op) -> Option<Op> { None }
+    pub fn size(&self, op: Op) -> (f64, f64) { match self.node(op) { Some(n) => n.size, None => (0.0, 0.0) } }
+    pub fn comment(&self, op: Op) -> &str { match self.node(op) { Some(n) => n.comment.as_str(), None => "" } }
+    pub fn tags(&self, op: Op) -> Vec<String> { match self.node(op) { Some(n) => n.tags.clone(), None => Vec::new() } }
+    pub fn dock(&self, op: Op) -> Option<Op> { match self.node(op) { Some(n) => n.dock, None => None } }
 
-    // R3 R4. want None or "": none wanted
-    pub fn create(&mut self, _c: Op, _type_name: &str, _want: Option<&str>) -> Result<Op, Fail> { todo() }
+    // R4: a wanted name that is taken
+    fn free_name(&self, c: Op, want: &str) -> String {
+        if self.child(c, want).is_none() { return String::from(want); }
+        let (base, m) = name_split(want);
+        self.count_up(c, &base, m)
+    }
+
+    // first free one of base+(m+1), base+(m+2), ..
+    fn count_up(&self, c: Op, base: &str, m: u64) -> String {
+        let mut k = m;
+        loop {
+            k = k.saturating_add(1);
+            let name = format!("{}{}", base, k);
+            if self.child(c, &name).is_none() || k == u64::MAX { return name; }
+        }
+    }
+
+    // R3 R4. want None or "": none wanted. Wiring by a lost name (R24) is for the caller
+    pub fn create(&mut self, c: Op, type_name: &str, want: Option<&str>) -> Result<Op, Fail> {
+        if self.types.find(type_name).is_none() { return fail(MISSING, "unknown type"); }
+        self.create_any(c, type_name, want)
+    }
     // the same, also for a type that is not in the table (E1): load, copy
-    pub fn create_any(&mut self, _c: Op, _type_name: &str, _want: Option<&str>) -> Result<Op, Fail> { todo() }
+    pub fn create_any(&mut self, c: Op, type_name: &str, want: Option<&str>) -> Result<Op, Fail> {
+        if self.net(c).is_none() { return fail(MISSING, "no such COMP"); }
+        let def = self.types.find(type_name);
+        let family = match def { Some(d) => Some(d.family), None => family_of(type_name) };
+        let want = match want { Some(s) => s, None => "" };
+        let name = if want != "" {
+            if legalname(want) != want { return fail(ARG, "not a name for an operator"); }
+            self.free_name(c, want)
+        } else {
+            let base = match def {
+                Some(d) => String::from(base_name(d)),
+                None => {
+                    let end = match family { Some(f) => f.name(), None => "" };
+                    legalname(match type_name.strip_suffix(end) { Some(s) => s, None => type_name })
+                }
+            };
+            self.count_up(c, &base, 0)
+        };
+        let op = match self.ids.next() { Some(i) => Op::new(i), None => return fail(LIMIT, "no ids left") };
+        self.change(Change::Make(op, new_node(type_name, def, family, name, Some(c))));
+        self.arrive(c, op);
+        Ok(op)
+    }
+
+    // R17: the first one in a network is current
+    fn arrive(&mut self, c: Op, op: Op) {
+        if self.current(c).is_none() { self.change(Change::Current(c, Some(op))); }
+    }
+
+    // before op leaves its network: docks end (R1), `current` goes to the highest id of the rest (R17)
+    fn depart(&mut self, c: Op, op: Op) {
+        let docked = match self.node(op) { Some(n) => n.docked.clone(), None => Vec::new() };
+        for d in docked.iter() { self.change(Change::Dock(*d, None)); }
+        if self.dock(op).is_some() { self.change(Change::Dock(op, None)); }
+        if self.current(c) == Some(op) {
+            let mut last = None;
+            if let Some(n) = self.net(c) { for k in n.kids.iter() { if *k != op { last = Some(*k); } } }
+            self.change(Change::Current(c, last));
+        }
+    }
+
+    // also by the connector that op, an In or Out operator, gives its COMP c
+    fn wired(&self, c: Op, op: Op) -> bool {
+        if let Some(n) = self.node(op) {
+            if n.fed.len() > 0 { return true; }
+            for l in n.links.iter() { if l.from.is_some() { return true; } }
+        }
+        if let Some(n) = self.node(c) {
+            for l in n.links.iter() { if l.at == Pin::Of(op) { return true; } }
+            for r in n.fed.iter() {
+                if let Some(m) = self.node(*r) {
+                    for l in m.links.iter() { if l.from == Some((c, Pin::Of(op))) { return true; } }
+                }
+            }
+        }
+        false
+    }
+
+    // COMP that op is in; refused for what can't be deleted, renamed, moved (R2)
+    fn home(&self, op: Op) -> Result<Op, Fail> {
+        if op == self.root || op == self.local { return fail(ARG, "not possible with `/` and `/local`"); }
+        match self.parent(op) { Some(p) => Ok(p), None => no_op() }
+    }
+
     // refused while something is inside it or wired to or from it
-    pub fn remove(&mut self, _op: Op) -> Result<(), Fail> { todo() }
+    pub fn remove(&mut self, op: Op) -> Result<(), Fail> {
+        let c = self.home(op)?;
+        if let Some(n) = self.net(op) { if n.kids.len() > 0 { return fail(ARG, "not empty"); } }
+        if self.wired(c, op) { return fail(ARG, "still wired"); }
+        self.depart(c, op);
+        self.change(Change::Gone(op));
+        Ok(())
+    }
     // refused: broken or taken name, root, /local
-    pub fn set_name(&mut self, _op: Op, _name: &str) -> Result<(), Fail> { todo() }
-    // name by R4 if taken; refused while wired, into itself or below
-    pub fn set_parent(&mut self, _op: Op, _c: Op) -> Result<(), Fail> { todo() }
+    pub fn set_name(&mut self, op: Op, name: &str) -> Result<(), Fail> {
+        let c = self.home(op)?;
+        if legalname(name) != name { return fail(ARG, "not a name for an operator"); }
+        match self.child(c, name) {
+            Some(o) => if o == op { Ok(()) } else { fail(ARG, "name is taken") },
+            None => { self.change(Change::Home(op, c, String::from(name))); Ok(()) }
+        }
+    }
+    // name by R4 if taken; refused while wired, into itself or below. Docks end, also to one that follows
+    pub fn set_parent(&mut self, op: Op, c: Op) -> Result<(), Fail> {
+        let p = self.home(op)?;
+        if self.net(c).is_none() { return fail(MISSING, "no such COMP"); }
+        if p == c { return Ok(()); }
+        let mut up = Some(c);
+        while let Some(o) = up {
+            if o == op { return fail(ARG, "can't go into itself"); }
+            up = self.parent(o);
+        }
+        if self.wired(p, op) { return fail(ARG, "still wired"); }
+        let name = self.free_name(c, self.name(op));
+        self.depart(p, op);
+        self.change(Change::Home(op, c, name));
+        self.arrive(c, op);
+        Ok(())
+    }
     // all links of op; refused: one connector twice, source in another network, op itself. Family, count and gaps
     // (R8 R9) are tested by piece wire
-    pub fn set_links(&mut self, _op: Op, _l: Vec<Link>) -> Result<(), Fail> { todo() }
-    pub fn set_par(&mut self, _op: Op, _name: &str, _v: Val) -> Result<(), Fail> { todo() }
-    pub fn set_flag(&mut self, _op: Op, _f: Flag, _on: bool) -> Result<(), Fail> { todo() }
-    pub fn set_place(&mut self, _op: Op, _x: f64, _y: f64) -> Result<(), Fail> { todo() }
-    pub fn set_size(&mut self, _op: Op, _w: f64, _h: f64) -> Result<(), Fail> { todo() }
-    pub fn set_comment(&mut self, _op: Op, _s: &str) -> Result<(), Fail> { todo() }
-    pub fn set_tags(&mut self, _op: Op, _t: Vec<String>) -> Result<(), Fail> { todo() }
+    pub fn set_links(&mut self, op: Op, l: Vec<Link>) -> Result<(), Fail> {
+        let n = match self.node(op) { Some(n) => n, None => return no_op() };
+        let c = match n.parent { Some(c) => c, None => return fail(ARG, "`/` has no wires") };
+        if n.links == l { return Ok(()); }
+        let mut i: usize = 0;
+        while i < l.len() {
+            let at = l[i].at;
+            let mut k: usize = 0;
+            while k < i { if l[k].at == at { return fail(ARG, "one input twice"); } k += 1; }
+            match at {
+                Pin::Of(x) => if self.parent(x) != Some(op) { return fail(MISSING, "no such input"); },
+                Pin::Bottom(_) => return fail(MISSING, "no such input"),
+                _ => {}
+            }
+            if let Some((s, out)) = l[i].from {
+                if s == op { return fail(ARG, "wire to itself"); }
+                if self.parent(s) != Some(c) { return fail(ARG, "wire from another network"); }
+                match out {
+                    Pin::Of(x) => if self.parent(x) != Some(s) { return fail(MISSING, "no such output"); },
+                    Pin::Top(_) => return fail(MISSING, "no such output"),
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        self.change(Change::Links(op, l));
+        Ok(())
+    }
+    // the value has to fit the kind, toggle B, menu S; unknown type: anything (E1)
+    pub fn set_par(&mut self, op: Op, name: &str, v: Val) -> Result<(), Fail> {
+        let n = match self.node(op) { Some(n) => n, None => return no_op() };
+        let v = match n.def {
+            Some(d) => match par_named(d, name) {
+                Some(p) => match fit(p, v) { Some(v) => v, None => return fail(ARG, "value does not fit the parameter") },
+                None => return fail(MISSING, "no such parameter"),
+            },
+            None => if op == self.root { return fail(MISSING, "no such parameter"); } else { v },
+        };
+        if let Some(old) = self.par(op, name) { if same(&old, &v) { return Ok(()); } }
+        self.change(Change::Par(op, String::from(name), Some(v)));
+        Ok(())
+    }
+    pub fn set_flag(&mut self, op: Op, f: Flag, on: bool) -> Result<(), Fail> {
+        let n = match self.node(op) { Some(n) => n, None => return no_op() };
+        let has = match n.family { Some(x) => f.on(x), None => true };
+        if !has { return fail(MISSING, "operator does not have this flag"); }
+        if f == Flag::AllowCooking && !on && n.family != Some(Family::Comp) { return fail(ARG, "only a COMP can stop cooking"); }
+        let parent = n.parent;
+        if self.flag(op, f) == on { return Ok(()); }
+        if f != Flag::Current {
+            self.change(Change::Flag(op, f, on));
+            return Ok(());
+        }
+        if !on { return fail(ARG, "one operator has to be current"); }
+        match parent {
+            Some(c) => if op == self.local { fail(ARG, "`/local` is never current") } else {
+                self.change(Change::Current(c, Some(op)));
+                Ok(())
+            },
+            None => fail(ARG, "`/` is never current"),
+        }
+    }
+    pub fn set_place(&mut self, op: Op, x: f64, y: f64) -> Result<(), Fail> {
+        if !self.has(op) { return no_op(); }
+        if !x.is_finite() || !y.is_finite() { return fail(ARG, "not a place"); }
+        if self.place(op) != (x, y) { self.change(Change::Place(op, (x, y))); }
+        Ok(())
+    }
+    pub fn set_size(&mut self, op: Op, w: f64, h: f64) -> Result<(), Fail> {
+        if !self.has(op) { return no_op(); }
+        if !w.is_finite() || !h.is_finite() { return fail(ARG, "not a size"); }
+        if self.size(op) != (w, h) { self.change(Change::Size(op, (w, h))); }
+        Ok(())
+    }
+    pub fn set_comment(&mut self, op: Op, s: &str) -> Result<(), Fail> {
+        if !self.has(op) { return no_op(); }
+        if self.comment(op) != s { self.change(Change::Comment(op, String::from(s))); }
+        Ok(())
+    }
+    pub fn set_tags(&mut self, op: Op, t: Vec<String>) -> Result<(), Fail> {
+        if !self.has(op) { return no_op(); }
+        if self.tags(op) != t { self.change(Change::Tags(op, t)); }
+        Ok(())
+    }
     // host in the same network, else refused
-    pub fn set_dock(&mut self, _op: Op, _host: Option<Op>) -> Result<(), Fail> { todo() }
+    pub fn set_dock(&mut self, op: Op, host: Option<Op>) -> Result<(), Fail> {
+        if !self.has(op) { return no_op(); }
+        if let Some(h) = host {
+            if h == op || self.parent(h).is_none() || self.parent(h) != self.parent(op) {
+                return fail(ARG, "no other operator of this network");
+            }
+        }
+        if self.dock(op) != host { self.change(Change::Dock(op, host)); }
+        Ok(())
+    }
 
-    pub fn mark(&self) -> Mark { Mark(0) }
+    pub fn mark(&self) -> Mark { Mark(self.notes.len()) }
     // takes back all since the mark
-    pub fn back(&mut self, _m: Mark) {}
-    // all since the mark as one step
-    pub fn take(&mut self, _m: Mark) -> Step { Step { size: 0 } }
+    pub fn back(&mut self, m: Mark) {
+        while self.notes.len() > m.0 {
+            match self.notes.pop() {
+                // a step taken or taken back in between has left a gap: marks don't reach over it
+                Some(n) => if n.after == self.state { self.put(n.back); self.state = n.before; } else { return; },
+                None => return,
+            }
+        }
+    }
+    // all since the mark as one step. A mark made before another `take` or `revert` is of no use after it
+    pub fn take(&mut self, m: Mark) -> Step {
+        let mut v = Vec::new();
+        while self.notes.len() > m.0 {
+            match self.notes.pop() { Some(n) => v.push(n), None => break }
+        }
+        v.reverse();
+        Step { notes: v }
+    }
     // gives the step that does it again; STALE unless it is the newest step not taken back
-    pub fn revert(&mut self, _s: Step) -> Result<Step, Fail> { todo() }
+    pub fn revert(&mut self, s: Step) -> Result<Step, Fail> {
+        let mut at = self.state;
+        for n in s.notes.iter().rev() {
+            if n.after != at { return fail(STALE, "not the newest step"); }
+            at = n.before;
+        }
+        let mut notes = s.notes;
+        let mut again = Vec::new();
+        while let Some(n) = notes.pop() {
+            let c = self.put(n.back);
+            self.state = n.before;
+            again.push(Note { before: n.after, after: n.before, back: c });
+        }
+        Ok(Step { notes: again })
+    }
 }

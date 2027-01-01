@@ -1,0 +1,402 @@
+// N R1-R4 R7 R17, E1 and op.md piece types, through World and Types. T.. = lines of docs/specs/cases/core/network.jsonl,
+// without their `copy` and `collapse` parts; the runner runs them whole later
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use graph::*;
+
+const TEXTS: &[ParDef] = &[
+    ParDef { name: "label", kind: Kind::Str, default: Def::S(""), ..ParDef::NONE },
+    ParDef { name: "connectorder", ..ParDef::NONE },
+];
+const CHOP_IN: &[InDef] = &[InDef { family: Family::Chop, need: false, label: "" }];
+
+static BASE: OpDef = OpDef { name: "baseCOMP", ..OpDef::NONE };
+static GEO: OpDef = OpDef { name: "geometryCOMP", base: "geo", flags: &[Flag::Display, Flag::Current, Flag::Export], ..OpDef::NONE };
+static IN: OpDef = OpDef { name: "inCHOP", family: Family::Chop, ins: CHOP_IN, outs: &[Family::Chop], pars: TEXTS, ..OpDef::NONE };
+static CONST: OpDef = OpDef {
+    name: "testconstCHOP", family: Family::Chop, outs: &[Family::Chop],
+    pars: &[
+        ParDef { name: "value", default: Def::F(1.0), lo: Some(0.0), hi: Some(1.0), ..ParDef::NONE },
+        ParDef { name: "const", kind: Kind::Sequence, default: Def::I(1), ..ParDef::NONE },
+        ParDef { name: "name", kind: Kind::Str, default: Def::S("x"), seq: Some(1), ..ParDef::NONE },
+        ParDef { name: "mode", kind: Kind::Menu, default: Def::S("b"), menu: &[("a", "A"), ("b", "B")], ..ParDef::NONE },
+        ParDef { name: "on", kind: Kind::Toggle, default: Def::B(true), ..ParDef::NONE },
+        ParDef { name: "n", kind: Kind::Int, default: Def::I(2), ..ParDef::NONE },
+        ParDef { name: "go", kind: Kind::Pulse, ..ParDef::NONE },
+    ],
+    shared: TEXTS,
+    ..OpDef::NONE
+};
+static FAILS: OpDef = OpDef { name: "testfailCHOP", family: Family::Chop, ins: CHOP_IN, outs: &[Family::Chop], ..OpDef::NONE };
+
+// refused by Types::add
+static NO_FAMILY: OpDef = OpDef { name: "blur", family: Family::Top, ..OpDef::NONE };
+static WRONG_FAMILY: OpDef = OpDef { name: "blurCHOP", family: Family::Top, ..OpDef::NONE };
+static NO_STEM: OpDef = OpDef { name: "TOP", family: Family::Top, ..OpDef::NONE };
+static BROKEN: OpDef = OpDef { name: "my blurTOP", family: Family::Top, ..OpDef::NONE };
+static DIGITS: OpDef = OpDef { name: "blurTOP", family: Family::Top, base: "7", ..OpDef::NONE };
+static NAMELESS: OpDef = OpDef { name: "aCOMP", pars: &[ParDef { label: "A", ..ParDef::NONE }], ..OpDef::NONE };
+static TWICE: OpDef = OpDef { name: "aCOMP", pars: &[ParDef { name: "a", ..ParDef::NONE }, ParDef { name: "a", ..ParDef::NONE }], ..OpDef::NONE };
+static TWICE_SHARED: OpDef = OpDef { name: "aCOMP", pars: &[ParDef { name: "label", ..ParDef::NONE }], shared: TEXTS, ..OpDef::NONE };
+static TWICE_SEQ: OpDef = OpDef {
+    name: "aCOMP",
+    pars: &[
+        ParDef { name: "s", kind: Kind::Sequence, default: Def::I(1), ..ParDef::NONE },
+        ParDef { name: "v", seq: Some(0), ..ParDef::NONE },
+        ParDef { name: "s0v", ..ParDef::NONE },
+    ],
+    ..OpDef::NONE
+};
+static LOW: OpDef = OpDef { name: "aCOMP", pars: &[ParDef { name: "a", lo: Some(0.5), ..ParDef::NONE }], ..OpDef::NONE };
+static HIGH: OpDef = OpDef { name: "aCOMP", pars: &[ParDef { name: "a", kind: Kind::Int, default: Def::I(3), hi: Some(2.0), ..ParDef::NONE }], ..OpDef::NONE };
+static NO_SEQ: OpDef = OpDef { name: "aCOMP", pars: &[ParDef { name: "a", ..ParDef::NONE }, ParDef { name: "b", seq: Some(0), ..ParDef::NONE }], ..OpDef::NONE };
+static SEQ_AWAY: OpDef = OpDef { name: "aCOMP", pars: &[ParDef { name: "b", seq: Some(9), ..ParDef::NONE }], ..OpDef::NONE };
+
+fn table() -> Types {
+    let mut t = Types::new();
+    let defs: [&'static OpDef; 5] = [&CONST, &BASE, &IN, &GEO, &FAILS];
+    for d in defs.iter() { if t.add(*d).is_err() { println!("add {}", d.name); } }
+    t
+}
+
+fn types() -> bool {
+    let mut t = table();
+    let bad: [&'static OpDef; 14] = [&BASE, &NO_FAMILY, &WRONG_FAMILY, &NO_STEM, &BROKEN, &DIGITS, &NAMELESS, &TWICE, &TWICE_SHARED,
+        &TWICE_SEQ, &LOW, &HIGH, &NO_SEQ, &SEQ_AWAY];
+    let mut i = 0;
+    for d in bad.iter() {
+        if t.add(*d).is_ok() { println!("accepted {}: {}", i, d.name); return false; }
+        i += 1;
+    }
+    let want = ["baseCOMP", "geometryCOMP", "inCHOP", "testconstCHOP", "testfailCHOP"];
+    let got = t.names();
+    if got.len() != want.len() { return false; }
+    let mut k = 0;
+    while k < want.len() {
+        if got[k] != want[k] { return false; }
+        match t.find(want[k]) { Some(d) => if d.name != want[k] { return false; }, None => return false }
+        k += 1;
+    }
+    t.find("aCOMP").is_none() && t.find("").is_none()
+}
+
+// names in a network, joined by blanks
+fn list(w: &World, c: Op) -> String {
+    let mut s = String::new();
+    for o in w.children(c).iter() {
+        if s != "" { s.push(' '); }
+        s.push_str(w.name(*o));
+    }
+    s
+}
+
+fn is(got: &str, want: &str) -> bool {
+    if got != want { println!("got {} want {}", got, want); }
+    got == want
+}
+
+fn konst(w: &mut World, c: Op, name: &str) -> Op {
+    match w.create(c, "testconstCHOP", Some(name)) { Ok(o) => o, Err(f) => { println!("{}: {}", name, f.msg); w.local() } }
+}
+
+fn comp(w: &mut World, c: Op, name: &str) -> Op {
+    match w.create(c, "baseCOMP", Some(name)) { Ok(o) => o, Err(f) => { println!("{}: {}", name, f.msg); w.local() } }
+}
+
+fn names() -> bool {
+    // T1
+    let mut w = World::new(table());
+    let r = w.root();
+    for n in ["a", "a", "a", "b7", "b7", "A", "1a", "_x"].iter() { konst(&mut w, r, n); }
+    for n in ["my node-1", "7", "a.b", "  ", "a/b", "ä"].iter() {
+        if w.create(r, "testconstCHOP", Some(*n)).is_ok() { println!("accepted {}", n); return false; }
+    }
+    if !is(&list(&w, r), "a a1 a2 b7 b8 A 1a _x") { return false; }
+    // T2
+    let mut w = World::new(table());
+    let r = w.root();
+    let first = w.create(r, "testconstCHOP", None);
+    if w.create(r, "testconstCHOP", None).is_err() || w.create(r, "baseCOMP", None).is_err() { return false; }
+    match first { Ok(o) => if w.remove(o).is_err() { return false; }, Err(_) => return false }
+    if w.create(r, "testconstCHOP", Some("")).is_err() || !is(&list(&w, r), "testconst2 base1 testconst1") { return false; }
+    match w.create(r, "geometryCOMP", None) { Ok(o) => if !is(w.name(o), "geo1") || !w.flag(o, Flag::Display) { return false; }, Err(_) => return false }
+    // T35
+    let mut w = World::new(table());
+    let r = w.root();
+    let a = konst(&mut w, r, "a");
+    let b = konst(&mut w, r, "b");
+    if w.set_name(b, "a").is_ok() { return false; }
+    let m = w.mark();
+    if w.set_name(a, "a").is_err() || !w.take(m).is_empty() { return false; }
+    let c = comp(&mut w, r, "c");
+    konst(&mut w, c, "a");
+    if w.set_parent(a, c).is_err() || !is(&list(&w, r), "b c") || !is(&list(&w, c), "a1 a") || !is(&w.path(a), "/c/a1") { return false; }
+    for n in ["w05", "w05", "w05", "m3x", "m3x", "q7", "q7", "q10", "q7", "q7"].iter() { konst(&mut w, r, n); }
+    if !is(&list(&w, r), "b c w05 w6 w7 m3x m3x1 q7 q8 q10 q9 q11") { return false; }
+    let big = konst(&mut w, r, "z9999999999999999");
+    let next = konst(&mut w, r, "z9999999999999999");
+    if !is(w.name(big), "z9999999999999999") || !is(w.name(next), "z91000000000000000") { return false; }
+    // T47
+    let mut w = World::new(table());
+    let r = w.root();
+    let f = konst(&mut w, r, "fresh");
+    for n in ["7", "a b", "", "a/b", "ä"].iter() { if w.set_name(f, n).is_ok() { println!("renamed {}", n); return false; } }
+    if w.set_name(f, "1a").is_err() || !is(&list(&w, r), "1a") || w.child(r, "fresh").is_some() || w.child(r, "1a") != Some(f) { return false; }
+    // T56-T69
+    for (a, want) in [("1a", "1a"), ("7", "7a"), ("a-b", "a_b"), ("a b", "a_b"), ("a.b", "a_b"), ("_x", "_x"), ("ä", "_"), ("A", "A"),
+        ("a/b", "a_b"), ("a:b", "a_b"), ("a*", "a_"), ("[a]", "_a_"), ("", "a"), ("  ", "__")].iter() {
+        if !is(&legalname(a), want) { return false; }
+    }
+    true
+}
+
+fn root_and_local() -> bool {
+    let mut w = World::new(table());
+    let (r, l) = (w.root(), w.local());
+    // T3, T54 end
+    for o in [r, l].iter() {
+        if w.remove(*o).is_ok() || w.set_name(*o, "x").is_ok() || w.set_flag(*o, Flag::Current, true).is_ok() { return false; }
+    }
+    let c = comp(&mut w, r, "c");
+    if w.set_parent(r, c).is_ok() || w.set_parent(l, c).is_ok() || w.set_links(r, Vec::new()).is_ok() { return false; }
+    if !is(&list(&w, r), "c") || w.child(r, "local") != Some(l) || w.current(r) != Some(c) || !is(&w.path(l), "/local") || !is(&w.path(r), "/") { return false; }
+    if w.parent(r).is_some() || w.parent(l) != Some(r) || w.def(r).is_some() || w.family(r) != Some(Family::Comp) { return false; }
+    let other = konst(&mut w, r, "local");
+    let inside = konst(&mut w, l, "x");
+    is(w.name(other), "local1") && is(&w.path(inside), "/local/x") && w.current(l) == Some(inside)
+}
+
+fn fields() -> bool {
+    let mut w = World::new(table());
+    let r = w.root();
+    // T26, T42
+    let a = konst(&mut w, r, "a");
+    let b = konst(&mut w, r, "b");
+    let d = konst(&mut w, r, "d");
+    let birth = w.birth(b);
+    let m = w.mark();
+    if w.set_par(b, "value", Val::F(0.25)).is_err() || w.remove(a).is_err() || w.remove(b).is_err() { return false; }
+    let s = w.take(m);
+    let e = konst(&mut w, r, "e");
+    if e == a || e == b || e == d || a == b || a == d || b == d || w.has(a) || !is(&list(&w, r), "d e") { return false; }
+    if w.birth(a) != 0 || w.name(a) != "" || w.set_comment(a, "x").is_ok() { return false; }
+    match w.revert(s) { Ok(_) => return false, Err(f) => if f.code != base::STALE { return false; } }
+    // R1
+    let c = comp(&mut w, r, "c");
+    if w.place(a) != (0.0, 0.0) || w.size(d) != (130.0, 90.0) || w.size(c) != (160.0, 130.0) { return false; }
+    let tags = vec![String::from("x"), String::from("y")];
+    if w.set_place(d, 3.0, -4.5).is_err() || w.set_size(d, 10.0, 20.0).is_err() || w.set_comment(d, "hi").is_err() || w.set_tags(d, tags).is_err()
+        || w.set_place(d, f64::NAN, 0.0).is_ok() { return false; }
+    if w.place(d) != (3.0, -4.5) || w.size(d) != (10.0, 20.0) || w.comment(d) != "hi" || w.tags(d).len() != 2 { return false; }
+    let m = w.mark();
+    if w.remove(d).is_err() { return false; }
+    let s = w.take(m);
+    let again = match w.revert(s) { Ok(s) => s, Err(_) => return false };
+    if w.birth(d) <= birth || !is(&list(&w, r), "d e c") || w.comment(d) != "hi" || w.current(r) != Some(d) { return false; }
+    if w.revert(again).is_err() || w.has(d) || w.current(r) != Some(c) { return false; }
+    // dock: T44, T54
+    let a = konst(&mut w, r, "a");
+    let b = konst(&mut w, c, "b");
+    if w.set_dock(a, Some(b)).is_ok() || w.set_dock(a, Some(a)).is_ok() || w.set_dock(a, Some(d)).is_ok() || w.set_dock(a, Some(r)).is_ok()
+        || w.set_dock(a, Some(c)).is_err() || w.set_name(c, "e2").is_err() || w.dock(a) != Some(c) || w.set_dock(a, None).is_err() || w.dock(a).is_some()
+        || w.set_dock(e, Some(a)).is_err() || w.set_parent(a, c).is_err() || w.dock(e).is_some() { return false; }
+    // into itself or below
+    let g = comp(&mut w, c, "g");
+    if w.set_parent(c, g).is_ok() || w.set_parent(c, c).is_ok() || w.set_parent(c, a).is_ok() || w.remove(c).is_ok() { return false; }
+    w.parent(g) == Some(c)
+}
+
+fn pars() -> bool {
+    let mut w = World::new(table());
+    let r = w.root();
+    let a = konst(&mut w, r, "a");
+    for (n, v) in [("value", Val::F(1.0)), ("const", Val::I(1)), ("const0name", Val::S(String::from("x"))), ("mode", Val::S(String::from("b"))),
+        ("on", Val::B(true)), ("n", Val::I(2)), ("label", Val::S(String::new())), ("connectorder", Val::F(0.0))].iter() {
+        if w.par(a, n) != Some(v.clone()) { println!("default {}", n); return false; }
+    }
+    let m = w.mark();
+    for (n, v) in [("nix", Val::F(1.0)), ("name", Val::S(String::new())), ("const00name", Val::S(String::new())), ("constname", Val::S(String::new())),
+        ("value", Val::S(String::from("1"))), ("mode", Val::S(String::from("c"))), ("n", Val::F(1.5)), ("on", Val::I(1)), ("go", Val::B(true)),
+        ("label", Val::F(1.0))].iter() {
+        if w.set_par(a, n, v.clone()).is_ok() { println!("accepted {}", n); return false; }
+    }
+    if w.set_par(a, "value", Val::I(1)).is_err() || !w.take(m).is_empty() || w.pars_set(a).len() != 0 { return false; }
+    if w.set_par(a, "value", Val::I(0)).is_err() || w.set_par(a, "const1name", Val::S(String::from("y"))).is_err() || w.set_par(a, "mode", Val::S(String::from("a"))).is_err()
+        || w.set_par(a, "n", Val::F(7.0)).is_err() { return false; }
+    w.par(a, "value") == Some(Val::F(0.0)) && w.par(a, "const1name") == Some(Val::S(String::from("y"))) && w.par(a, "n") == Some(Val::I(7)) && w.pars_set(a).len() == 4
+}
+
+fn flags() -> bool {
+    // T23
+    let mut w = World::new(table());
+    let r = w.root();
+    let a = konst(&mut w, r, "a");
+    for f in Flag::ALL.iter() {
+        let want = *f == Flag::Expose || *f == Flag::ShowDocked || *f == Flag::AllowCooking || *f == Flag::Current;
+        if w.flag(a, *f) != want { println!("flag {}", f.name()); return false; }
+    }
+    let v = w.flag_version(a, Flag::Bypass);
+    if w.set_flag(a, Flag::Bypass, true).is_err() || !w.flag(a, Flag::Bypass) || w.flag_version(a, Flag::Bypass) <= v { return false; }
+    let v = w.flag_version(a, Flag::Bypass);
+    if w.set_flag(a, Flag::Bypass, true).is_err() || w.flag_version(a, Flag::Bypass) != v { return false; }
+    if w.set_flag(a, Flag::AllowCooking, false).is_ok() || w.set_flag(a, Flag::AllowCooking, true).is_err() || w.set_flag(a, Flag::Pickable, true).is_ok() { return false; }
+    let c = comp(&mut w, r, "c");
+    if w.set_flag(c, Flag::AllowCooking, false).is_err() || w.flag(c, Flag::AllowCooking) || w.flag(c, Flag::Pickable) || w.set_flag(c, Flag::Export, true).is_ok() { return false; }
+    match w.create(r, "geometryCOMP", None) { Ok(g) => if w.flag(g, Flag::Current) || w.flag(g, Flag::Export) { return false; }, Err(_) => return false }
+    // T39
+    let mut w = World::new(table());
+    let r = w.root();
+    let a = konst(&mut w, r, "a");
+    let b = konst(&mut w, r, "b");
+    let v = w.flag_version(a, Flag::Current);
+    if w.current(r) != Some(a) || w.set_flag(b, Flag::Current, true).is_err() || w.current(r) != Some(b) || w.flag(a, Flag::Current) || w.flag_version(a, Flag::Current) <= v { return false; }
+    let a1 = konst(&mut w, r, "a");
+    if w.current(r) != Some(b) || w.remove(b).is_err() || w.current(r) != Some(a1) || w.set_flag(a1, Flag::Current, false).is_ok() || w.set_flag(a, Flag::Current, false).is_err() { return false; }
+    // T46 without the copy
+    let c = comp(&mut w, r, "c");
+    konst(&mut w, c, "a");
+    let cb = konst(&mut w, c, "b");
+    if w.set_flag(cb, Flag::Current, true).is_err() || w.current(c) != Some(cb) || w.current(r) != Some(a1) { return false; }
+    // T55
+    let mut w = World::new(table());
+    let r = w.root();
+    let a = konst(&mut w, r, "a");
+    let b = konst(&mut w, r, "b");
+    let d = konst(&mut w, r, "d");
+    let m = w.mark();
+    if w.set_parent(a, r).is_err() || !w.take(m).is_empty() || !is(&list(&w, r), "a b d") { return false; }
+    let c = comp(&mut w, r, "c");
+    if w.set_parent(b, c).is_err() || w.set_parent(d, c).is_err() || w.current(c) != Some(b) || w.current(r) != Some(a) { return false; }
+    w.set_parent(a, c).is_ok() && w.current(c) == Some(b) && w.current(r) == Some(c)
+}
+
+fn wires() -> bool {
+    let mut w = World::new(table());
+    let r = w.root();
+    let f = match w.create(r, "testfailCHOP", Some("f")) { Ok(o) => o, Err(_) => return false };
+    let a = konst(&mut w, r, "a");
+    let c = comp(&mut w, r, "c");
+    let i = match w.create(c, "inCHOP", None) { Ok(o) => o, Err(_) => return false };
+    let wire = |o: Op, s: Op| vec![Link::wire(Pin::Nr(o.id().raw() as usize), s, Pin::Nr(0))];
+    // R7, T27 end; the connectors of a type
+    match w.def(f) { Some(d) => if d.ins.len() != 1 || d.ins[0].family != Family::Chop || d.ins[0].need || d.many || d.outs.len() != 1 { return false; }, None => return false }
+    if w.set_links(a, wire(a, a)).is_ok() || w.set_links(f, wire(f, i)).is_ok() || w.set_links(f, wire(f, r)).is_ok() { return false; }
+    let twice = vec![Link::wire(Pin::Nr(0), a, Pin::Nr(0)), Link::lost(Pin::Nr(0), "x")];
+    if w.set_links(f, twice).is_ok() || w.set_links(c, vec![Link::wire(Pin::Of(a), a, Pin::Nr(0))]).is_ok() { return false; }
+    if w.set_links(f, vec![Link::wire(Pin::Nr(0), a, Pin::Nr(0)), Link::wire(Pin::Nr(2), a, Pin::Nr(0))]).is_err() { return false; }
+    let rd = w.readers(a);
+    if rd.len() != 2 || rd[0] != (f, Pin::Nr(0)) || rd[1] != (f, Pin::Nr(2)) { return false; }
+    if w.remove(a).is_ok() || w.remove(f).is_ok() || w.set_parent(a, c).is_ok() { return false; }
+    // the wire outside hangs on the In operator
+    if w.set_links(c, vec![Link::wire(Pin::Of(i), a, Pin::Nr(0))]).is_err() || w.remove(i).is_ok() || w.set_links(c, Vec::new()).is_err() || w.remove(i).is_err() { return false; }
+    if w.set_links(f, vec![Link::lost(Pin::Nr(0), "a")]).is_err() || w.readers(a).len() != 0 || w.remove(a).is_err() { return false; }
+    w.links(f).len() == 1 && w.links(f)[0].lost_name() == Some("a")
+}
+
+// E1
+fn unknown() -> bool {
+    let mut w = World::new(table());
+    let r = w.root();
+    if w.create(r, "nosuchCHOP", None).is_ok() { return false; }
+    let a = match w.create_any(r, "nosuchCHOP", None) { Ok(o) => o, Err(_) => return false };
+    let c = match w.create_any(r, "nosuchCOMP", Some("k")) { Ok(o) => o, Err(_) => return false };
+    if !is(w.name(a), "nosuch1") || w.def(a).is_some() || w.family(a) != Some(Family::Chop) || !is(w.type_name(a), "nosuchCHOP") { return false; }
+    if w.create(a, "testconstCHOP", None).is_ok() || w.create(c, "testconstCHOP", None).is_err() { return false; }
+    if w.set_par(a, "zz", Val::F(2.0)).is_err() || w.set_par(a, "b", Val::S(String::from("t"))).is_err() || w.par(a, "q").is_some() { return false; }
+    let p = w.pars_set(a);
+    p.len() == 2 && p[0].0 == "zz" && p[1].0 == "b"
+}
+
+fn show(w: &World, c: Op, s: &mut String) {
+    for o in w.children(c).iter() {
+        s.push_str(&format!("{} {} {} {:?} {:?} {} dock", o.id().raw(), w.path(*o), w.type_name(*o), w.place(*o), w.size(*o), w.comment(*o)));
+        if let Some(d) = w.dock(*o) { s.push_str(w.name(d)); }
+        for f in Flag::ALL.iter() { s.push(if w.flag(*o, *f) { '1' } else { '0' }); }
+        for (n, v) in w.pars_set(*o).iter() {
+            s.push_str(n);
+            match v { Val::F(x) => s.push_str(&format!("={:?}", x)), Val::S(t) => s.push_str(t), _ => s.push('?') }
+        }
+        for t in w.tags(*o).iter() { s.push_str(t); }
+        for l in w.links(*o).iter() {
+            match (l.at(), l.from()) { (Pin::Nr(i), Some((f, _))) => s.push_str(&format!(" {}<{}", i, f.id().raw())), _ => s.push_str(" ?") }
+        }
+        for (x, _) in w.readers(*o).iter() { s.push_str(&format!(" >{}", x.id().raw())); }
+        s.push('\n');
+        show(w, *o, s);
+    }
+}
+
+fn text(w: &World) -> String {
+    let mut s = String::new();
+    show(w, w.root(), &mut s);
+    s
+}
+
+// random calls in steps of up to 3, all undone, all done again, each state as it was; `back` too
+fn undo() -> bool {
+    let mut w = World::new(table());
+    let mut ops = vec![w.root()];
+    let mut x: u32 = 2463534242;
+    let mut steps: Vec<Step> = Vec::new();
+    let mut states: Vec<String> = vec![text(&w)];
+    let mut n = 0;
+    while n < 1500 {
+        let m = w.mark();
+        let mut k = 0;
+        while k < 1 + n % 3 {
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            let a = ops[(x >> 8) as usize % ops.len()];
+            let b = ops[(x >> 20) as usize % ops.len()];
+            let y = (x >> 4) % 7;
+            let _ = match x % 13 {
+                0 | 1 => match w.create(a, "testconstCHOP", None) { Ok(o) => { ops.push(o); Ok(()) }, Err(f) => Err(f) },
+                2 => match w.create(a, "baseCOMP", Some("c")) { Ok(o) => { ops.push(o); Ok(()) }, Err(f) => Err(f) },
+                3 => w.remove(a),
+                4 => w.set_parent(a, b),
+                5 => w.set_name(a, &format!("n{}", y)),
+                6 => w.set_links(a, vec![Link::wire(Pin::Nr(y as usize), b, Pin::Nr(0))]),
+                7 => w.set_links(a, Vec::new()),
+                8 => w.set_par(a, if y > 3 { "value" } else { "label" }, if y > 3 { Val::F(y as f64) } else { Val::S(format!("{}", y)) }),
+                9 => w.set_flag(a, if y > 2 { Flag::Current } else { Flag::Bypass }, y != 2),
+                10 => w.set_place(a, y as f64, 1.0),
+                11 => w.set_dock(a, if y > 1 { Some(b) } else { None }),
+                _ => if y > 3 { w.set_comment(a, "z") } else { w.set_tags(a, vec![format!("t{}", y)]) },
+            };
+            k += 1;
+        }
+        if n % 5 == 4 {
+            w.back(m);
+            if text(&w) != states[states.len() - 1] { println!("back {}", n); return false; }
+        } else {
+            let s = w.take(m);
+            let t = text(&w);
+            if s.is_empty() && t != states[states.len() - 1] { println!("not noted {}", n); return false; }
+            steps.push(s);
+            states.push(t);
+        }
+        n += 1;
+    }
+    println!("{} steps, {} operators left", steps.len(), text(&w).len() / 60);
+    let mut redo: Vec<Step> = Vec::new();
+    let mut i = steps.len();
+    while let Some(s) = steps.pop() {
+        i -= 1;
+        match w.revert(s) { Ok(r) => redo.push(r), Err(f) => { println!("undo {}: {}", i, f.msg); return false; } }
+        if text(&w) != states[i] { println!("undo {}", i); return false; }
+    }
+    if text(&w) != "" { return false; }
+    while let Some(s) = redo.pop() {
+        i += 1;
+        if w.revert(s).is_err() || text(&w) != states[i] { println!("redo {}", i); return false; }
+    }
+    true
+}
+
+fn main() -> u8 {
+    let mut bad = 0;
+    for (name, ok) in [("types", types()), ("names", names()), ("root", root_and_local()), ("fields", fields()), ("pars", pars()),
+        ("flags", flags()), ("wires", wires()), ("unknown", unknown()), ("undo", undo())].iter() {
+        if !*ok { println!("world: {} failed", name); bad = 1; }
+    }
+    bad
+}
