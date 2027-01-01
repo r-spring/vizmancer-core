@@ -1,0 +1,84 @@
+// V R2 R3, N R3: channel and operator names.
+#![dialect(Rust)]
+use std::collections::{HashMap, HashSet};
+
+fn word(c: char) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || digit(c) || c == '_'
+}
+
+fn digit(c: char) -> bool {
+    c >= '0' && c <= '9'
+}
+
+// V R2: empty = no channel
+pub fn channelname(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        out.push(if word(c) || c == '-' || c == ':' || c == '/' { c } else { '_' });
+    }
+    out
+}
+
+// N R3
+pub fn legalname(s: &str) -> String {
+    let mut out = String::new();
+    let mut digits = true;
+    for c in s.chars() {
+        let d = if word(c) { c } else { '_' };
+        if !digit(d) { digits = false; }
+        out.push(d);
+    }
+    if digits { out.push('a'); }
+    out
+}
+
+// (name without the digits at its end, their value); only the last 15 digits count
+pub fn name_split(name: &str) -> (String, u64) {
+    let mut c: Vec<char> = Vec::new();
+    for x in name.chars() { c.push(x); }
+    let n = c.len();
+    let mut start = n;
+    while start > 0 && n.saturating_sub(start) < 15 && start <= n && digit(c[start - 1]) {
+        start = start - 1;
+    }
+    let mut base = String::new();
+    let mut m: u64 = 0;
+    let mut i: usize = 0;
+    while i < n {
+        if i < start {
+            base.push(c[i]);
+        } else {
+            m = m.saturating_mul(10).saturating_add((c[i] as u32).wrapping_sub('0' as u32) as u64);
+        }
+        i = i.saturating_add(1);
+    }
+    (base, m)
+}
+
+// V R3: a name already used gets base + (largest number of that base so far + 1)
+pub fn unique(names: &Vec<String>) -> Vec<String> {
+    let mut used: HashSet<String> = HashSet::new();
+    let mut top: HashMap<String, u64> = HashMap::new();
+    let mut out: Vec<String> = Vec::new();
+    for name in names.iter() {
+        let mut new = name.clone();
+        let (base, m) = name_split(name);
+        if used.contains(&new) {
+            let mut k = match top.get(&base) { Some(t) => *t, None => 0 };
+            // first try is free unless the number grew past 15 digits
+            let mut tries: usize = 0;
+            while used.contains(&new) && tries <= out.len() {
+                k = k.saturating_add(1);
+                new = base.clone();
+                new.push_str(&format!("{}", k));
+                tries = tries.saturating_add(1);
+            }
+        }
+        let (nb, nm) = name_split(&new);
+        let old = match top.get(&nb) { Some(t) => *t, None => 0 };
+        top.insert(nb, if nm > old { nm } else { old });
+        used.insert(new.clone());
+        out.push(new);
+    }
+    out
+}

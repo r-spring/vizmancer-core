@@ -1,0 +1,39 @@
+// V R14 R15: random numbers as a function of (seed, stream, i).
+#![dialect(Rust)]
+
+const G: u64 = 0x9E3779B97F4A7C15;
+
+fn f(mut z: u64) -> u64 {
+    z ^= z >> 30;
+    z = z.wrapping_mul(0xBF58476D1CE4E5B9);
+    z ^= z >> 27;
+    z = z.wrapping_mul(0x94D049BB133111EB);
+    z ^= z >> 31;
+    z
+}
+
+pub fn hash(seed: f64, stream: i64, i: i64) -> u64 {
+    let b: u64 = if seed.is_nan() {
+        0x7FF8000000000000
+    } else if seed == 0.0 {
+        0
+    } else {
+        seed.to_bits()
+    };
+    let h = f(b.wrapping_add(G));
+    let h = f(h ^ (stream as u64).wrapping_add(1).wrapping_mul(G));
+    f(h ^ (i as u64).wrapping_add(1).wrapping_mul(G))
+}
+
+// 0 <= result < 1
+pub fn rand(seed: f64, stream: i64, i: i64) -> f64 {
+    ((hash(seed, stream, i) >> 11) as f64) * (1.0 / 9007199254740992.0)
+}
+
+// mean 0, deviation 1
+pub fn randn(seed: f64, stream: i64, i: i64) -> f64 {
+    let k = i.wrapping_mul(2);
+    let a = 1.0 - rand(seed, stream, k);
+    let b = rand(seed, stream, k.wrapping_add(1));
+    (-2.0 * a.ln()).sqrt() * (2.0 * std::f64::consts::PI * b).cos()
+}

@@ -1,0 +1,57 @@
+// V R2 R3 R11-R15 R17, N R3: samples of the spec cases; the runner runs all of them later
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+fn eq(a: &str, b: &str) -> bool {
+    if a != b { println!("got {} want {}", a, b); }
+    a == b
+}
+
+fn list(a: &[&str], want: &[&str]) -> bool {
+    let mut v: Vec<String> = Vec::new();
+    for s in a.iter() { v.push(String::from(*s)); }
+    let got = graph::unique(&v);
+    if got.len() != want.len() { return false; }
+    let mut i = 0;
+    while i < want.len() {
+        if !eq(&got[i], want[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn main() -> u8 {
+    let s = [(0.1, "0.1"), (1.0, "1.0"), (-0.0, "-0.0"), (0.0, "0.0"), (-2.5, "-2.5"), (1000000000000000.0, "1000000000000000.0"),
+        (1e16, "1e+16"), (2.5e17, "2.5e+17"), (0.0001, "0.0001"), (1e-05, "1e-05"), (0.30000000000000004, "0.30000000000000004"),
+        (123456.789, "123456.789"), (1.5e300, "1.5e+300"), (5e-324, "5e-324"), (f64::NEG_INFINITY, "-inf"), (f64::NAN, "nan")];
+    for (x, w) in s.iter() { if !eq(&graph::str_text(*x), w) { return 1; } }
+    let t = [(0.1, "0.1"), (1.0, "1"), (-0.0, "0"), (0.3333333333333333, "0.33333334"), (1e-05, "0.00001"),
+        (1000000000000000.0, "1e15"), (1e16, "1e16"), (123456.789, "123456.79"), (16777217.0, "16777216"), (1e300, "inf"),
+        (1e-50, "0"), (-2.5, "-2.5"), (100000.0, "100000"), (0.0001, "0.0001")];
+    for (x, w) in t.iter() { if !eq(&graph::sampletext(*x), w) { return 2; } }
+    if graph::num(" 2.5 ") != Some(2.5) || graph::num("5.") != Some(5.0) || graph::num(".5") != Some(0.5)
+        || graph::num("-1.5E-2") != Some(-0.015) || graph::num("\t3\n") != Some(3.0) || graph::num("1e999") != Some(f64::INFINITY) { return 3; }
+    for w in ["", "1_000", "1,5", "0x10", "1e", ".", "--1", "1 2"].iter() { if graph::num(w).is_some() { println!("accepted {}", w); return 4; } }
+    for w in ["1", "ON", "Yes", "true", "0.2", "2", "maybe", "b", "inf", " on "].iter() { if !graph::on(w) { return 5; } }
+    for w in ["off", "", "no", "-3", "nan", "False", " "].iter() { if graph::on(w) { return 6; } }
+    if !list(&["a", "a", "a"], &["a", "a1", "a2"]) || !list(&["a1", "a", "a"], &["a1", "a", "a2"]) || !list(&["a", "a", "a1"], &["a", "a1", "a2"])
+        || !list(&["a2", "a2", "a2"], &["a2", "a3", "a4"]) || !list(&["a", "a1", "a2", "a10", "a1"], &["a", "a1", "a2", "a10", "a11"])
+        || !list(&["a1", "a", "a1", "a2", "a10"], &["a1", "a", "a2", "a3", "a10"])
+        || !list(&["b1", "a", "a1", "a2", "a10", "b1", "c"], &["b1", "a", "a1", "a2", "a10", "b2", "c"])
+        || !list(&["a007", "a007"], &["a007", "a8"]) || !list(&["tx", "ty", "ty", "tx", "tz"], &["tx", "ty", "ty1", "tx1", "tz"]) { return 7; }
+    for (a, w) in [("a*", "a_"), ("tx[0]", "tx_0_"), ("a:b/c", "a:b/c"), ("a.b", "a_b"), ("a-b", "a-b"), ("ä", "_"), ("1", "1")].iter() {
+        if !eq(&graph::channelname(a), w) { return 8; }
+    }
+    for (a, w) in [("1a", "1a"), ("7", "7a"), ("a-b", "a_b"), ("a b", "a_b"), ("[a]", "_a_"), ("", "a"), ("  ", "__"), ("ä", "_")].iter() {
+        if !eq(&graph::legalname(a), w) { return 9; }
+    }
+    let h: [(f64, i64, i64, u64); 10] = [(0.0, 0, 0, 0xfbe988335f36c931), (0.0, 0, 1, 0x2d17e7f11bf9caf5), (0.0, 1, 0, 0x38ba90420059bfd9),
+        (1.0, 0, 0, 0x70a31cccf5ad2fc1), (-1.5, 3, -1, 0x467a21e1c44c49df), (0.1, 2, 1000000, 0x9e0f9c52cdcaaec8), (-0.0, 0, 0, 0xfbe988335f36c931),
+        (f64::NAN, 0, 0, 0xd890453245d73318), (f64::INFINITY, 0, 0, 0x12df92e286138379), (f64::NEG_INFINITY, 0, 0, 0x624fb86371a583c1)];
+    for (a, b, c, w) in h.iter() { if graph::hash(*a, *b, *c) != *w { return 10; } }
+    if graph::rand(0.0, 0, 0) != 0.9840321660442114 || graph::rand(1.0, 0, 5) != 0.3387737036126024 || graph::rand(7.0, 2, -3) != 0.002125192986289326 { return 11; }
+    for (a, b, c, w) in [(0.0, 0i64, 0i64, 1.2874229455768662), (1.0, 0, 5, 0.2952897779257354), (7.0, 2, -3, -1.5300290767213904)].iter() {
+        if (graph::randn(*a, *b, *c) - *w).abs() > 1e-12 { return 12; }
+    }
+    0
+}
