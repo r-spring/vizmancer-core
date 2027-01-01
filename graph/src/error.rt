@@ -1,0 +1,11 @@
+// K R10 R11: errors while cooking. The cook itself does it: a Fail (ask.rt `finish`) empties the outputs and keeps the
+// text, readers go on with the empty data, each cook begins without error and warnings; `input <n> missing` comes from
+// Cx. Here: what others ask about it.
+#![dialect(Rust)]
+use super::{Cooks, Op, World};
+
+impl Cooks {
+    // K R19 `?error`, `?warning`; the texts: error() warnings()
+    pub fn has_error(&self, w: &World, op: Op) -> bool { self.error(w, op).is_some() }
+    pub fn has_warning(&self, w: &World, op: Op) -> bool { self.warnings(w, op).len() > 0 }
+}

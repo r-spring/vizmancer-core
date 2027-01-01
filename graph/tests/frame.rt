@@ -1,0 +1,232 @@
+// K R2 R3 R19. T.. = lines of docs/specs/cases/core/cook.jsonl
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use graph::*;
+mod kit { pub mod ops; }
+use base::Rate;
+use kit::ops::Rig;
+
+const OUT: &[Family] = &[Family::Chop];
+static ALWAYS: OpDef = OpDef {
+    name: "alwaysCHOP", family: Family::Chop, outs: OUT, cook: nothing, root: Root::Always, ..OpDef::NONE
+};
+static WHILE: OpDef = OpDef {
+    name: "whileCHOP", family: Family::Chop, outs: OUT, cook: nothing, root: Root::While(0),
+    pars: &[ParDef { name: "on", kind: Kind::Toggle, default: Def::B(false), ..ParDef::NONE }], ..OpDef::NONE
+};
+fn nothing(_cx: &mut Cx) -> Result<(), Stop> { Ok(()) }
+
+fn t1() -> bool {
+    let mut r = Rig::new(&[]);
+    let a = r.make("testconstCHOP", "a");
+    let s = r.make("testsumCHOP", "s");
+    r.wire(a, s, 0);
+    r.num(a, 2.0);
+    r.run(3);
+    let none = r.cooks(a) == 0 && r.cooks(s) == 0 && r.value(s).is_none();
+    r.ok("T1 nobody asks", none);
+    r.ask(s);
+    r.is("T1", s, 2.0, 1);
+    r.ask(s);
+    r.run(2);
+    r.ask(s);
+    r.is("T1", a, 2.0, 1);
+    r.is("T1", s, 2.0, 1);
+    !r.bad
+}
+
+fn t2_t3_t27() -> bool {
+    let mut r = Rig::new(&[]);
+    let a = r.make("testconstCHOP", "a");
+    let b = r.make("testconstCHOP", "b");
+    let s = r.make("testsumCHOP", "s");
+    r.wire(a, s, 0);
+    r.wire(b, s, 1);
+    r.num(a, 1.0);
+    r.num(b, 10.0);
+    r.watch(s);
+    r.run(5);
+    r.is("T2", s, 11.0, 1);
+    r.num(a, 4.0);
+    r.run(1);
+    r.is("T2", s, 14.0, 2);
+    r.is("T2", a, 4.0, 2);
+    r.is("T2", b, 10.0, 1);
+    // T3: the same value again
+    r.num(a, 4.0);
+    r.run(1);
+    r.is("T3", s, 14.0, 2);
+    // T27
+    r.wire(a, s, 1);
+    r.run(1);
+    r.is("T27", s, 8.0, 3);
+    !r.bad
+}
+
+// T4 T20
+fn t4() -> bool {
+    let mut r = Rig::new(&[]);
+    let f = r.make("testframeCHOP", "f");
+    let s = r.make("testsumCHOP", "s");
+    let a = r.make("testconstCHOP", "a");
+    let t = r.make("testsumCHOP", "t");
+    r.wire(f, s, 0);
+    r.wire(a, t, 0);
+    r.watch(s);
+    r.watch(t);
+    let zero = r.f.frame() == 0;
+    r.ok("T20", zero);
+    r.run(4);
+    r.is("T4", s, 4.0, 4);
+    r.is("T4", f, 4.0, 4);
+    r.is("T4", t, 0.0, 1);
+    r.unwatch(s);
+    r.run(3);
+    r.is("T4 unwatched", s, 4.0, 4);
+    r.is("T4 unwatched", f, 4.0, 4);
+    let n = r.f.frame() == 7;
+    r.ok("T20 frames", n);
+    r.stand();
+    r.run(2);
+    let n = r.f.frame() == 7;
+    r.ok("standing", n);
+    !r.bad
+}
+
+// T5 T6
+fn t5_t6() -> bool {
+    let mut r = Rig::new(&[]);
+    let a = r.make("testconstCHOP", "a");
+    let b = r.make("testframeCHOP", "b");
+    let p = r.make("testpickCHOP", "p");
+    r.wire(a, p, 0);
+    r.wire(b, p, 1);
+    r.num(a, 7.0);
+    r.watch(p);
+    r.run(3);
+    r.is("T5", p, 7.0, 1);
+    let none = r.cooks(b) == 0;
+    r.ok("T5 b", none);
+    r.par(p, "index", Val::I(1));
+    r.run(2);
+    r.is("T5", p, 5.0, 3);
+    r.is("T5", b, 5.0, 2);
+    r.par(p, "index", Val::I(0));
+    r.run(2);
+    r.is("T5", p, 7.0, 4);
+    r.is("T5", a, 7.0, 1);
+
+    let mut r2 = Rig::new(&[]);
+    let f = r2.make("testframeCHOP", "f");
+    let s = r2.make("testsumCHOP", "s");
+    let t = r2.make("testsumCHOP", "t");
+    r2.wire(f, s, 0);
+    r2.wire(f, s, 1);
+    r2.wire(s, t, 0);
+    r2.wire(f, t, 1);
+    r2.watch(t);
+    r2.watch(s);
+    r2.run(2);
+    r2.is("T6", t, 6.0, 2);
+    r2.is("T6", s, 4.0, 2);
+    r2.is("T6", f, 2.0, 2);
+    !r.bad && !r2.bad
+}
+
+// T18 T19
+fn t18_t19() -> bool {
+    let mut r = Rig::new(&[]);
+    let c = r.make("baseCOMP", "c");
+    let a = r.make("testconstCHOP", "a");
+    let s = r.make("testsumCHOP", "s");
+    let i = r.make_in(c, "inCHOP", "i");
+    let o = r.make_in(c, "outCHOP", "o");
+    r.wire(i, o, 0);
+    r.link(c, Link::wire(Pin::Of(i), a, Pin::Nr(0)));
+    r.wire(c, s, 0);
+    r.num(a, 8.0);
+    r.watch(s);
+    r.run(3);
+    r.is("T18", s, 8.0, 1);
+    r.is("T18", a, 8.0, 1);
+
+    let mut r2 = Rig::new(&[]);
+    let a = r2.make("testconstCHOP", "a");
+    let b = r2.make("testconstCHOP", "b");
+    let s = r2.make("testsumCHOP", "s");
+    r2.wire(a, s, 0);
+    r2.wire(b, s, 1);
+    r2.num(a, 1.0);
+    r2.num(b, 2.0);
+    r2.watch(s);
+    r2.run(1);
+    let m = r2.w.mark();
+    let gone = delete_ops(&mut r2.w, &vec![a]).is_ok();
+    r2.ok("T19 delete", gone);
+    let step = r2.w.take(m);
+    r2.run(2);
+    r2.is("T19", s, 2.0, 2);
+    let back = r2.w.revert(step).is_ok();
+    r2.ok("T19 undo", back);
+    r2.run(1);
+    r2.is("T19 back", s, 3.0, 3);
+    !r.bad && !r2.bad
+}
+
+// R2: by path part by part; types and parameters that cook every frame, also unwatched and deeper inside
+fn roots() -> bool {
+    let mut r = Rig::new(&[&ALWAYS, &WHILE]);
+    let a1 = r.make("testconstCHOP", "a1");
+    let c = r.make("baseCOMP", "a");
+    let x = r.make_in(c, "alwaysCHOP", "x");
+    let w = r.make("whileCHOP", "w");
+    let big = r.make("testconstCHOP", "B");
+    r.watch(a1);
+    r.watch(big);
+    let v = r.f.roots(&r.w);
+    r.ok("order", v == vec![big, x, a1]);
+    r.par(w, "on", Val::B(true));
+    let v = r.f.roots(&r.w);
+    r.ok("toggle", v == vec![big, x, a1, w]);
+    r.run(2);
+    let n = r.cooks(x) == 1 && r.cooks(w) == 1;
+    r.ok("roots cook", n);
+    !r.bad
+}
+
+// T21: step, frame number
+struct Record { seen: Vec<(u8, u64)>, asked: Vec<Op> }
+impl Steps for Record {
+    fn step(&mut self, n: u8, _w: &mut World, c: &mut Cooks) { self.seen.push((n, c.clock().frame)); }
+    fn asked(&mut self, op: Op, _w: &mut World, _c: &mut Cooks) { self.asked.push(op); }
+}
+
+fn t21() -> bool {
+    let mut r = Rig::new(&[]);
+    let a = r.make("testconstCHOP", "a");
+    r.watch(a);
+    let mut s = Record { seen: Vec::new(), asked: Vec::new() };
+    r.f.run(&mut r.w, &mut r.c, &mut s);
+    let first = s.seen == vec![(1u8, 1u64), (3, 1), (4, 1), (5, 1), (6, 1), (7, 1), (8, 1), (9, 1)];
+    r.ok("T21 first", first);
+    s.seen = Vec::new();
+    r.f.run(&mut r.w, &mut r.c, &mut s);
+    let second = s.seen == vec![(1u8, 2u64), (2, 2), (3, 2), (4, 2), (5, 2), (6, 2), (7, 2), (8, 2), (9, 2)];
+    r.ok("T21 second", second);
+    let two = s.asked == vec![a, a];
+    r.ok("asked", two);
+    let t = Frames::new(Rate::near(60.0)).clock().time == 0.0 && r.f.clock().time == 2.0 / 60.0;
+    r.ok("time", t);
+    !r.bad
+}
+
+fn main() -> u8 {
+    let mut ok = t1();
+    ok = t2_t3_t27() && ok;
+    ok = t4() && ok;
+    ok = t5_t6() && ok;
+    ok = t18_t19() && ok;
+    ok = roots() && ok;
+    ok = t21() && ok;
+    if ok { 0 } else { 1 }
+}

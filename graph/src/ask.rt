@@ -3,8 +3,9 @@
 #![dialect(Rust)]
 use super::{comp_outputs, find_path, 
     About, Answer, Call, Cooked, Cx, Data, Earlier, End, Family, Flag, Host, Kind, Link, Memory, Next, Op, OpDef,
-    ParDef, Pin, Reads, Seen, State, Stop, Tl, TlPart, TlVal, Val, Versions, World, LOOP,
+    ParDef, Pin, Reads, Seen, State, Stop, Timer, Tl, TlPart, TlVal, Val, Versions, World, LOOP,
 };
+use super::flagcook::{gate, stamp};
 use base::Rate;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -16,12 +17,10 @@ const STEP: &str = "\0step";
 #[derive(Clone, Copy, PartialEq)]
 pub struct Clock { pub frame: u64, pub time: f64, pub step: u32, pub n: i64, pub rate: Rate }
 
-// Seam for piece flagcook (K R15-R18), the only place where flags act on cooking.
+// What flags do to a cook, decided by flagcook.rt (K R15-R18).
 // Cook: as usual. Pass: bypassed, R15. Hold: the data stay, nothing is asked, R16 R17
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Gate { Cook, Pass, Hold }
-
-pub(crate) fn gate(_w: &World, _op: Op) -> Gate { Gate::Cook }
 
 // `inCHOP`, `outTOP` ..
 fn is_end(w: &World, op: Op, what: &str) -> bool {
@@ -93,6 +92,9 @@ struct Kept {
     notes: Vec<Note>,
     stale: bool, // out of date whatever the notes say
     passed: bool, // the last cook was Gate::Pass
+    flags: u64, // flagcook stamp at the last look
+    ms: f64, // of the last cook
+    gpu_ms: f64,
     busy: bool, // on the stack: being tested or cooking
     checked: u64, // ask in which it was found or made up to date
     ring: bool, // a request came back to it since its test began
@@ -115,7 +117,7 @@ enum Job {
 }
 
 #[derive(Drop)]
-struct Work { op: Op, pass: bool, reads: Reads, links: Vec<Link> }
+struct Work { op: Op, pass: bool, reads: Reads, links: Vec<Link>, ms: f64 }
 
 enum Found { Same, Changed, First(Op), Ring }
 
@@ -129,13 +131,14 @@ pub struct Cooks {
     outside: HashMap<String, u64>,
     services: Vec<(TypeId, Box<dyn Any>)>,
     pub(crate) earlier: Earlier,
+    timer: Option<Box<dyn Timer>>,
 }
 
 impl Cooks {
     pub fn new(clock: Clock) -> Cooks {
         Cooks {
             clock: clock, turn: 1, pass: 0, kept: HashMap::new(), versions: Versions::new(), outside: HashMap::new(),
-            services: Vec::new(), earlier: Earlier::new(),
+            services: Vec::new(), earlier: Earlier::new(), timer: None,
         }
     }
 
@@ -224,7 +227,8 @@ impl Cooks {
         if !w.has(op) { return None; }
         if self.look(w, op).is_none() {
             self.kept.insert(op, Kept {
-                birth: w.birth(op), outs: Vec::new(), notes: Vec::new(), stale: true, passed: false, busy: false, checked: 0,
+                birth: w.birth(op), outs: Vec::new(), notes: Vec::new(), stale: true, passed: false, flags: 0, ms: 0.0, gpu_ms: 0.0, busy: false,
+                checked: 0,
                 ring: false, cooks: 0, frame: None, error: None, warnings: Vec::new(), info: Vec::new(),
                 memory: Memory::new(), pressed: Vec::new(),
             });
@@ -241,6 +245,24 @@ impl Cooks {
 
     pub(crate) fn outs(&self, w: &World, op: Op) -> Vec<Option<Data>> {
         match self.look(w, op) { Some(k) => k.outs.clone(), None => Vec::new() }
+    }
+
+    // K R21: without one, cpu_ms stays 0
+    pub fn set_timer(&mut self, t: Box<dyn Timer>) { self.timer = Some(t); }
+
+    fn time_ms(&mut self) -> f64 { match &mut self.timer { Some(t) => t.ms(), None => 0.0 } }
+
+    // for measure.rt: processor and graphics card milliseconds of the last cook
+    pub(crate) fn times(&self, w: &World, op: Op) -> (f64, f64) {
+        match self.look(w, op) { Some(k) => (k.ms, k.gpu_ms), None => (0.0, 0.0) }
+    }
+
+    // from whoever runs the graphics card work of a cook (K R21)
+    pub fn set_gpu_ms(&mut self, w: &World, op: Op, ms: f64) { if let Some(k) = self.keep(w, op) { k.gpu_ms = ms; } }
+
+    // K E3, for measure.rt
+    pub(crate) fn drop_data(&mut self, w: &World, op: Op) {
+        if let Some(k) = self.keep(w, op) { k.outs = Vec::new(); k.stale = true; }
     }
 
     // nothing cooked since its birth: 0
@@ -278,12 +300,14 @@ impl Cooks {
     fn want(&mut self, w: &World, op: Op, stack: &mut Vec<Job>) {
         let pass = self.pass;
         let g = gate(w, op);
+        let f = stamp(w, op);
         let k = match self.keep(w, op) { Some(k) => k, None => return };
         if k.checked == pass || k.busy { return; }
         if g == Gate::Hold { k.checked = pass; return; }
         k.busy = true;
         k.ring = false;
-        if k.passed != (g == Gate::Pass) { k.stale = true; }
+        if k.passed != (g == Gate::Pass) || k.flags != f { k.stale = true; }
+        k.flags = f;
         if k.stale { self.begin(w, op, stack); } else { stack.push(Job::Test(op, 0, w.links(op))); }
     }
 
@@ -359,7 +383,7 @@ impl Cooks {
         let turn = self.turn;
         let pass = gate(w, op) == Gate::Pass;
         if let Some(k) = self.kept.get_mut(&op) { k.memory.begin(turn); }
-        stack.push(Job::Cook(Box::new(Work { op: op, pass: pass, reads: Reads::new(), links: w.links(op) })));
+        stack.push(Job::Cook(Box::new(Work { op: op, pass: pass, reads: Reads::new(), links: w.links(op), ms: 0.0 })));
     }
 
     // one start of a cook
@@ -372,12 +396,14 @@ impl Cooks {
             Err(s) => nothing(Err(s)),
             Ok(()) => {
                 let old = match self.kept.get_mut(&op) { Some(k) => k.memory.lend(), None => None };
+                let began = self.time_ms();
                 let c = {
                     let inner: &mut Work = &mut *work;
                     let pass = inner.pass;
                     let mut run = Run { w: w, c: self, op: op, links: &inner.links, reads: &mut inner.reads, wants: &mut wants };
                     run.cook(pass, &old)
                 };
+                work.ms = work.ms + (self.time_ms() - began);
                 if let Some(k) = self.kept.get_mut(&op) { k.memory.back(old); }
                 c
             }
@@ -414,6 +440,7 @@ impl Cooks {
         if k.ring { k.warnings.push(String::from(LOOP)); }
         for t in c.warnings.iter() { k.warnings.push(t.clone()); }
         k.info = c.info;
+        k.ms = work.ms;
         if !failed && !work.pass { k.memory.end(c.state); }
         k.error = error;
         let taken = work.reads.pulses();

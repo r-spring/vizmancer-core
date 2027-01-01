@@ -1,0 +1,130 @@
+// N R20: undo, redo and blocks. Every command of a project runs through here.
+#![dialect(Rust)]
+use super::{Cmd, Op, Step, World};
+use base::{Fail, ARG};
+
+// what one undo takes back, in the order it was done; while undone: the steps that do it again, last one first
+struct Entry {
+    name: String,
+    steps: Vec<Step>,
+}
+
+pub struct Undo {
+    done: Vec<Entry>,
+    undone: Vec<Entry>,
+    // Changes since the last undo step that are no step of their own (callbacks outside begin..end). A step can only be
+    // taken back from the state it led to, so they are taken back before it.
+    loose: Vec<Step>,
+    depth: usize, // blocks open
+    block: Entry,
+}
+
+fn fail<T>(code: i32, msg: &str) -> Result<T, Fail> {
+    Err(Fail { code: code, msg: String::from(msg) })
+}
+
+fn empty() -> Entry { Entry { name: String::new(), steps: Vec::new() } }
+
+// newest first; gives those that lead back, newest first again
+fn take_back(w: &mut World, steps: Vec<Step>) -> Result<Vec<Step>, Fail> {
+    let mut steps = steps;
+    let mut again: Vec<Step> = Vec::new();
+    while let Some(s) = steps.pop() { again.push(w.revert(s)?); }
+    Ok(again)
+}
+
+impl Undo {
+    pub fn new() -> Undo { Undo { done: Vec::new(), undone: Vec::new(), loose: Vec::new(), depth: 0, block: empty() } }
+
+    // A command of a person, a script or the network; gives the new operators. Refused: nothing has changed.
+    pub fn run(&mut self, w: &mut World, c: &Cmd) -> Result<Vec<Op>, Fail> { self.go(w, c, true) }
+
+    // a command of a callback or an expression: part of undo only inside begin..end
+    pub fn run_loose(&mut self, w: &mut World, c: &Cmd) -> Result<Vec<Op>, Fail> { self.go(w, c, false) }
+
+    fn go(&mut self, w: &mut World, c: &Cmd, own: bool) -> Result<Vec<Op>, Fail> {
+        match c {
+            Cmd::Begin(name) => {
+                if self.depth == 0 { self.block = Entry { name: name.clone(), steps: Vec::new() }; }
+                self.depth = self.depth.saturating_add(1);
+            }
+            Cmd::End => {
+                if self.depth == 0 { return fail(ARG, "`end` without `begin`"); }
+                self.depth -= 1;
+                if self.depth == 0 { self.finish(); }
+            }
+            Cmd::Undo => self.step(w, true)?,
+            Cmd::Redo => self.step(w, false)?,
+            _ => {
+                let d = c.apply(w)?;
+                let made = d.made().clone();
+                let s = d.into_step();
+                if !s.is_empty() {
+                    if self.depth > 0 {
+                        self.block.steps.push(s);
+                    } else if own {
+                        self.add(Entry { name: String::new(), steps: vec![s] });
+                    } else {
+                        self.loose.push(s);
+                    }
+                }
+                return Ok(made);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn finish(&mut self) {
+        let e = std::mem::replace(&mut self.block, empty());
+        if e.steps.len() > 0 { self.add(e); }
+    }
+
+    fn add(&mut self, e: Entry) {
+        self.undone = Vec::new();
+        let loose = std::mem::replace(&mut self.loose, Vec::new());
+        // without a step before them nothing reaches back behind them
+        if let Some(last) = self.done.last_mut() {
+            for s in loose { last.steps.push(s); }
+        }
+        self.done.push(e);
+    }
+
+    fn step(&mut self, w: &mut World, back: bool) -> Result<(), Fail> {
+        if self.depth > 0 { return fail(ARG, "not inside a block"); }
+        let e = match if back { self.done.pop() } else { self.undone.pop() } { Some(e) => e, None => return Ok(()) };
+        let loose = std::mem::replace(&mut self.loose, Vec::new());
+        let r = match take_back(w, loose) { Ok(_) => take_back(w, e.steps), Err(f) => Err(f) };
+        match r {
+            Ok(again) => {
+                let e = Entry { name: e.name, steps: again };
+                if back { self.undone.push(e); } else { self.done.push(e); }
+                Ok(())
+            }
+            // the world was changed past this piece: no step fits it any more
+            Err(f) => { self.clear(); Err(f) }
+        }
+    }
+
+    // the outermost caller has ended: blocks still open are closed
+    pub fn close(&mut self) {
+        if self.depth > 0 {
+            self.depth = 0;
+            self.finish();
+        }
+    }
+
+    // forgets all steps, for a project just loaded
+    pub fn clear(&mut self) {
+        self.done = Vec::new();
+        self.undone = Vec::new();
+        self.loose = Vec::new();
+        self.depth = 0;
+        self.block = empty();
+    }
+
+    pub fn is_open(&self) -> bool { self.depth > 0 }
+
+    // name of what `undo`, `redo` would do; "" for a command outside a block; None: nothing there
+    pub fn undo_name(&self) -> Option<&str> { match self.done.last() { Some(e) => Some(e.name.as_str()), None => None } }
+    pub fn redo_name(&self) -> Option<&str> { match self.undone.last() { Some(e) => Some(e.name.as_str()), None => None } }
+}

@@ -100,3 +100,9 @@ graph|comp: In/Out connector order; 3D and panel COMPs told by `ins` of family C
 graph|move: delete, move as unhook, reparent, rehook|own design over user-supplied spec|docs/specs/core/network.md R12-R14 R17 E3
 graph|copy: create all, then fields, wires, paths rewritten part by part|own design over user-supplied spec|docs/specs/core/network.md R15
 graph|collapse: ports numbered, set moved, saved link lists put back with ports in between|own design over user-supplied spec|docs/specs/core/network.md R16 E4
+graph|cmd, undo: commands as flat JSON lists without recursion, apply = mark and take; undo stacks of reversible steps, changes outside steps taken back first|own design over user-supplied spec; RFC 8259|docs/specs/core/network.md R18-R20 R23 E1 E2; RFC 8259 §2-§7
+graph/error|query of cook errors and warnings|own design from docs/specs|docs/specs/core/cook.md R10 R11
+graph/flagcook|gate by flags, out-of-date stamp from flag versions|own design from docs/specs|docs/specs/core/cook.md R15-R18
+graph/frame|roots, order in a frame, step hooks|own design from docs/specs|docs/specs/core/cook.md R2 R3
+graph/testops|test operator types|own design from docs/specs|docs/specs/core/cook.md R20, network.md R22
+graph/measure|per operator times, unload, timer handed in by the caller|own design from docs/specs|docs/specs/core/cook.md R21 E3

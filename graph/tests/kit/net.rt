@@ -1,7 +1,6 @@
 // Shared by the tests of the network pieces: test types and shortcuts by path. They are one program, so the others
-// reach this one by `super::t_net`.
+// include it as `mod kit { pub mod net; }`.
 #![dialect(Rust)]
-#![targets("x86_64-linux")]
 use graph::*;
 
 const TEXTS: &[ParDef] = &[
@@ -137,4 +136,3 @@ pub fn all(w: &World) -> String {
     s
 }
 
-fn main() -> u8 { 0 }

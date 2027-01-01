@@ -1,0 +1,50 @@
+// K R21 E3. T.. = lines of docs/specs/cases/core/cook.jsonl
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use graph::*;
+mod kit { pub mod ops; }
+use kit::ops::Rig;
+
+// T24
+fn t24() -> bool {
+    let mut r = Rig::new(&[]);
+    let f = r.make("testframeCHOP", "f");
+    r.c.set_timer(system_timer());
+    let none = r.c.measure(&r.w, f);
+    r.ok("before", none.cooks == 0 && none.frame.is_none() && none.cpu_ms == 0.0);
+    r.watch(f);
+    r.run(10);
+    let m = r.c.measure(&r.w, f);
+    r.ok("T24", m.cooks == 10 && m.frame == Some(r.f.frame()) && m.cpu_ms >= 0.0 && m.gpu_ms == 0.0);
+    r.c.set_gpu_ms(&r.w, f, 1.5);
+    let m = r.c.measure(&r.w, f);
+    r.ok("gpu", m.gpu_ms == 1.5);
+    !r.bad
+}
+
+// T26
+fn t26() -> bool {
+    let mut r = Rig::new(&[]);
+    let a = r.make("testconstCHOP", "a");
+    let s = r.make("testsumCHOP", "s");
+    r.wire(a, s, 0);
+    r.num(a, 4.0);
+    r.ask(s);
+    r.ask(s);
+    r.is("T26 up to date", s, 4.0, 1);
+    let gone = r.c.unload(&r.w, s) && r.value(s).is_none();
+    r.ok("unloaded", gone);
+    r.ask(s);
+    r.is("T26", s, 4.0, 2);
+    r.is("T26", a, 4.0, 1);
+    r.flag(s, Flag::Lock, true);
+    let kept = !r.c.unload(&r.w, s) && r.value(s) == Some(4.0);
+    r.ok("held data stay", kept);
+    !r.bad
+}
+
+fn main() -> u8 {
+    let mut ok = t24();
+    ok = t26() && ok;
+    if ok { 0 } else { 1 }
+}

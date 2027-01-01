@@ -1,0 +1,46 @@
+// K R21 E3: what is measured per operator; unloading data.
+#![dialect(Rust)]
+use super::flagcook::gate;
+use super::{Cooks, Gate, Op, World};
+use std::time::Instant;
+
+// Where cpu_ms comes from (`Cooks::set_timer`). Reading a clock is IO that cooking itself may not do, so whoever runs
+// the graph hands one in.
+pub trait Timer {
+    // milliseconds since some fixed moment
+    fn ms(&mut self) -> f64;
+}
+
+struct SystemTimer(Instant);
+
+impl Timer for SystemTimer {
+    #[unconfined]
+    fn ms(&mut self) -> f64 { self.0.elapsed().as_secs_f64() * 1000.0 }
+}
+
+// the processor's monotonic clock
+#[unconfined]
+pub fn system_timer() -> Box<dyn Timer> { Box::new(SystemTimer(Instant::now())) }
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Measure {
+    pub cpu_ms: f64, // last cook, without the operators it asked
+    pub gpu_ms: f64, // as reported by `set_gpu_ms`, else 0
+    pub cooks: u64,
+    pub frame: Option<u64>, // of the last cook
+}
+
+impl Cooks {
+    pub fn measure(&self, w: &World, op: Op) -> Measure {
+        let (cpu, gpu) = self.times(w, op);
+        Measure { cpu_ms: cpu, gpu_ms: gpu, cooks: self.cooks(w, op), frame: self.last_cook(w, op) }
+    }
+
+    // E3: drops the data; the next ask cooks again. Data held by lock or allowCooking can't be made again: they stay.
+    // false: they stay
+    pub fn unload(&mut self, w: &World, op: Op) -> bool {
+        if gate(w, op) == Gate::Hold { return false; }
+        self.drop_data(w, op);
+        true
+    }
+}

@@ -1,0 +1,203 @@
+// N R18 R20; T.. = lines of docs/specs/cases/core/network.jsonl
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use graph::*;
+mod kit { pub mod net; pub mod go; }
+use kit::net::*;
+use kit::go::go;
+
+const A: &str = "[\"create\",\"/\",\"testconstCHOP\",\"a\"]";
+const UNDO: &str = "[\"undo\"]";
+const REDO: &str = "[\"redo\"]";
+const BEGIN: &str = "[\"begin\",\"x\"]";
+const END: &str = "[\"end\"]";
+
+fn value(w: &World) -> f64 { match w.par(at(w, "/a"), "value") { Some(Val::F(x)) => x, _ => -1.0 } }
+
+fn start() -> (World, Undo) { (world(), Undo::new()) }
+
+fn t19_t21() -> bool {
+    let (mut w, mut u) = start();
+    if !is("T19", &go(&mut w, &mut u, &[A, "[\"par\",\"/a\",\"value\",4]", "[\"par\",\"/a\",\"value\",2]", UNDO]), "....") || !yes("T19", value(&w) == 4.0) { return false; }
+    if !is("T19", &go(&mut w, &mut u, &[UNDO, UNDO]), "..") || !is("T19", &list(&w, "/"), "") { return false; }
+    if !is("T19", &go(&mut w, &mut u, &[REDO, REDO]), "..") || !yes("T19", value(&w) == 4.0) { return false; }
+    if !is("T19", &go(&mut w, &mut u, &[REDO]), ".") || !yes("T19", value(&w) == 2.0) { return false; }
+    if !is("T19", &go(&mut w, &mut u, &[REDO]), ".") || !yes("T19", value(&w) == 2.0) { return false; }
+    let (mut w, mut u) = start();
+    is("T21", &go(&mut w, &mut u, &[A, "[\"par\",\"/a\",\"value\",4]", UNDO, "[\"par\",\"/a\",\"value\",9]", REDO]), ".....") && yes("T21", value(&w) == 9.0)
+}
+
+fn t20_t41() -> bool {
+    let (mut w, mut u) = start();
+    if !is("T20", &go(&mut w, &mut u, &[BEGIN, A, "[\"begin\",\"y\"]", "[\"create\",\"/\",\"testconstCHOP\",\"b\"]", END, "[\"par\",\"/a\",\"value\",5]", END]), ".......") { return false; }
+    if !yes("name", u.undo_name() == Some("x") && u.redo_name().is_none()) { return false; }
+    if !is("T20", &go(&mut w, &mut u, &[UNDO]), ".") || !is("T20", &list(&w, "/"), "") || !yes("name", u.redo_name() == Some("x") && u.undo_name().is_none()) { return false; }
+    if !is("T20", &go(&mut w, &mut u, &[REDO]), ".") || !is("T20", &list(&w, "/"), "a b") || !yes("T20", value(&w) == 5.0) { return false; }
+    // T41 and blocks without a change, which keep redo; the value is the default already
+    let (mut w, mut u) = start();
+    if !is("T41", &go(&mut w, &mut u, &[END, BEGIN, END, A, "[\"par\",\"/a\",\"value\",1]", "[\"rename\",\"/a\",\"a\"]", UNDO]), "x......") || !is("T41", &list(&w, "/"), "") { return false; }
+    if !is("T41", &go(&mut w, &mut u, &[BEGIN, UNDO, REDO, END, "[\"unwire\",\"/a\",0]", REDO]), ".xx.x.") || !is("T41", &list(&w, "/"), "a") { return false; }
+    // open blocks are closed with their caller
+    go(&mut w, &mut u, &[BEGIN, BEGIN, "[\"par\",\"/a\",\"value\",3]"]);
+    if !yes("open", u.is_open()) { return false; }
+    u.close();
+    u.close();
+    yes("open", !u.is_open()) && is("closed", &go(&mut w, &mut u, &[END, UNDO]), "x.") && yes("closed", value(&w) == 1.0) && is("closed", &list(&w, "/"), "a")
+}
+
+// T22 T34 T42: wires, order, names, place
+fn wires_back() -> bool {
+    let (mut w, mut u) = start();
+    let s = "[\"create\",\"/\",\"testsumCHOP\",\"s\"]";
+    let a0 = "[\"wire\",\"/a\",0,\"/s\",0]";
+    if !is("T22", &go(&mut w, &mut u, &[A, "[\"create\",\"/\",\"testconstCHOP\",\"b\"]", s, a0, "[\"wire\",\"/b\",0,\"/s\",1]", "[\"delete\",[\"/a\"]]"]), "......")
+        || !is("T22", &into(&w, "/s"), "/b:0") { return false; }
+    if !is("T22", &go(&mut w, &mut u, &[UNDO]), ".") || !is("T22", &into(&w, "/s"), "/a:0 /b:0") || !is("T22", &list(&w, "/"), "a b s") { return false; }
+    let (mut w, mut u) = start();
+    if !is("T34", &go(&mut w, &mut u, &[A, s, a0, "[\"wire\",\"/a\",0,\"/s\",1]", "[\"unwireall\",\"/s\"]"]), ".....") || !is("T34", &into(&w, "/s"), "") { return false; }
+    if !is("T34", &go(&mut w, &mut u, &[UNDO]), ".") || !is("T34", &into(&w, "/s"), "/a:0 /a:0") { return false; }
+    if !is("T34", &go(&mut w, &mut u, &["[\"place\",\"/a\",5,6]", "[\"set\",\"/a\",\"comment\",\"x\"]", UNDO, UNDO]), "....") || !is("T34", &into(&w, "/s"), "/a:0 /a:0")
+        || !yes("T34", w.place(at(&w, "/a")) == (0.0, 0.0)) { return false; }
+    let (mut w, mut u) = start();
+    is("T42", &go(&mut w, &mut u, &[A, BEGIN, "[\"collapse\",[\"/a\"],\"g\"]", END, UNDO]), ".....") && is("T42", &list(&w, "/"), "a")
+        && is("T42", &go(&mut w, &mut u, &["[\"create\",\"/\",\"inCHOP\",\"i\"]", "[\"delete\",[\"/i\"]]", UNDO]), "...")
+        && yes("T42", w.par(at(&w, "/i"), "connectorder") == Some(Val::F(0.0)))
+}
+
+// changes by callbacks outside a block: no step of their own, and the steps around them still fit
+fn loose() -> bool {
+    let (mut w, mut u) = start();
+    let set = |w: &mut World, u: &mut Undo, x: f64| { u.run_loose(w, &Cmd::Par(String::from("/a"), String::from("value"), Val::F(x))).is_ok() };
+    go(&mut w, &mut u, &[A, "[\"place\",\"/a\",1,1]"]);
+    if !yes("loose", set(&mut w, &mut u, 7.0)) { return false; }
+    go(&mut w, &mut u, &["[\"place\",\"/a\",2,2]", UNDO]);
+    if !yes("loose stays", value(&w) == 7.0 && w.place(at(&w, "/a")) == (1.0, 1.0)) { return false; }
+    // does not take redo away
+    if !yes("loose", set(&mut w, &mut u, 8.0)) { return false; }
+    go(&mut w, &mut u, &[REDO]);
+    if !yes("redo", value(&w) == 7.0 && w.place(at(&w, "/a")) == (2.0, 2.0)) { return false; }
+    go(&mut w, &mut u, &[UNDO, UNDO]);
+    if !yes("undo", value(&w) == 1.0 && w.place(at(&w, "/a")) == (0.0, 0.0)) { return false; }
+    // inside a block it is part of the step
+    go(&mut w, &mut u, &[BEGIN]);
+    if !yes("loose", set(&mut w, &mut u, 9.0)) { return false; }
+    go(&mut w, &mut u, &[END]);
+    if !yes("block", u.undo_name() == Some("x")) { return false; }
+    go(&mut w, &mut u, &[UNDO]);
+    yes("block", value(&w) == 1.0) && is("rest", &go(&mut w, &mut u, &[UNDO, UNDO]), "..") && is("rest", &list(&w, "/"), "")
+}
+
+struct Dice { i: i64 }
+
+impl Dice {
+    // 0..n-1
+    fn roll(&mut self, n: usize) -> usize {
+        self.i = self.i.wrapping_add(1);
+        (hash(1.0, 0, self.i) % (n as u64)) as usize
+    }
+    fn of(&mut self, v: &[&str]) -> String { let k = self.roll(v.len()); String::from(v[k]) }
+    fn path(&mut self, v: &Vec<String>) -> String {
+        if v.len() == 0 || self.roll(40) == 0 { self.of(&["/", "/nix", "/local", "", "a/"]) } else { let k = self.roll(v.len()); v[k].clone() }
+    }
+    fn paths(&mut self, v: &Vec<String>) -> Vec<String> {
+        let mut p = Vec::new();
+        let n = self.roll(4);
+        let mut i: usize = 0;
+        while i <= n { p.push(self.path(v)); i += 1; }
+        p
+    }
+    fn name(&mut self) -> Option<String> {
+        match self.roll(4) { 0 => None, 1 => Some(String::new()), _ => Some(self.of(&["a", "a", "b1", "b", "q7", "x_", "7", "a b"])) }
+    }
+}
+
+fn paths_in(w: &World, c: Op, comps: bool, v: &mut Vec<String>) {
+    for o in w.children(c).iter() {
+        let comp = w.family(*o) == Some(Family::Comp);
+        if comp || !comps { v.push(w.path(*o)); }
+        if comp { paths_in(w, *o, comps, v); }
+    }
+}
+
+const TYPES: &[&str] = &["baseCOMP", "baseCOMP", "inCHOP", "outCHOP", "testconstCHOP", "testsumCHOP", "testsumCHOP", "testfailCHOP", "testlastCHOP", "testTOP", "nixCHOP"];
+
+fn any(w: &World, d: &mut Dice) -> Cmd {
+    let mut v: Vec<String> = Vec::new();
+    paths_in(w, w.root(), false, &mut v);
+    let mut comps: Vec<String> = vec![String::from("/")];
+    paths_in(w, w.root(), true, &mut comps);
+    // not too many at once
+    let k = if v.len() > 40 { 0 } else { d.roll(30) };
+    match k {
+        0 => Cmd::Delete(d.paths(&v)),
+        1 | 2 | 3 | 4 | 5 => Cmd::Create(d.path(&comps), d.of(TYPES), d.name()),
+        6 => Cmd::Rename(d.path(&v), d.of(&["a", "b", "c", "q9", "7"])),
+        7 | 8 => Cmd::Move(d.paths(&v), d.path(&comps)),
+        9 | 10 => Cmd::Copy(d.paths(&v), d.path(&comps)),
+        11 | 12 => Cmd::Collapse(d.paths(&v), d.name()),
+        13 | 14 | 15 | 16 | 17 | 18 => {
+            let s = d.path(&v);
+            let mut near: Vec<String> = Vec::new();
+            if let Some(c) = w.parent(at(w, &s)) { for o in w.children(c).iter() { near.push(w.path(*o)); } }
+            let i = d.roll(4);
+            Cmd::Wire(s, if d.roll(5) == 0 { 1 } else { 0 }, d.path(&near), if i == 3 { None } else { Some(i) })
+        }
+        19 => Cmd::Unwire(d.path(&v), d.roll(2)),
+        20 => Cmd::UnwireAll(d.path(&v)),
+        21 => Cmd::Par(d.path(&v), d.of(&["value", "connectorder"]), Val::F(d.roll(5) as f64 - 1.5)),
+        22 => Cmd::Par(d.path(&v), d.of(&["op", "label", "text"]), Val::S(d.of(&["a", "../b", "", "./a", "\"\n"]))),
+        23 | 24 => { let f = Flag::ALL[d.roll(18)]; Cmd::Flag(d.path(&v), f, d.roll(3) > 0) }
+        25 => Cmd::Place(d.path(&v), d.roll(900) as f64, d.roll(900) as f64 / 7.0),
+        26 => Cmd::Set(d.path(&v), Attr::Dock(if d.roll(4) == 0 { None } else { Some(d.of(&["a", "b", "a1", "../a", "b1"])) })),
+        27 => Cmd::Set(d.path(&v), if d.roll(2) == 0 { Attr::Comment(d.of(&["", "hi", "ä"])) } else { Attr::Tags(vec![d.of(&["x", "y"])]) }),
+        28 => Cmd::Set(d.path(&v), if d.roll(2) == 0 { Attr::Width(d.roll(300) as f64) } else { Attr::Height(d.roll(300) as f64) }),
+        _ => if d.roll(2) == 0 { Cmd::Begin(String::from("x")) } else { Cmd::End },
+    }
+}
+
+// Commands at random: refused ones change nothing, all undone is the empty project, all done again the last state.
+// mixed: with undo, redo and callbacks in between
+fn random(seed: i64, n: usize, mixed: bool) -> bool {
+    let (mut w, mut u) = start();
+    let nothing = all(&w);
+    let mut d = Dice { i: seed };
+    let mut before = all(&w);
+    let mut done: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        i += 1;
+        let r = if mixed { d.roll(10) } else { 9 };
+        let c = if r == 0 { Cmd::Undo } else if r == 1 { Cmd::Redo } else { any(&w, &mut d) };
+        let text = c.to_json();
+        let c = match Cmd::from_json(&text) { Ok(e) => if e == c { e } else { println!("not the same: {}", text); return false; }, Err(_) => { println!("not read: {}", text); return false; } };
+        let ok = if r == 2 { u.run_loose(&mut w, &c).is_ok() } else { u.run(&mut w, &c).is_ok() };
+        let now = all(&w);
+        if !ok && now != before { println!("{}: refused, but changed by {}", i, text); return false; }
+        if ok { done += 1; }
+        before = now;
+    }
+    u.close();
+    if done < n / 3 { println!("only {} of {} done", done, n); return false; }
+    let mut states: Vec<String> = Vec::new();
+    while u.undo_name().is_some() {
+        states.push(all(&w));
+        if u.run(&mut w, &Cmd::Undo).is_err() { println!("undo failed"); return false; }
+    }
+    if mixed { return true; }
+    if all(&w) != nothing || w.children(w.local()).len() != 0 { println!("not the empty project:\n{}", all(&w)); return false; }
+    while u.redo_name().is_some() {
+        if u.run(&mut w, &Cmd::Redo).is_err() { println!("redo failed"); return false; }
+        match states.pop() { Some(s) => if s != all(&w) { println!("redo leads elsewhere"); return false; }, None => { println!("too many steps"); return false; } }
+    }
+    println!("undo: {} of {} random commands done", done, n);
+    before == all(&w) && states.len() == 0
+}
+
+fn main() -> u8 {
+    let mut bad = 0;
+    for (name, ok) in [("T19 T21", t19_t21()), ("T20 T41", t20_t41()), ("T22 T34 T42", wires_back()), ("loose", loose()), ("random", random(0, 10000, false)),
+        ("mixed", random(1000000, 4000, true))].iter() {
+        if !*ok { println!("undo: {} failed", name); bad = 1; }
+    }
+    bad
+}

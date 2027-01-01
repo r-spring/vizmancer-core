@@ -2,7 +2,8 @@
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 use graph::*;
-use super::t_net::*;
+mod kit { pub mod net; }
+use kit::net::*;
 
 fn col(w: &mut World, paths: &[&str], name: &str) -> bool {
     let v = ats(w, paths);

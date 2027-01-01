@@ -2,7 +2,8 @@
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 use graph::*;
-use super::t_net::*;
+mod kit { pub mod net; }
+use kit::net::*;
 
 fn tree() -> World {
     let mut w = world();

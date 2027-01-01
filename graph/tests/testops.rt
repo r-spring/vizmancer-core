@@ -1,0 +1,50 @@
+// K R20, N R22. T.. = lines of docs/specs/cases/core/cook.jsonl
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use graph::*;
+mod kit { pub mod ops; }
+use kit::ops::Rig;
+
+// N R22: in and out, without wires too
+fn ports() -> bool {
+    let mut r = Rig::new(&[]);
+    let c = r.make("baseCOMP", "c");
+    let a = r.make("testconstCHOP", "a");
+    let b = r.make_in(c, "testconstCHOP", "b");
+    let i = r.make_in(c, "inCHOP", "i");
+    let o = r.make_in(c, "outCHOP", "o");
+    r.wire(i, o, 0);
+    r.par(i, "label", Val::S(String::from("side")));
+    r.par(i, "connectorder", Val::F(1.0));
+    r.num(a, 3.0);
+    r.num(b, 5.0);
+    r.ask(o);
+    let none = r.value(o).is_none() && !r.c.has_error(&r.w, i) && !r.c.has_error(&r.w, o);
+    r.ok("empty", none);
+    r.wire(b, i, 0);
+    r.ask(o);
+    r.is("own input", o, 5.0, 2);
+    r.link(c, Link::wire(Pin::Of(i), a, Pin::Nr(0)));
+    r.ask(c);
+    r.is("outside first", o, 3.0, 3);
+    !r.bad
+}
+
+// T23
+fn t23() -> bool {
+    let mut r = Rig::new(&[]);
+    let s = r.make("testsumCHOP", "s");
+    let p = r.make("testpickCHOP", "p");
+    r.ask(s);
+    r.ask(p);
+    r.is("T23", s, 0.0, 1);
+    let e = r.value(p).is_none() && !r.c.has_error(&r.w, p);
+    r.ok("T23 pick", e);
+    !r.bad
+}
+
+fn main() -> u8 {
+    let mut ok = ports();
+    ok = t23() && ok;
+    if ok { 0 } else { 1 }
+}

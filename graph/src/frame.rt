@@ -1,0 +1,120 @@
+// K R2 R3: roots, the order in a frame, frame number and absolute time. Timelines are core.time, not here yet.
+#![dialect(Rust)]
+use super::{Clock, Cooks, Op, Root, Val, World};
+use base::Rate;
+
+// What happens in a frame besides cooking. `step` is called for each of the steps 1..9 of R3 (2 not in the first
+// frame): 1, 7, 9 are done here (called after the frame number moved on, before the roots, before the earlier frame is
+// made ready), the others are the caller's. `asked`: right after a root was asked (callbacks of watchers)
+pub trait Steps {
+    fn step(&mut self, n: u8, w: &mut World, c: &mut Cooks);
+    fn asked(&mut self, op: Op, w: &mut World, c: &mut Cooks);
+}
+
+pub struct NoSteps;
+
+impl Steps for NoSteps {
+    fn step(&mut self, _n: u8, _w: &mut World, _c: &mut Cooks) {}
+    fn asked(&mut self, _op: Op, _w: &mut World, _c: &mut Cooks) {}
+}
+
+// a root by its type or its parameter, R2
+fn every_frame(w: &World, op: Op) -> bool {
+    let def = match w.def(op) { Some(d) => d, None => return false };
+    match def.root {
+        Root::No => false,
+        Root::Always => true,
+        Root::While(p) => match def.par(p) { Some(d) => w.par(op, d.name) == Some(Val::B(true)), None => false },
+    }
+}
+
+pub struct Frames {
+    fps: Rate,
+    frame: u64,
+    standing: bool,
+    ran: bool,
+    watched: Vec<Op>,
+}
+
+impl Frames {
+    // frame 0: where commands run before the first frame (R19)
+    pub fn new(fps: Rate) -> Frames { Frames { fps: fps, frame: 0, standing: false, ran: false, watched: Vec::new() } }
+
+    // also what `Cooks::new` gets
+    pub fn clock(&self) -> Clock {
+        Clock {
+            frame: self.frame, time: (self.frame as f64) / self.fps.as_f64(), step: if self.standing { 0 } else { 1 },
+            n: self.frame as i64, rate: self.fps,
+        }
+    }
+
+    // `?frame`
+    pub fn frame(&self) -> u64 { self.frame }
+
+    // the main timeline stands: frame number and absolute time stay
+    pub fn stand(&mut self, on: bool) { self.standing = on; }
+
+    // R2: viewers, `watch` (R19). Stays over delete and undo
+    pub fn watch(&mut self, op: Op, on: bool) {
+        let mut v: Vec<Op> = Vec::new();
+        for o in self.watched.iter() { if *o != op { v.push(*o); } }
+        if on { v.push(op); }
+        self.watched = v;
+    }
+
+    // R2, by path part by part by code point: `/` is below every character of a name, so the path texts compare so
+    pub fn roots(&self, w: &World) -> Vec<Op> {
+        let mut found: Vec<Op> = Vec::new();
+        for o in self.watched.iter() { if w.has(*o) { found.push(*o); } }
+        let mut comps: Vec<Op> = vec![w.root()];
+        while let Some(c) = comps.pop() {
+            let mut kids = w.children(c);
+            if c == w.root() { kids.push(w.local()); }
+            for k in kids.iter() {
+                if every_frame(w, *k) && !self.watched.contains(k) { found.push(*k); }
+                comps.push(*k);
+            }
+        }
+        let mut paths: Vec<String> = Vec::new();
+        let mut out: Vec<Op> = Vec::new();
+        for o in found.iter() {
+            let p = w.path(*o);
+            let mut lo: usize = 0;
+            let mut hi = paths.len();
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if paths[mid] < p { lo = mid + 1; } else { hi = mid; }
+            }
+            if lo <= paths.len() && lo <= out.len() {
+                paths.insert(lo, p);
+                out.insert(lo, *o);
+            }
+        }
+        out
+    }
+
+    // one frame, R3
+    pub fn run(&mut self, w: &mut World, c: &mut Cooks, s: &mut dyn Steps) {
+        if !self.standing { self.frame = self.frame.saturating_add(1); }
+        c.tick(w, self.clock());
+        s.step(1, w, c);
+        if self.ran { s.step(2, w, c); }
+        s.step(3, w, c);
+        s.step(4, w, c);
+        s.step(5, w, c);
+        s.step(6, w, c);
+        s.step(7, w, c);
+        // those made or deleted by a callback of step 7 count from the next frame / not at all
+        let roots = self.roots(w);
+        for op in roots.iter() {
+            if w.has(*op) {
+                c.ask(w, *op);
+                s.asked(*op, w, c);
+            }
+        }
+        s.step(8, w, c);
+        s.step(9, w, c);
+        c.ready_earlier(w);
+        self.ran = true;
+    }
+}
