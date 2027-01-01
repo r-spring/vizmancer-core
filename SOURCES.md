@@ -80,3 +80,4 @@ build|proving steps, std options|rattle 3237c1496|rattle/bazel/{rules,proofs,log
 build|call table, logic hashes|rattle 3237c1496|rattle/bootstrap/steps.sh, bazel/hash_library.sh
 build|cache deletion|rattle 3237c1496|rattle/docs/THREAT_MODEL.md "Stale AnTT caches"
 specs|values, network, cooking, task plan|user-supplied spec pack core-1 (2026-12-27)|docs/specs/, hashes docs/specs/packs.jsonl
+build|in-crate tests: --tests build, harness, runner|rattle 3237c1496|rattle/tests/runner/README.md, rattle/bazel/{rules.bzl,harness/plain.rt,run_tests.sh}
