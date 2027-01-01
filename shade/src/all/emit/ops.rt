@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Operators and conversions.
+
+use super::super::asm::*;
+use super::super::ir::{ExprId, Op2, Scalar, Type};
+use super::super::Diag;
+use super::expr::shape;
+use super::State;
+
+impl State<'_> {
+    pub fn bin(&mut self, op: Op2, ty: Type, a: ExprId, b: ExprId) -> Result<Id, Diag> {
+        let ir = self.ir;
+        let known = self.const_bits(b);
+        let x = self.expr(a)?;
+        let y = self.expr(b)?;
+        let from = ir.exprs[a].ty;
+        let to = self.ty(ty);
+        let product = match op {
+            Op2::MatScale => Some(OP_MATRIX_TIMES_SCALAR),
+            Op2::MatVec => Some(OP_MATRIX_TIMES_VECTOR),
+            Op2::VecMat => Some(OP_VECTOR_TIMES_MATRIX),
+            Op2::MatMat => Some(OP_MATRIX_TIMES_MATRIX),
+            _ => None,
+        };
+        if let Some(code) = product {
+            return Ok(self.asm.op(code, to, &[x, y]));
+        }
+        let (s, _) = shape(from);
+        if s == Scalar::Float {
+            return Ok(self.each_column(float_code(op), ty, x, y));
+        }
+        let v = match op {
+            Op2::Div => self.whole_div(from, x, y, known).0,
+            Op2::Mod => self.whole_div(from, x, y, known).1,
+            Op2::Shl | Op2::Shr => {
+                let other = ir.exprs[b].ty;
+                let mask = self.filled(other, 31);
+                let count_ty = self.ty(other);
+                let count = self.asm.op(OP_BITWISE_AND, count_ty, &[y, mask]);
+                let code = match (op, s) {
+                    (Op2::Shl, _) => OP_SHIFT_LEFT_LOGICAL,
+                    (_, Scalar::Int) => OP_SHIFT_RIGHT_ARITHMETIC,
+                    _ => OP_SHIFT_RIGHT_LOGICAL,
+                };
+                self.asm.op(code, to, &[x, count])
+            }
+            _ => self.asm.op(whole_code(op, s), to, &[x, y]),
+        };
+        Ok(v)
+    }
+
+    /// An instruction on two values of one type, for a matrix on each pair of columns.
+    pub fn each_column(&mut self, code: u32, ty: Type, x: Id, y: Id) -> Id {
+        let to = self.ty(ty);
+        let (c, r) = match ty {
+            Type::Matrix(c, r) => (c, r),
+            _ => return self.asm.op(code, to, &[x, y]),
+        };
+        let column = self.asm.vector(Scalar::Float, r);
+        let mut parts = Vec::new();
+        for i in 0..c {
+            let a = self.column(x, r, i);
+            let b = self.column(y, r, i);
+            parts.push(self.asm.op(code, column, &[a, b]));
+        }
+        self.compose(ty, &parts)
+    }
+
+    /// Quotient, rounded towards 0, and what remains. SPIR-V leaves a divisor of 0 and the one overflow undefined, so
+    /// neither reaches the division: 0 counts as 1, and dividing by -1 is a negation.
+    fn whole_div(&mut self, ty: Type, a: Id, b: Id, known: Option<u32>) -> (Id, Id) {
+        let to = self.ty(ty);
+        let (s, n) = shape(ty);
+        let is_signed = s == Scalar::Int;
+        let divide = if is_signed { OP_S_DIV } else { OP_U_DIV };
+        let is_safe = match known {
+            Some(bits) => bits != 0 && !(is_signed && bits == u32::MAX),
+            None => false,
+        };
+        let mut d = b;
+        let mut q;
+        if is_safe {
+            q = self.asm.op(divide, to, &[a, b]);
+        } else {
+            let bools = self.asm.vector(Scalar::Bool, n);
+            let zero = self.filled(ty, 0);
+            let one = self.filled(ty, 1);
+            let is_zero = self.asm.op(OP_I_EQUAL, bools, &[b, zero]);
+            d = self.asm.op(OP_SELECT, to, &[is_zero, one, b]);
+            if is_signed {
+                let minus = self.filled(ty, u32::MAX);
+                let is_minus = self.asm.op(OP_I_EQUAL, bools, &[d, minus]);
+                let safe = self.asm.op(OP_SELECT, to, &[is_minus, one, d]);
+                q = self.asm.op(divide, to, &[a, safe]);
+                let negated = self.asm.op(OP_S_NEGATE, to, &[a]);
+                q = self.asm.op(OP_SELECT, to, &[is_minus, negated, q]);
+            } else {
+                q = self.asm.op(divide, to, &[a, d]);
+            }
+        }
+        let back = self.asm.op(OP_I_MUL, to, &[q, d]);
+        let rest = self.asm.op(OP_I_SUB, to, &[a, back]);
+        (q, rest)
+    }
+
+    /// Are all parts of two values equal?
+    pub fn equal(&mut self, ty: Type, x: Id, y: Id) -> Id {
+        let one = self.asm.scalar(Scalar::Bool);
+        match ty {
+            Type::Matrix(c, r) => {
+                let column = Type::Vector(Scalar::Float, r);
+                self.equal_parts(x, y, c, &[column], true)
+            }
+            Type::Array(i) => {
+                let (elem, len) = self.ir.types.arrays[i];
+                self.equal_parts(x, y, len, &[elem], true)
+            }
+            Type::Struct(i) => {
+                let mut types = Vec::new();
+                for f in &self.ir.types.structs[i].fields {
+                    types.push(f.1);
+                }
+                self.equal_parts(x, y, types.len() as u32, &types, false)
+            }
+            _ => {
+                let (s, n) = shape(ty);
+                let code = match s {
+                    Scalar::Bool => OP_LOGICAL_EQUAL,
+                    Scalar::Float => OP_F_ORD_EQUAL,
+                    _ => OP_I_EQUAL,
+                };
+                let bools = self.asm.vector(Scalar::Bool, n);
+                let same = self.asm.op(code, bools, &[x, y]);
+                if n == 1 {
+                    return same;
+                }
+                self.asm.op(OP_ALL, one, &[same])
+            }
+        }
+    }
+
+    /// The same for `n` parts, whose types are `types`, or all its first one.
+    fn equal_parts(&mut self, x: Id, y: Id, n: u32, types: &[Type], is_one_type: bool) -> Id {
+        let one = self.asm.scalar(Scalar::Bool);
+        let mut all = self.asm.boolc(true);
+        for i in 0..n {
+            let ty = if is_one_type { types[0] } else { types[i as usize] };
+            let to = self.ty(ty);
+            let a = self.asm.op(OP_COMPOSITE_EXTRACT, to, &[x, i]);
+            let b = self.asm.op(OP_COMPOSITE_EXTRACT, to, &[y, i]);
+            let same = self.equal(ty, a, b);
+            all = self.asm.op(OP_LOGICAL_AND, one, &[all, same]);
+        }
+        all
+    }
+
+    /// Changes the scalar type.
+    pub fn convert(&mut self, from: Type, ty: Type, v: Id) -> Id {
+        let (a, n) = shape(from);
+        let (b, _) = shape(ty);
+        if a == b {
+            return v;
+        }
+        let to = self.ty(ty);
+        if a == Scalar::Bool {
+            let one = if b == Scalar::Float { 1.0f32.to_bits() } else { 1 };
+            let one = self.filled(ty, one);
+            let zero = self.filled(ty, 0);
+            return self.asm.op(OP_SELECT, to, &[v, one, zero]);
+        }
+        if b == Scalar::Bool {
+            let bools = self.asm.vector(Scalar::Bool, n);
+            let zero = self.filled(from, 0);
+            let code = if a == Scalar::Float { OP_F_UNORD_NOT_EQUAL } else { OP_I_NOT_EQUAL };
+            return self.asm.op(code, bools, &[v, zero]);
+        }
+        match (a, b) {
+            (Scalar::Int, Scalar::Float) => self.asm.op(OP_CONVERT_S_TO_F, to, &[v]),
+            (Scalar::Uint, Scalar::Float) => self.asm.op(OP_CONVERT_U_TO_F, to, &[v]),
+            (Scalar::Float, Scalar::Int) => {
+                let fits = self.clamped(from, v, -2147483648.0, 2147483520.0);
+                self.asm.op(OP_CONVERT_F_TO_S, to, &[fits])
+            }
+            (Scalar::Float, Scalar::Uint) => {
+                let fits = self.clamped(from, v, 0.0, 4294967040.0);
+                self.asm.op(OP_CONVERT_F_TO_U, to, &[fits])
+            }
+            _ => self.asm.op(OP_BITCAST, to, &[v]),
+        }
+    }
+
+    /// Floats moved into a range. What isn't a number becomes one of the limits.
+    pub fn clamped(&mut self, ty: Type, v: Id, lo: f32, hi: f32) -> Id {
+        let to = self.ty(ty);
+        let lo = self.filled(ty, lo.to_bits());
+        let hi = self.filled(ty, hi.to_bits());
+        self.asm.ext(GL_NCLAMP, to, &[v, lo, hi])
+    }
+}
+
+fn float_code(op: Op2) -> u32 {
+    match op {
+        Op2::Add => OP_F_ADD,
+        Op2::Sub => OP_F_SUB,
+        Op2::Div => OP_F_DIV,
+        Op2::Lt => OP_F_ORD_LESS_THAN,
+        Op2::Le => OP_F_ORD_LESS_THAN_EQUAL,
+        Op2::Gt => OP_F_ORD_GREATER_THAN,
+        Op2::Ge => OP_F_ORD_GREATER_THAN_EQUAL,
+        _ => OP_F_MUL,
+    }
+}
+
+fn whole_code(op: Op2, s: Scalar) -> u32 {
+    let is_signed = s == Scalar::Int;
+    match op {
+        Op2::Add => OP_I_ADD,
+        Op2::Sub => OP_I_SUB,
+        Op2::BitAnd => OP_BITWISE_AND,
+        Op2::BitOr => OP_BITWISE_OR,
+        Op2::BitXor => OP_BITWISE_XOR,
+        Op2::Xor => OP_LOGICAL_NOT_EQUAL,
+        Op2::Lt if is_signed => OP_S_LESS_THAN,
+        Op2::Le if is_signed => OP_S_LESS_THAN_EQUAL,
+        Op2::Gt if is_signed => OP_S_GREATER_THAN,
+        Op2::Ge if is_signed => OP_S_GREATER_THAN_EQUAL,
+        Op2::Lt => OP_U_LESS_THAN,
+        Op2::Le => OP_U_LESS_THAN_EQUAL,
+        Op2::Gt => OP_U_GREATER_THAN,
+        Op2::Ge => OP_U_GREATER_THAN_EQUAL,
+        _ => OP_I_MUL,
+    }
+}

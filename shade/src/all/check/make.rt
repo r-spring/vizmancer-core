@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Constructors (S5.4) and initializer lists (S4.1.11).
+
+use super::super::ast::{fail, Ast, ExprId, ExprKind, Pos, TypeRef};
+use super::super::fold;
+use super::super::ir;
+use super::super::ir::{Kind, Scalar, Type};
+use super::super::Diag;
+use super::{expr, node, quoted, ty_of, types, State};
+
+/// `vec3(..)`, `float[](..)`, `S[2](..)`
+pub fn constructor(ast: &Ast, st: &mut State, at: Pos, ty: &TypeRef, args: &Vec<ExprId>) -> Result<ir::ExprId, Diag> {
+    let elem = types::base(ast, st, ty.at, ty.name.as_str())?;
+    if !ty.dims.is_empty() {
+        return array(ast, st, at, elem, ty, args);
+    }
+    match elem {
+        Type::Struct(i) => structure(ast, st, at, i, args),
+        Type::Void => fail(at, "`void` can't be made. It means that there is no value".to_string()),
+        Type::Sampler => fail(at, "a sampler can't be made here. Declare it as `uniform sampler2D name;`".to_string()),
+        _ => numeric(ast, st, at, elem, args),
+    }
+}
+
+fn numeric(ast: &Ast, st: &mut State, at: Pos, ty: Type, args: &Vec<ExprId>) -> Result<ir::ExprId, Diag> {
+    let mut values = Vec::new();
+    for a in args {
+        let v = expr::value(ast, st, *a)?;
+        let from = ty_of(st, v);
+        if fold::scalar(from).is_none() {
+            return fail(expr::start(ast, *a), format!("{} can't be made from {}", quoted(st, ty), quoted(st, from)));
+        }
+        values.push(v);
+    }
+    if values.is_empty() {
+        return fail(at, format!("{} needs at least one value in the brackets", quoted(st, ty)));
+    }
+    if values.len() == 1 {
+        if let Some(v) = from_one(st, ty, values[0]) {
+            return Ok(v);
+        }
+    }
+    let s = match (ty, fold::scalar(ty)) {
+        (_, Some(s)) => s,
+        _ => return fail(at, "broken type".to_string()),
+    };
+    if let Type::Matrix(_, _) = ty {
+        for i in 0..values.len() {
+            if let Type::Matrix(_, _) = ty_of(st, values[i]) {
+                let msg = format!("{} can be made from one matrix alone, or from numbers and vectors", quoted(st, ty));
+                return fail(expr::start(ast, args[i]), msg);
+            }
+        }
+    }
+    gather(ast, st, at, ty, s, &values, args)
+}
+
+/// Constructors of one argument that is not just the first components.
+fn from_one(st: &mut State, ty: Type, v: ir::ExprId) -> Option<ir::ExprId> {
+    let from = ty_of(st, v);
+    if from == ty {
+        return Some(v);
+    }
+    match (ty, from) {
+        (Type::Scalar(s), _) => Some(components(st, v, s, 1)),
+        (Type::Vector(s, _), Type::Scalar(_)) => {
+            let one = types::cast(st, v, s);
+            Some(node(st, ty, Kind::Splat(one)))
+        }
+        (Type::Vector(s, n), Type::Vector(_, m)) if n == m => Some(types::cast(st, v, s)),
+        (Type::Matrix(_, _), Type::Scalar(_)) => {
+            let one = types::cast(st, v, Scalar::Float);
+            Some(node(st, ty, Kind::Diagonal(one)))
+        }
+        (Type::Matrix(_, _), Type::Matrix(_, _)) => Some(node(st, ty, Kind::Resize(v))),
+        _ => None,
+    }
+}
+
+/// The components of a value as type `s`. Only the first `wanted`, 1 or more, need to be there.
+fn components(st: &mut State, v: ir::ExprId, s: Scalar, wanted: u32) -> ir::ExprId {
+    let from = ty_of(st, v);
+    let part = match from {
+        Type::Vector(old, _) if wanted == 1 => node(st, Type::Scalar(old), Kind::Swizzle(v, vec![0])),
+        Type::Matrix(_, r) if wanted == 1 || s != Scalar::Float => {
+            if wanted == 1 {
+                let zero = node(st, Type::Scalar(Scalar::Int), Kind::Const(0));
+                let column = node(st, Type::Vector(Scalar::Float, r), Kind::Index(v, zero));
+                node(st, Type::Scalar(Scalar::Float), Kind::Swizzle(column, vec![0]))
+            } else {
+                // A vector, since only those can be converted. A matrix has at least 4 components.
+                let n = if wanted > 4 { 4 } else { wanted };
+                node(st, Type::Vector(Scalar::Float, n), Kind::Make(vec![v]))
+            }
+        }
+        _ => v,
+    };
+    types::cast(st, part, s)
+}
+
+/// Takes components from all arguments in order.
+fn gather(
+    ast: &Ast,
+    st: &mut State,
+    at: Pos,
+    ty: Type,
+    s: Scalar,
+    values: &Vec<ir::ExprId>,
+    args: &Vec<ExprId>,
+) -> Result<ir::ExprId, Diag> {
+    let need = types::components(st, ty);
+    let mut have: u32 = 0;
+    let mut parts = Vec::new();
+    for i in 0..values.len() {
+        if have >= need {
+            let msg = if need == 1 {
+                format!("{} takes one value, so this one is too many", quoted(st, ty))
+            } else {
+                format!("{} takes {} numbers, and the values before this one already give {}", quoted(st, ty), need, have)
+            };
+            return fail(expr::start(ast, args[i]), msg);
+        }
+        let count = types::components(st, ty_of(st, values[i]));
+        parts.push(components(st, values[i], s, need - have));
+        have = have.saturating_add(count);
+    }
+    if have < need {
+        let hint = if values.len() == 1 { types::advice(st, ty_of(st, values[0]), ty) } else { String::new() };
+        return fail(at, format!("{} needs {} numbers, but gets {}{}", quoted(st, ty), need, have, hint));
+    }
+    Ok(node(st, ty, Kind::Make(parts)))
+}
+
+fn array(ast: &Ast, st: &mut State, at: Pos, elem: Type, ty: &TypeRef, args: &Vec<ExprId>) -> Result<ir::ExprId, Diag> {
+    let dims = types::dimensions(ast, st, ty)?;
+    let count = args.len() as u32;
+    if count == 0 {
+        return fail(at, "an array needs its values in the brackets, such as `float[](1.0, 2.0)`".to_string());
+    }
+    if let Some(Some(n)) = dims.first() {
+        if *n != count {
+            return fail(at, format!("this array needs {}, but gets {}", counted(*n as usize, "value"), count));
+        }
+    }
+    let mut values = Vec::new();
+    for a in args {
+        values.push(expr::value(ast, st, *a)?);
+    }
+    let mut inner = Vec::new();
+    for i in 1..dims.len() {
+        inner.push(dims[i]);
+    }
+    let sizes = types::infer(ast, st, at, &inner, args[0], Some(values[0]))?;
+    let part = types::array_of(st, at, elem, &sizes)?;
+    let whole = types::array_of(st, at, part, &vec![count])?;
+    let mut parts = Vec::new();
+    for i in 0..values.len() {
+        let who = format!("element {} of this array", i);
+        parts.push(types::fit(st, expr::start(ast, args[i]), values[i], part, who.as_str())?);
+    }
+    Ok(node(st, whole, Kind::Make(parts)))
+}
+
+/// "1 value", "2 values"
+pub fn counted(n: usize, what: &str) -> String {
+    format!("{} {}{}", n, what, if n == 1 { "" } else { "s" })
+}
+
+/// Name and type of a struct's field.
+fn field_of(st: &State, i: usize, k: usize) -> Option<(String, Type)> {
+    let f = st.ir.types.structs.get(i)?.fields.get(k)?;
+    Some((f.0.clone(), f.1))
+}
+
+fn field_count(st: &State, i: usize) -> usize {
+    match st.ir.types.structs.get(i) {
+        Some(s) => s.fields.len(),
+        None => 0,
+    }
+}
+
+/// `S(..)`
+pub fn structure(ast: &Ast, st: &mut State, at: Pos, i: usize, args: &Vec<ExprId>) -> Result<ir::ExprId, Diag> {
+    let ty = Type::Struct(i);
+    let n = field_count(st, i);
+    if args.len() != n {
+        let msg = format!("{} needs {}, one for each field, but gets {}", quoted(st, ty), counted(n, "value"), args.len());
+        return fail(at, msg);
+    }
+    let mut parts = Vec::new();
+    for k in 0..n {
+        let v = expr::value(ast, st, args[k])?;
+        if let Some((name, field)) = field_of(st, i, k) {
+            let who = format!("the field `{}`", name);
+            parts.push(types::fit(st, expr::start(ast, args[k]), v, field, who.as_str())?);
+        }
+    }
+    Ok(node(st, ty, Kind::Make(parts)))
+}
+
+/// An initializer for what is called `who` and has type `ty`. A value that doesn't fit is reported at `at`.
+pub fn initializer(ast: &Ast, st: &mut State, at: Pos, id: ExprId, ty: Type, who: &str) -> Result<ir::ExprId, Diag> {
+    let e = expr::get(ast, id)?;
+    let items = match &e.kind {
+        ExprKind::List(items) => items,
+        _ => {
+            let v = expr::value(ast, st, id)?;
+            return types::fit(st, at, v, ty, who);
+        }
+    };
+    let count = match ty {
+        Type::Vector(_, n) => n as usize,
+        Type::Matrix(c, _) => c as usize,
+        Type::Array(i) if i < st.ir.types.arrays.len() => st.ir.types.arrays[i].1 as usize,
+        Type::Struct(i) => field_count(st, i),
+        _ => {
+            let msg = format!("{} is {}, which takes one value and no `{{ }}`", who, quoted(st, ty));
+            return fail(e.at, msg);
+        }
+    };
+    if items.len() != count {
+        let what = match ty {
+            Type::Matrix(_, _) => "column",
+            _ => "value",
+        };
+        let msg = format!("{} needs {}, but this list has {}", quoted(st, ty), counted(count, what), items.len());
+        return fail(e.at, msg);
+    }
+    let mut parts = Vec::new();
+    for k in 0..count {
+        let part = match ty {
+            Type::Vector(s, _) => Type::Scalar(s),
+            Type::Matrix(_, r) => Type::Vector(Scalar::Float, r),
+            Type::Array(i) => st.ir.types.arrays[i].0,
+            Type::Struct(i) => match field_of(st, i, k) {
+                Some(f) => f.1,
+                None => Type::Void,
+            },
+            _ => Type::Void,
+        };
+        let from = expr::start(ast, items[k]);
+        parts.push(initializer(ast, st, from, items[k], part, "this value of the list")?);
+    }
+    Ok(node(st, ty, Kind::Make(parts)))
+}

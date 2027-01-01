@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! A checked shader: every name is resolved, every type is known and every conversion is written out.
+
+pub type ExprId = usize;
+pub type BlockId = usize;
+/// Index in `Ir::vars`.
+pub type VarId = usize;
+pub type FuncId = usize;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scalar {
+    Bool,
+    Int,
+    Uint,
+    Float,
+}
+
+/// `Vector` has 2 to 4 components, and `Matrix` is columns, then rows.
+/// `Array` and `Struct` are indices in `Types`. Equal types have equal values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Type {
+    Void,
+    Scalar(Scalar),
+    Vector(Scalar, u32),
+    Matrix(u32, u32),
+    Sampler,
+    Array(usize),
+    Struct(usize),
+}
+
+#[derive(Clone, Debug)]
+pub struct StructType {
+    pub name: String,
+    pub fields: Vec<(String, Type)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Types {
+    /// Element and length, each pair once.
+    pub arrays: Vec<(Type, u32)>,
+    pub structs: Vec<StructType>,
+}
+
+impl Types {
+    pub fn new() -> Types {
+        Types { arrays: Vec::new(), structs: Vec::new() }
+    }
+
+    /// The type of `len` elements.
+    pub fn array(&mut self, elem: Type, len: u32) -> Type {
+        for i in 0..self.arrays.len() {
+            if self.arrays[i].0 == elem && self.arrays[i].1 == len {
+                return Type::Array(i);
+            }
+        }
+        self.arrays.push((elem, len));
+        Type::Array(self.arrays.len() - 1)
+    }
+
+    /// GLSL's spelling.
+    pub fn spell(&self, ty: Type) -> String {
+        match ty {
+            Type::Void => "void".to_string(),
+            Type::Sampler => "sampler2D".to_string(),
+            Type::Scalar(s) => scalar_name(s).to_string(),
+            Type::Vector(s, n) => {
+                let letter = match s {
+                    Scalar::Bool => "b",
+                    Scalar::Int => "i",
+                    Scalar::Uint => "u",
+                    Scalar::Float => "",
+                };
+                format!("{}vec{}", letter, n)
+            }
+            Type::Matrix(c, r) => {
+                if c == r {
+                    format!("mat{}", c)
+                } else {
+                    format!("mat{}x{}", c, r)
+                }
+            }
+            Type::Array(i) => match self.arrays.get(i) {
+                Some(a) => self.spell_array(a.0, format!("[{}]", a.1)),
+                None => "array".to_string(),
+            },
+            Type::Struct(i) => match self.structs.get(i) {
+                Some(s) => s.name.clone(),
+                None => "struct".to_string(),
+            },
+        }
+    }
+
+    /// Outermost dimension first, as in `float[3][2]`.
+    fn spell_array(&self, elem: Type, dims: String) -> String {
+        if let Type::Array(i) = elem {
+            if let Some(a) = self.arrays.get(i) {
+                return self.spell_array(a.0, format!("{}[{}]", dims, a.1));
+            }
+        }
+        format!("{}{}", self.spell(elem), dims)
+    }
+}
+
+pub fn scalar_name(s: Scalar) -> &'static str {
+    match s {
+        Scalar::Bool => "bool",
+        Scalar::Int => "int",
+        Scalar::Uint => "uint",
+        Scalar::Float => "float",
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VarKind {
+    /// A function's variable, or a temporary.
+    Local,
+    /// A module's variable that `main` can change. `const` globals are this too.
+    Global,
+    /// A function's parameter that is given a value. It can be changed inside.
+    In,
+    /// `out` and `inout`: the callee gets a pointer to a copy that the caller makes and stores back.
+    Ref,
+    /// A sampler that is a parameter.
+    SamplerRef,
+    /// Index in `Module::inputs`.
+    Input(usize),
+    /// Index in `Module::params`. A `bool` is stored as a number.
+    Param(usize),
+    /// The `vec2` at location 0.
+    Uv,
+    /// The result, `vec4`.
+    Color,
+    FragCoord,
+    Time,
+    Dt,
+    Frame,
+    Res,
+}
+
+#[derive(Clone, Debug)]
+pub struct Var {
+    pub name: String,
+    pub ty: Type,
+    pub kind: VarKind,
+}
+
+/// Works on each component of two operands of one type (scalar, vector or, for arithmetic, matrix).
+/// The shifts allow `int` beside `uint`. Comparisons take scalars and give a `bool`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Op2 {
+    Add,
+    Sub,
+    /// Component-wise, also for matrices.
+    Mul,
+    Div,
+    Mod,
+    Shl,
+    Shr,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    /// `^^` of two `bool`s.
+    Xor,
+    /// Linear algebra. The operands' types say which product it is.
+    MatScale,
+    MatVec,
+    VecMat,
+    MatMat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Op1 {
+    Neg,
+    Not,
+    BitNot,
+}
+
+#[derive(Clone, Debug)]
+pub struct Expr {
+    pub ty: Type,
+    pub kind: Kind,
+}
+
+/// A *place* is a `Var`, or a `Field`, `Index` or `Swizzle` of a place.
+#[derive(Clone, Debug)]
+pub enum Kind {
+    /// A scalar's bits: an `f32`'s, an `int`'s, or 0 and 1.
+    Const(u32),
+    /// Every component 0.
+    Zero,
+    Var(VarId),
+    Field(ExprId, u32),
+    /// Element of an array, column of a matrix or component of a vector. The index is `int` or `uint`.
+    Index(ExprId, ExprId),
+    /// Components of a vector, 1 to 4. Distinct where it is a place that is written.
+    Swizzle(ExprId, Vec<u32>),
+    Un(Op1, ExprId),
+    Bin(Op2, ExprId, ExprId),
+    /// Are two values of one type equal in every part, or, if the flag is set, is any part unequal.
+    Equal(ExprId, ExprId, bool),
+    /// `&&`, or `||` if the flag is set. The second operand may not run.
+    Logic(ExprId, ExprId, bool),
+    /// Only one of the last two runs.
+    Cond(ExprId, ExprId, ExprId),
+    /// Changes the scalar type of a scalar or a vector.
+    Convert(ExprId),
+    /// A scalar in every component of a vector or a matrix.
+    Splat(ExprId),
+    /// Of a vector or a matrix: all components of the scalars, vectors and matrices in order, of which the first ones
+    /// that are needed count. They already have its scalar type. Of an array or a struct: one value for each part.
+    Make(Vec<ExprId>),
+    /// A matrix with a scalar on its diagonal.
+    Diagonal(ExprId),
+    /// A matrix from another, with the identity where that has nothing.
+    Resize(ExprId),
+    /// Place, value. Gives the value.
+    Assign(ExprId, ExprId),
+    /// Place, temporary, new value, wants old. Reads the place into the temporary, computes the new value, which can
+    /// read the temporary, and stores it. The place's indices run once. Gives the new value, or the old one.
+    Modify(ExprId, VarId, ExprId, bool),
+    /// The arguments for `VarKind::Ref` parameters are places. Those for `SamplerRef` are a `Var`.
+    Call(FuncId, Vec<ExprId>),
+    Builtin(Builtin, Vec<ExprId>),
+    Comma(ExprId, ExprId),
+}
+
+/// What a library function compiles to. Its arguments are converted to its parameters' types, with scalars spread
+/// where GLSL.std.450 needs vectors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Builtin {
+    /// An instruction of GLSL.std.450 on all arguments.
+    Ext(u32),
+    /// A core instruction with result on all arguments, such as `OpDot`, `OpTranspose`, `OpIsNan`, `OpFOrdLessThan`.
+    Core(u32),
+    SmoothStep,
+    /// x - y * floor(x / y)
+    Mod,
+    /// `mix(x, y, bool)`: picks from y where true.
+    Pick,
+    /// Value and out place of the same type: `modf`.
+    Modf,
+    /// Value and out place of `int`s: `frexp`.
+    Frexp,
+    /// `OpBitcast`
+    Bits,
+    /// `equal(bvec, bvec)` and `notEqual`.
+    SameBool,
+    DifferBool,
+    /// Sampler, `vec2`. Every sample is at level 0. The coordinate of a projection is already divided.
+    Sample,
+    /// Sampler, `vec2`, constant or computed `ivec2` offset in texels.
+    SampleOffset,
+    /// Sampler, `ivec2`: clamped to the edge.
+    Fetch,
+    /// Sampler: gives `ivec2`.
+    Size,
+}
+
+#[derive(Clone, Debug)]
+pub enum Stmt {
+    Expr(ExprId),
+    /// A local variable starts: with this value, or 0.
+    Start(VarId, Option<ExprId>),
+    Block(BlockId),
+    If(ExprId, BlockId, Option<BlockId>),
+    Loop(Loop),
+    /// Selector (`int` or `uint`), then sections in order. Each falls into the next.
+    Switch(ExprId, Vec<Section>),
+    Break,
+    Continue,
+    Return(Option<ExprId>),
+    Discard,
+}
+
+/// `cond` runs before each turn, or after it if `is_do`. `step` runs after each turn, also after `continue`.
+/// `is_capped` loops end after 65536 turns.
+#[derive(Clone, Debug)]
+pub struct Loop {
+    pub cond: Option<ExprId>,
+    pub step: Option<ExprId>,
+    pub body: BlockId,
+    pub is_do: bool,
+    pub is_capped: bool,
+}
+
+/// `labels` are bits.
+#[derive(Clone, Debug)]
+pub struct Section {
+    pub labels: Vec<u32>,
+    pub is_default: bool,
+    pub body: BlockId,
+}
+
+/// `params` are variables of kind `In`, `Ref` or `SamplerRef`. A function calls only earlier ones.
+#[derive(Clone, Debug)]
+pub struct Func {
+    pub name: String,
+    pub ret: Type,
+    pub params: Vec<VarId>,
+    pub body: BlockId,
+}
+
+/// `ty` is `float`, `vec2` to `vec4`, `int` or `bool`.
+#[derive(Clone, Debug)]
+pub struct ParamInfo {
+    pub name: String,
+    pub ty: Type,
+    pub def: [f32; 4],
+    pub min: f32,
+    pub max: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Ir {
+    pub types: Types,
+    pub vars: Vec<Var>,
+    pub exprs: Vec<Expr>,
+    pub blocks: Vec<Vec<Stmt>>,
+    /// Callees first. Functions that nothing calls may be left out.
+    pub funcs: Vec<Func>,
+    /// Values for globals, in order, before `main`'s body. The others start at 0.
+    pub globals: Vec<(VarId, ExprId)>,
+    pub main: BlockId,
+    pub params: Vec<ParamInfo>,
+    pub inputs: Vec<String>,
+}

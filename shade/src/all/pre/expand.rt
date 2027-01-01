@@ -1,0 +1,515 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Macros: `#define`, `#undef` and expansion. The tokens to read are a stack of lists: the source at the bottom,
+//! above it the replacement of each macro being expanded. A macro is not expanded again while its list is open.
+
+use super::lex::{self, Names};
+use super::{punct_text, Kind, PTok, Punct};
+use super::super::ast::{fail, Pos};
+use super::super::Diag;
+
+const MAX_DEPTH: usize = 64;
+/// Most tokens that the source may turn into.
+const MAX_OUT: usize = 1000000;
+/// Most tokens that expansion may write or move in all.
+const MAX_WORK: usize = 4000000;
+const MAX_PARAMS: usize = 256;
+const NONE: usize = usize::MAX;
+
+const LINE: u32 = 0;
+const FILE: u32 = 1;
+const VERSION: u32 = 2;
+const DEFINED: u32 = 3;
+
+struct Macro {
+    func: bool,
+    params: usize,
+    body: Vec<PTok>,
+    /// Is its replacement being read.
+    busy: bool,
+}
+
+struct Frame {
+    toks: Vec<PTok>,
+    i: usize,
+    mac: usize,
+}
+
+struct Arg {
+    raw: Vec<PTok>,
+    done: Vec<PTok>,
+    expanded: bool,
+}
+
+pub(super) struct Expander {
+    pub(super) names: Names,
+    macros: Vec<Macro>,
+    /// By name: the number of its macro, or `NONE`.
+    of: Vec<usize>,
+    work: usize,
+}
+
+fn is_punct(t: &PTok, p: Punct) -> bool {
+    t.kind == Kind::Punct(p)
+}
+
+fn copy(toks: &[PTok]) -> Vec<PTok> {
+    let mut v = Vec::new();
+    for t in toks {
+        v.push(*t);
+    }
+    v
+}
+
+fn too_large<T>(at: Pos) -> Result<T, Diag> {
+    fail(at, String::from("macro expansion is too large (over 1000000 tokens)"))
+}
+
+impl Expander {
+    pub(super) fn new() -> Expander {
+        let mut names = Names::new();
+        names.id("__LINE__");
+        names.id("__FILE__");
+        names.id("__VERSION__");
+        names.id("defined");
+        Expander { names, macros: Vec::new(), of: Vec::new(), work: 0 }
+    }
+
+    fn lookup(&self, id: u32) -> usize {
+        let i = id as usize;
+        if i < self.of.len() {
+            self.of[i]
+        } else {
+            NONE
+        }
+    }
+
+    fn set(&mut self, id: u32, mac: usize) {
+        while self.of.len() < self.names.count() {
+            self.of.push(NONE);
+        }
+        let i = id as usize;
+        if i < self.of.len() {
+            self.of[i] = mac;
+        }
+    }
+
+    pub(super) fn known(&self, id: u32) -> bool {
+        id == LINE || id == FILE || id == VERSION || self.lookup(id) != NONE
+    }
+
+    /// The name that `#ifdef` asks about.
+    pub(super) fn is_defined(&self, at: Pos, rest: &[PTok]) -> Result<bool, Diag> {
+        if rest.len() > 0 {
+            if let Kind::Ident(id) = rest[0].kind {
+                return Ok(self.known(id));
+            }
+        }
+        fail(at, String::from("expected a macro name after `#ifdef` or `#ifndef`"))
+    }
+
+    /// The text of a token.
+    pub(super) fn spell(&self, t: &PTok) -> String {
+        match t.kind {
+            Kind::Ident(id) | Kind::Num(id) => self.names.text(id),
+            Kind::Punct(p) => String::from(punct_text(p)),
+            Kind::Hash => String::from("#"),
+            Kind::Paste => String::from("##"),
+            Kind::Other(c) => match char::from_u32(c) {
+                Some(ch) => format!("{}", ch),
+                Option::None => String::from("?"),
+            },
+            _ => String::new(),
+        }
+    }
+
+    pub(super) fn spell_line(&self, toks: &[PTok]) -> String {
+        let mut s = String::new();
+        for t in toks {
+            if t.space && s.len() > 0 {
+                s.push(' ');
+            }
+            s.push_str(self.spell(t).as_str());
+        }
+        s
+    }
+
+    /// The name after `#define` or `#undef`.
+    fn macro_name(&self, at: Pos, rest: &[PTok]) -> Result<u32, Diag> {
+        if rest.len() > 0 {
+            if let Kind::Ident(id) = rest[0].kind {
+                let text = self.names.text(id);
+                if id <= DEFINED || text.as_str().starts_with("GL_") {
+                    return fail(rest[0].at, format!("`{}` is a reserved name; pick another macro name", text));
+                }
+                return Ok(id);
+            }
+        }
+        fail(at, String::from("expected a macro name after `#define` or `#undef`"))
+    }
+
+    pub(super) fn undef(&mut self, at: Pos, rest: &[PTok]) -> Result<(), Diag> {
+        let id = self.macro_name(at, rest)?;
+        self.set(id, NONE);
+        Ok(())
+    }
+
+    /// The parameter names of a function-like macro; `rest[1]` is its `(`. Also returns where the body starts.
+    fn params(&self, rest: &[PTok]) -> Result<(Vec<u32>, usize), Diag> {
+        let mut list = Vec::new();
+        let mut i = 2;
+        if i < rest.len() && is_punct(&rest[i], Punct::RParen) {
+            return Ok((list, i + 1));
+        }
+        while i + 1 < rest.len() {
+            let id = match rest[i].kind {
+                Kind::Ident(id) => id,
+                _ => return fail(rest[i].at, String::from("expected a parameter name (macros with `...` are not supported)")),
+            };
+            if list.len() >= MAX_PARAMS {
+                return fail(rest[i].at, String::from("a macro can have at most 256 parameters"));
+            }
+            for &other in &list {
+                if other == id {
+                    return fail(rest[i].at, format!("parameter `{}` is used twice", self.names.text(id)));
+                }
+            }
+            list.push(id);
+            if is_punct(&rest[i + 1], Punct::RParen) {
+                return Ok((list, i + 2));
+            }
+            if !is_punct(&rest[i + 1], Punct::Comma) {
+                return fail(rest[i + 1].at, String::from("expected `,` or `)` in the macro's parameters"));
+            }
+            i += 2;
+        }
+        fail(rest[1].at, String::from("the macro's parameter list is never closed; add `)`"))
+    }
+
+    pub(super) fn define(&mut self, at: Pos, rest: &[PTok]) -> Result<(), Diag> {
+        let id = self.macro_name(at, rest)?;
+        let func = rest.len() > 1 && is_punct(&rest[1], Punct::LParen) && !rest[1].space;
+        let (params, start) = if func { self.params(rest)? } else { (Vec::new(), 1) };
+        let mut body = Vec::new();
+        for i in start..rest.len() {
+            let mut t = rest[i];
+            t.range = Option::None;
+            if i == start {
+                t.space = false;
+            }
+            if t.kind == Kind::Hash {
+                return fail(t.at, String::from("`#` inside a macro is not supported"));
+            }
+            if t.kind == Kind::Paste && (i == start || i + 1 == rest.len()) {
+                return fail(t.at, String::from("`##` needs something on both sides"));
+            }
+            if let Kind::Ident(name) = t.kind {
+                for k in 0..params.len() {
+                    if params[k] == name {
+                        t.kind = Kind::Param(k);
+                    }
+                }
+            }
+            body.push(t);
+        }
+        let old = self.lookup(id);
+        if old != NONE {
+            if !same(&self.macros[old], func, params.len(), &body) {
+                return fail(rest[0].at, format!("`{}` is already defined differently; `#undef` it first", self.names.text(id)));
+            }
+            return Ok(());
+        }
+        let mac = self.macros.len();
+        self.macros.push(Macro { func, params: params.len(), body, busy: false });
+        self.set(id, mac);
+        Ok(())
+    }
+
+    fn spend(&mut self, n: usize, at: Pos) -> Result<(), Diag> {
+        self.work = self.work.saturating_add(n);
+        if self.work > MAX_WORK {
+            return too_large(at);
+        }
+        Ok(())
+    }
+
+    /// Closes the lists that are used up.
+    fn drop_finished(&mut self, stack: &mut Vec<Frame>) {
+        while stack.len() > 0 {
+            let n = stack.len() - 1;
+            if stack[n].i < stack[n].toks.len() {
+                return;
+            }
+            let mac = stack[n].mac;
+            if mac != NONE {
+                self.macros[mac].busy = false;
+            }
+            stack.pop();
+        }
+    }
+
+    fn read(&mut self, stack: &mut Vec<Frame>) -> Option<PTok> {
+        self.drop_finished(stack);
+        if stack.len() == 0 {
+            return Option::None;
+        }
+        let n = stack.len() - 1;
+        let i = stack[n].i;
+        let mut t = stack[n].toks[i];
+        stack[n].i = i + 1;
+        if let Kind::Ident(id) = t.kind {
+            let mac = self.lookup(id);
+            if mac != NONE && self.macros[mac].busy {
+                t.painted = true;
+            }
+        }
+        Some(t)
+    }
+
+    fn next_is_paren(&mut self, stack: &mut Vec<Frame>) -> bool {
+        self.drop_finished(stack);
+        if stack.len() == 0 {
+            return false;
+        }
+        let n = stack.len() - 1;
+        is_punct(&stack[n].toks[stack[n].i], Punct::LParen)
+    }
+
+    /// `defined X` or `defined(X)` in a condition.
+    fn defined(&mut self, stack: &mut Vec<Frame>, at: Pos) -> Result<bool, Diag> {
+        let mut t = self.read(stack);
+        let mut paren = false;
+        if let Some(p) = t {
+            if is_punct(&p, Punct::LParen) {
+                paren = true;
+                t = self.read(stack);
+            }
+        }
+        let id = match t {
+            Some(t) => match t.kind {
+                Kind::Ident(id) => id,
+                _ => return fail(at, String::from("expected a macro name after `defined`")),
+            },
+            Option::None => return fail(at, String::from("expected a macro name after `defined`")),
+        };
+        if paren {
+            let close = match self.read(stack) {
+                Some(t) => is_punct(&t, Punct::RParen),
+                Option::None => false,
+            };
+            if !close {
+                return fail(at, String::from("expected `)` after `defined(name`"));
+            }
+        }
+        Ok(self.known(id))
+    }
+
+    /// The arguments of a call of a function-like macro; the `(` is next.
+    fn arguments(&mut self, stack: &mut Vec<Frame>, name: &PTok) -> Result<Vec<Arg>, Diag> {
+        self.read(stack);
+        let mut args = Vec::new();
+        let mut current = Vec::new();
+        let mut open: usize = 0;
+        loop {
+            let t = match self.read(stack) {
+                Some(t) => t,
+                Option::None => return fail(name.at, format!("the call of macro `{}` has no closing `)`", self.spell(name))),
+            };
+            self.spend(1, name.at)?;
+            if open == 0 && is_punct(&t, Punct::RParen) {
+                break;
+            }
+            if open == 0 && is_punct(&t, Punct::Comma) {
+                args.push(Arg { raw: current, done: Vec::new(), expanded: false });
+                current = Vec::new();
+                continue;
+            }
+            if is_punct(&t, Punct::LParen) {
+                open += 1;
+            } else if is_punct(&t, Punct::RParen) {
+                open -= 1;
+            }
+            current.push(t);
+        }
+        args.push(Arg { raw: current, done: Vec::new(), expanded: false });
+        Ok(args)
+    }
+
+    /// Puts one token that `##` makes of two into `out`.
+    fn paste(&mut self, out: &mut Vec<PTok>, right: PTok, at: Pos) -> Result<(), Diag> {
+        let left = match out.pop() {
+            Some(t) => t,
+            Option::None => return fail(at, String::from("`##` needs something on both sides")),
+        };
+        if left.kind == Kind::Empty {
+            out.push(right);
+            return Ok(());
+        }
+        if right.kind == Kind::Empty {
+            out.push(left);
+            return Ok(());
+        }
+        let mut text = self.spell(&left);
+        text.push_str(self.spell(&right).as_str());
+        let b = text.as_str().as_bytes();
+        self.spend(b.len(), at)?;
+        if b.len() > lex::MAX_NAME {
+            return fail(at, String::from("`##` makes a name that is longer than 1024 characters"));
+        }
+        let (kind, len) = lex::one(b, 0, &mut self.names);
+        let bad = match kind {
+            Kind::Other(_) => true,
+            _ => len != b.len(),
+        };
+        if bad || (b.len() > 1 && b[0] == b'/' && (b[1] == b'/' || b[1] == b'*')) {
+            return fail(at, format!("`##` makes `{}`, which is not one token", text));
+        }
+        out.push(PTok { kind, at, space: left.space, bol: false, painted: false, range: Option::None });
+        Ok(())
+    }
+
+    fn expand_arg(&mut self, arg: &mut Arg, level: usize, cond: bool, at: Pos) -> Result<(), Diag> {
+        if arg.expanded {
+            return Ok(());
+        }
+        self.spend(arg.raw.len(), at)?;
+        let input = copy(&arg.raw);
+        let mut done = Vec::new();
+        self.expand(input, level + 1, cond, &mut done)?;
+        arg.done = done;
+        arg.expanded = true;
+        Ok(())
+    }
+
+    /// The tokens that replace a use of macro `mac` at `at`.
+    fn replace(&mut self, mac: usize, args: &mut Vec<Arg>, level: usize, cond: bool, at: Pos) -> Result<Vec<PTok>, Diag> {
+        let n = self.macros[mac].body.len();
+        self.spend(n + 1, at)?;
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let t = self.macros[mac].body[i];
+            let pasting = t.kind == Kind::Paste;
+            if pasting {
+                i += 1;
+            }
+            let mut b = self.macros[mac].body[i];
+            let glued = pasting || (i + 1 < n && self.macros[mac].body[i + 1].kind == Kind::Paste);
+            b.at = at;
+            let mut piece = Vec::new();
+            if let Kind::Param(k) = b.kind {
+                if k < args.len() {
+                    if !glued {
+                        self.expand_arg(&mut args[k], level, cond, at)?;
+                    }
+                    let from = if glued { &args[k].raw } else { &args[k].done };
+                    for a in from {
+                        piece.push(*a);
+                    }
+                }
+                if piece.len() == 0 && glued {
+                    b.kind = Kind::Empty;
+                    piece.push(b);
+                }
+            } else {
+                piece.push(b);
+            }
+            self.spend(piece.len(), at)?;
+            for k in 0..piece.len() {
+                if pasting && k == 0 {
+                    self.paste(&mut out, piece[0], at)?;
+                } else {
+                    out.push(piece[k]);
+                }
+            }
+            i += 1;
+        }
+        let mut kept = Vec::new();
+        for t in &out {
+            if t.kind != Kind::Empty {
+                kept.push(*t);
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Expands the macro `mac`, named by `t`, onto the stack, or puts `t` out if this is no use of it.
+    fn invoke(&mut self, stack: &mut Vec<Frame>, t: PTok, mac: usize, level: usize, cond: bool, out: &mut Vec<PTok>) -> Result<(), Diag> {
+        let mut args = Vec::new();
+        if self.macros[mac].func {
+            if !self.next_is_paren(stack) {
+                out.push(t);
+                return Ok(());
+            }
+            args = self.arguments(stack, &t)?;
+            let want = self.macros[mac].params;
+            let none = want == 0 && args.len() == 1 && args[0].raw.len() == 0;
+            if !none && args.len() != want {
+                let got = args.len();
+                return fail(t.at, format!("macro `{}` takes {} argument{}, found {}", self.spell(&t), want, if want == 1 { "" } else { "s" }, got));
+            }
+        }
+        if stack.len() + level > MAX_DEPTH {
+            return fail(t.at, String::from("macros are nested more than 64 deep"));
+        }
+        let toks = self.replace(mac, &mut args, level, cond, t.at)?;
+        self.macros[mac].busy = true;
+        stack.push(Frame { toks, i: 0, mac });
+        Ok(())
+    }
+
+    /// Expands `input` onto `out`. `cond` is set in a `#if`, where `defined` is an operator.
+    pub(super) fn expand(&mut self, input: Vec<PTok>, level: usize, cond: bool, out: &mut Vec<PTok>) -> Result<(), Diag> {
+        if level > MAX_DEPTH {
+            let at = if input.len() > 0 { input[0].at } else { Pos { line: 1, col: 1 } };
+            return fail(at, String::from("macros are nested more than 64 deep"));
+        }
+        let mut stack = Vec::new();
+        stack.push(Frame { toks: input, i: 0, mac: NONE });
+        loop {
+            let mut t = match self.read(&mut stack) {
+                Some(t) => t,
+                Option::None => return Ok(()),
+            };
+            if let Kind::Ident(id) = t.kind {
+                if cond && id == DEFINED {
+                    let yes = self.defined(&mut stack, t.at)?;
+                    t.kind = Kind::Num(self.names.id(if yes { "1" } else { "0" }));
+                } else if id == LINE || id == FILE || id == VERSION {
+                    let value = if id == LINE {
+                        format!("{}", t.at.line)
+                    } else if id == FILE {
+                        String::from("0")
+                    } else {
+                        String::from("460")
+                    };
+                    t.kind = Kind::Num(self.names.id(value.as_str()));
+                } else {
+                    let mac = self.lookup(id);
+                    if mac != NONE && !t.painted {
+                        self.invoke(&mut stack, t, mac, level, cond, out)?;
+                        if out.len() > MAX_OUT {
+                            return too_large(t.at);
+                        }
+                        continue;
+                    }
+                }
+            }
+            if out.len() >= MAX_OUT {
+                return too_large(t.at);
+            }
+            out.push(t);
+        }
+    }
+}
+
+fn same(m: &Macro, func: bool, params: usize, body: &Vec<PTok>) -> bool {
+    if m.func != func || m.params != params || m.body.len() != body.len() {
+        return false;
+    }
+    for i in 0..body.len() {
+        if m.body[i].kind != body[i].kind || m.body[i].space != body[i].space {
+            return false;
+        }
+    }
+    true
+}

@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! What the shader exchanges with the host: `uniform`, `in` and `out` variables.
+
+use super::super::ast::{fail, Ast, Declarator, VarDecl};
+use super::super::fold;
+use super::super::ir;
+use super::super::ir::{ParamInfo, Scalar, Type, VarKind};
+use super::super::Diag;
+use super::{expr, make, quoted, scope, types, variable, Access, State, What};
+
+const MAX_INPUTS: usize = 16;
+const MAX_PARAMS: usize = 256;
+
+pub fn uniform(ast: &Ast, st: &mut State, d: &VarDecl) -> Result<(), Diag> {
+    for v in &d.names {
+        let name = v.name.as_str();
+        let elem = types::base(ast, st, v.ty.at, v.ty.name.as_str())?;
+        if !v.ty.dims.is_empty() {
+            let msg = format!("`uniform` arrays such as `{}` are not supported. Declare one `uniform` for each element", name);
+            return fail(v.at, msg);
+        }
+        if elem == Type::Sampler {
+            sampler(st, v)?;
+            continue;
+        }
+        if let Some(var) = scope::host_value(st, name) {
+            if v.init.is_none() && st.ir.vars[var].ty == elem {
+                scope::declare(st, v.at, name, What::Var(var))?;
+                continue;
+            }
+        }
+        param(ast, st, v, elem, d.range)?;
+    }
+    Ok(())
+}
+
+fn sampler(st: &mut State, v: &Declarator) -> Result<(), Diag> {
+    if v.init.is_some() {
+        return fail(v.at, format!("the sampler `{}` can't have a value. The host connects an image to it", v.name));
+    }
+    let index = st.ir.inputs.len();
+    if index >= MAX_INPUTS {
+        return fail(v.at, format!("`{}` is one image too many: a shader can have at most {}", v.name, MAX_INPUTS));
+    }
+    let var = variable(st, v.name.as_str(), Type::Sampler, VarKind::Input(index), Access::Sampler);
+    scope::declare(st, v.at, v.name.as_str(), What::Var(var))?;
+    st.ir.inputs.push(v.name.clone());
+    Ok(())
+}
+
+fn is_param_type(ty: Type) -> bool {
+    match ty {
+        Type::Scalar(Scalar::Uint) | Type::Void => false,
+        Type::Scalar(_) | Type::Vector(Scalar::Float, _) => true,
+        _ => false,
+    }
+}
+
+fn param(ast: &Ast, st: &mut State, v: &Declarator, ty: Type, range: Option<(f32, f32)>) -> Result<(), Diag> {
+    if !is_param_type(ty) {
+        let hint = match ty {
+            Type::Scalar(_) => "Use `uniform int`, and `uint(..)` where you need it",
+            Type::Vector(_, _) => "Use one `uniform int` or `uniform bool` for each component",
+            Type::Matrix(_, _) => "Use one `uniform vec4` for each column",
+            _ => "Use one `uniform` for each value in it",
+        };
+        let msg = format!(
+            "`uniform` `{}` can't be {}, only `float`, `vec2`, `vec3`, `vec4`, `int`, `bool` or `sampler2D`. {}",
+            v.name,
+            quoted(st, ty),
+            hint
+        );
+        return fail(v.at, msg);
+    }
+    let index = st.ir.params.len();
+    if index >= MAX_PARAMS {
+        return fail(v.at, format!("`{}` is one `uniform` too many: a shader can have at most {}", v.name, MAX_PARAMS));
+    }
+    let mut def: [f32; 4] = [0.0; 4];
+    if let Some(init) = v.init {
+        let who = format!("`{}`", v.name);
+        let x = make::initializer(ast, st, v.at, init, ty, who.as_str())?;
+        def = default_value(st, v, x, ty)?;
+    }
+    let count = types::components(st, ty) as usize;
+    let (min, max) = limits(v, ty, &def, count, range)?;
+    let var = variable(st, v.name.as_str(), ty, VarKind::Param(index), Access::Uniform);
+    scope::declare(st, v.at, v.name.as_str(), What::Var(var))?;
+    st.ir.params.push(ParamInfo { name: v.name.clone(), ty, def, min, max });
+    Ok(())
+}
+
+fn default_value(st: &State, v: &Declarator, x: ir::ExprId, ty: Type) -> Result<[f32; 4], Diag> {
+    let mut def: [f32; 4] = [0.0; 4];
+    if !expr::is_constant(st, x) {
+        let msg = format!("the default of `{}` can't depend on anything that changes. Use numbers and `const` values", v.name);
+        return fail(v.at, msg);
+    }
+    let bits = match fold::fold(&st.ir, &st.consts, x) {
+        Some(bits) => bits,
+        None => {
+            return fail(v.at, format!("the default of `{}` is too complex to compute here. Write the number", v.name));
+        }
+    };
+    let s = match fold::scalar(ty) {
+        Some(s) => s,
+        None => Scalar::Float,
+    };
+    for i in 0..bits.len() {
+        if i < 4 {
+            let x = f32::from_bits(fold::cast(bits[i], s, Scalar::Float));
+            if x.is_nan() || x.is_infinite() {
+                return fail(v.at, format!("the default of `{}` is not a finite number. Is there a division by 0?", v.name));
+            }
+            def[i] = x;
+        }
+    }
+    Ok(def)
+}
+
+/// The range that the host offers.
+fn limits(v: &Declarator, ty: Type, def: &[f32; 4], count: usize, range: Option<(f32, f32)>) -> Result<(f32, f32), Diag> {
+    if ty == Type::Scalar(Scalar::Bool) {
+        return Ok((0.0, 1.0));
+    }
+    let (lo, hi) = match range {
+        Some(r) => r,
+        None => {
+            let mut lo: f32 = 0.0;
+            let mut hi: f32 = 1.0;
+            for i in 0..count {
+                if i < 4 && def[i] < lo {
+                    lo = def[i];
+                }
+                if i < 4 && def[i] > hi {
+                    hi = def[i];
+                }
+            }
+            return Ok((lo, hi));
+        }
+    };
+    if !(lo <= hi) {
+        return fail(v.at, format!("the range of `{}` in the comment runs backwards: {} to {}. Swap the numbers", v.name, lo, hi));
+    }
+    for i in 0..count {
+        if i < 4 && !(lo <= def[i] && def[i] <= hi) {
+            if v.init.is_none() {
+                let msg = format!("`{}` needs a value such as `= {}`, because 0 is outside its range {} to {}", v.name, lo, lo, hi);
+                return fail(v.at, msg);
+            }
+            let msg = format!("the default of `{}`, {}, is outside its range {} to {}", v.name, def[i], lo, hi);
+            return fail(v.at, msg);
+        }
+    }
+    Ok((lo, hi))
+}
+
+fn plain_type(ast: &Ast, st: &mut State, v: &Declarator) -> Result<Type, Diag> {
+    types::resolve(ast, st, &v.ty, v.at)
+}
+
+/// `in vec2 name;`
+pub fn input(ast: &Ast, st: &mut State, d: &VarDecl) -> Result<(), Diag> {
+    for v in &d.names {
+        let name = v.name.as_str();
+        let ty = plain_type(ast, st, v)?;
+        if name == "gl_FragCoord" && ty == Type::Vector(Scalar::Float, 4) {
+            continue;
+        }
+        if ty != Type::Vector(Scalar::Float, 2) {
+            let msg = format!(
+                "the input `{}` can't be {}. The only input is the position in the image, a `vec2` from 0 to 1",
+                name,
+                quoted(st, ty)
+            );
+            return fail(v.at, msg);
+        }
+        if let Some(first) = &st.input {
+            let msg = format!("there is only one input, and `{}` already is it. Use that in place of `{}`", first, name);
+            return fail(v.at, msg);
+        }
+        no_value(v, "input")?;
+        let var = st.uv;
+        scope::declare(st, v.at, name, What::Var(var))?;
+        // A declared one is no longer called the host's.
+        st.info[var].access = Access::Input;
+        st.input = Some(v.name.clone());
+    }
+    Ok(())
+}
+
+fn no_value(v: &Declarator, what: &str) -> Result<(), Diag> {
+    if v.init.is_some() {
+        return fail(v.at, format!("the {} `{}` can't have a value here", what, v.name));
+    }
+    Ok(())
+}
+
+/// `out vec4 name;`
+pub fn output(ast: &Ast, st: &mut State, d: &VarDecl) -> Result<(), Diag> {
+    for v in &d.names {
+        let name = v.name.as_str();
+        let ty = plain_type(ast, st, v)?;
+        if ty != Type::Vector(Scalar::Float, 4) {
+            let msg = format!("the output `{}` must be a `vec4` (red, green, blue, alpha), but this is {}", name, quoted(st, ty));
+            return fail(v.at, msg);
+        }
+        if let Some(first) = &st.output {
+            let msg = format!("a shader has only one output, and `{}` already is it. Remove `{}`", first, name);
+            return fail(v.at, msg);
+        }
+        if st.uses_frag_color {
+            let msg = format!("this shader already writes to `gl_FragColor`. Use only that, or only `{}`", name);
+            return fail(v.at, msg);
+        }
+        no_value(v, "output")?;
+        let var = st.color;
+        scope::declare(st, v.at, name, What::Var(var))?;
+        st.output = Some(v.name.clone());
+    }
+    Ok(())
+}

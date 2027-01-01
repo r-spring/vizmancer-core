@@ -23,9 +23,10 @@ fn is(p: &Param, name: &str, ty: Ty, off: u32, def: [f32; 4], min: f32, max: f32
 }
 
 fn params() -> u32 {
-    let src = "param a: f1\nparam b: f2 = 0.5\nparam c: f3 = (1, 2, -3)\nparam d: f1 = 2 in 1..4\n\
-               param e: f4 = (0, 0, 0, 1) in -1..1\nparam f: i1 = 7\nparam g: b1 = true\nparam h: f3\n\
-               input left\ninput right\nout { left(uv) + right(uv) }";
+    let src = "uniform float a;\nuniform vec2 b = vec2(0.5);\nuniform vec3 c = vec3(1, 2, -3);\n\
+               uniform float d = 2.0; // 1..4 how fast\nuniform vec4 e = vec4(0, 0, 0, 1); // -1 to 1\n\
+               uniform int f = 3 + 4;\nuniform bool g = true;\nuniform vec3 h;\n\
+               uniform sampler2D left, right;\nvoid main() { gl_FragColor = texture(left, uv) + texture(right, uv) * d; }";
     let m = match compile(src) {
         Ok(m) => m,
         Err(d) => {
@@ -59,21 +60,27 @@ fn repeat(piece: &str, n: usize) -> String {
 
 /// Sources that would exhaust the stack or the device, had they no limit.
 fn limits() -> u32 {
-    let deep = format!("out {{ f4({}1{}) }}", repeat("(", 50000), repeat(")", 50000));
-    let long = format!("out {{ f4(1{}) }}", repeat(" + 1", 50000));
-    let signs = format!("out {{ f4({}1) }}", repeat("-", 50000));
-    let huge = format!("out {{ f4(1) }}{}", repeat(" ", 1 << 20));
+    let deep = format!("void main() {{ float a = {}1{}; }}", repeat("(", 50000), repeat(")", 50000));
+    let long = format!("void main() {{ float a = 1{}; }}", repeat(" + 1", 50000));
+    let signs = format!("void main() {{ float a = {}1; }}", repeat("- ", 50000));
+    let huge = format!("void main() {{ }}{}", repeat(" ", 1 << 20));
     let mut many = String::new();
     for i in 0..257 {
-        many.push_str(&format!("param p{}: f1\n", i));
+        many.push_str(&format!("uniform float p{};\n", i));
     }
-    many.push_str("out { f4(1) }");
+    many.push_str("void main() {}");
+    let mut textures = String::new();
+    for i in 0..17 {
+        textures.push_str(&format!("uniform sampler2D t{};\n", i));
+    }
+    textures.push_str("void main() {}");
     let mut failed = expect(compile(deep.as_str()).is_err(), "deep parentheses");
     failed += expect(compile(long.as_str()).is_err(), "long sum");
     failed += expect(compile(signs.as_str()).is_err(), "many signs");
     failed += expect(compile(huge.as_str()).is_err(), "source over 1 MiB");
     failed += expect(compile(many.as_str()).is_err(), "257 parameters");
-    let fine = format!("out {{ f4(1{}) }}", repeat(" + 1", 100));
+    failed += expect(compile(textures.as_str()).is_err(), "17 textures");
+    let fine = format!("void main() {{ float a = 1{}; }}", repeat(" + 1", 100));
     failed + expect(compile(fine.as_str()).is_ok(), "a sum of 101")
 }
 

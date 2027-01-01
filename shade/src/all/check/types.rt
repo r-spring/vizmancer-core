@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Types as written, their sizes, structs, and implicit conversions (S4.1).
+
+use super::super::ast::{fail, Ast, Declarator, ExprId, ExprKind, Pos, TypeRef};
+use super::super::fold;
+use super::super::ir;
+use super::super::ir::{Kind, Scalar, StructType, Type};
+use super::super::Diag;
+use super::{expr, habits, node, quoted, scope, ty_of, State, What};
+
+/// Limit on the components of one type.
+const MAX_COMPONENTS: u32 = 65536;
+
+fn vector_of(letter: &str, s: Scalar, name: &str) -> Option<Type> {
+    let rest = name.strip_prefix(letter)?;
+    match rest {
+        "vec2" => Some(Type::Vector(s, 2)),
+        "vec3" => Some(Type::Vector(s, 3)),
+        "vec4" => Some(Type::Vector(s, 4)),
+        _ => None,
+    }
+}
+
+/// The type that a keyword names.
+pub fn keyword(name: &str) -> Option<Type> {
+    match name {
+        "void" => return Some(Type::Void),
+        "bool" => return Some(Type::Scalar(Scalar::Bool)),
+        "int" => return Some(Type::Scalar(Scalar::Int)),
+        "uint" => return Some(Type::Scalar(Scalar::Uint)),
+        "float" => return Some(Type::Scalar(Scalar::Float)),
+        "sampler2D" => return Some(Type::Sampler),
+        "mat2" | "mat2x2" => return Some(Type::Matrix(2, 2)),
+        "mat3" | "mat3x3" => return Some(Type::Matrix(3, 3)),
+        "mat4" | "mat4x4" => return Some(Type::Matrix(4, 4)),
+        "mat2x3" => return Some(Type::Matrix(2, 3)),
+        "mat2x4" => return Some(Type::Matrix(2, 4)),
+        "mat3x2" => return Some(Type::Matrix(3, 2)),
+        "mat3x4" => return Some(Type::Matrix(3, 4)),
+        "mat4x2" => return Some(Type::Matrix(4, 2)),
+        "mat4x3" => return Some(Type::Matrix(4, 3)),
+        _ => {}
+    }
+    if let Some(t) = vector_of("", Scalar::Float, name) {
+        return Some(t);
+    }
+    if let Some(t) = vector_of("i", Scalar::Int, name) {
+        return Some(t);
+    }
+    if let Some(t) = vector_of("u", Scalar::Uint, name) {
+        return Some(t);
+    }
+    vector_of("b", Scalar::Bool, name)
+}
+
+/// The type of a name alone, without array dimensions.
+pub fn base(ast: &Ast, st: &State, at: Pos, name: &str) -> Result<Type, Diag> {
+    if let Some(t) = keyword(name) {
+        return Ok(t);
+    }
+    match scope::lookup(st, name) {
+        Some(What::Struct(i)) => Ok(Type::Struct(i)),
+        Some(What::Var(_)) => fail(at, format!("`{}` is a variable here, not a type", name)),
+        Some(What::Funcs(_)) => fail(at, format!("`{}` is a function, not a type", name)),
+        None => fail(at, habits::unknown_type(ast, st, name)),
+    }
+}
+
+/// Number of components of a type.
+pub fn components(st: &State, ty: Type) -> u32 {
+    match ty {
+        Type::Scalar(_) => 1,
+        Type::Vector(_, n) => n,
+        Type::Matrix(c, r) => c.saturating_mul(r),
+        Type::Array(i) => match st.ir.types.arrays.get(i) {
+            Some(a) => components(st, a.0).saturating_mul(a.1),
+            None => 0,
+        },
+        Type::Struct(i) => match st.struct_sizes.get(i) {
+            Some(n) => *n,
+            None => 0,
+        },
+        _ => 0,
+    }
+}
+
+/// Array of arrays of `elem`, outermost dimension first.
+pub fn array_of(st: &mut State, at: Pos, elem: Type, dims: &Vec<u32>) -> Result<Type, Diag> {
+    if dims.is_empty() {
+        return Ok(elem);
+    }
+    if elem == Type::Void {
+        return fail(at, "there are no arrays of `void`".to_string());
+    }
+    if elem == Type::Sampler {
+        return fail(at, "arrays of samplers are not supported. Declare one `uniform sampler2D` for each image".to_string());
+    }
+    let mut ty = elem;
+    let mut i = dims.len();
+    while i > 0 {
+        i -= 1;
+        if components(st, ty).saturating_mul(dims[i]) > MAX_COMPONENTS {
+            let msg = format!("this array is too big: it may hold at most {} numbers in all", MAX_COMPONENTS);
+            return fail(at, msg);
+        }
+        ty = st.ir.types.array(ty, dims[i]);
+    }
+    Ok(ty)
+}
+
+/// The value of an array's size (S4.1.9).
+fn array_size(ast: &Ast, st: &mut State, id: ExprId) -> Result<u32, Diag> {
+    let at = expr::start(ast, id);
+    let v = expr::value(ast, st, id)?;
+    let ty = ty_of(st, v);
+    if ty != Type::Scalar(Scalar::Int) && ty != Type::Scalar(Scalar::Uint) {
+        return fail(at, format!("an array's size must be a whole number, but this is {}", quoted(st, ty)));
+    }
+    let n = match expr::constant_bits(st, v) {
+        Some(n) => n,
+        None => {
+            let msg = "an array's size must be known when the shader is compiled: use a number, a `#define` or a `const int`";
+            return fail(at, msg.to_string());
+        }
+    };
+    if n == 0 || (ty == Type::Scalar(Scalar::Int) && (n as i32) < 0) {
+        return fail(at, format!("an array's size must be at least 1, but this is {}", n as i32));
+    }
+    Ok(n)
+}
+
+/// The dimensions of a type as written, `None` where it is `[]`.
+pub fn dimensions(ast: &Ast, st: &mut State, ty: &TypeRef) -> Result<Vec<Option<u32>>, Diag> {
+    let mut out = Vec::new();
+    for d in &ty.dims {
+        out.push(match d {
+            Some(id) => Some(array_size(ast, st, *id)?),
+            None => None,
+        });
+    }
+    Ok(out)
+}
+
+/// The type of a parameter, a result or a field, which must have all its sizes.
+pub fn resolve(ast: &Ast, st: &mut State, ty: &TypeRef, at: Pos) -> Result<Type, Diag> {
+    let elem = base(ast, st, ty.at, ty.name.as_str())?;
+    let mut dims = Vec::new();
+    for d in &dimensions(ast, st, ty)? {
+        match d {
+            Some(n) => dims.push(*n),
+            None => return fail(at, "this array needs a size here, such as `[4]`".to_string()),
+        }
+    }
+    array_of(st, at, elem, &dims)
+}
+
+/// Declares `Ast::structs[i]` in the innermost scope (S4.1.8).
+pub fn declare_struct(ast: &Ast, st: &mut State, i: usize) -> Result<(), Diag> {
+    let s = match ast.structs.get(i) {
+        Some(s) => s,
+        None => return fail(super::START, "broken syntax tree".to_string()),
+    };
+    let mut fields: Vec<(String, Type)> = Vec::new();
+    let mut size: u32 = 0;
+    for f in &s.fields {
+        let ty = field_type(ast, st, f)?;
+        size = size.saturating_add(components(st, ty));
+        if size > MAX_COMPONENTS {
+            return fail(f.at, format!("`{}` is too big: it may hold at most {} numbers in all", s.name, MAX_COMPONENTS));
+        }
+        fields.push((f.name.clone(), ty));
+    }
+    if let Some(k) = twice(&fields) {
+        return fail(s.fields[k].at, format!("`{}` already has a field called `{}`", s.name, fields[k].0));
+    }
+    if fields.is_empty() {
+        return fail(s.at, format!("`{}` needs at least one field", s.name));
+    }
+    st.ir.types.structs.push(StructType { name: s.name.clone(), fields });
+    st.struct_sizes.push(size);
+    let index = st.ir.types.structs.len() - 1;
+    if s.name.is_empty() {
+        return Ok(());
+    }
+    scope::declare(st, s.at, s.name.as_str(), What::Struct(index))
+}
+
+fn field_type(ast: &Ast, st: &mut State, f: &Declarator) -> Result<Type, Diag> {
+    let ty = resolve(ast, st, &f.ty, f.at)?;
+    if f.init.is_some() {
+        return fail(f.at, format!("the field `{}` can't have a value here. Give values where you make the struct", f.name));
+    }
+    match ty {
+        Type::Void => fail(f.at, format!("the field `{}` can't be `void`", f.name)),
+        Type::Sampler => {
+            let msg = format!("the field `{}` can't be a sampler. Declare it as `uniform sampler2D {};`", f.name, f.name);
+            fail(f.at, msg)
+        }
+        _ => Ok(ty),
+    }
+}
+
+/// Index of the first field whose name an earlier one has. `fields` can be long, so they are bucketed.
+fn twice(fields: &Vec<(String, Type)>) -> Option<usize> {
+    let mut heads: Vec<usize> = vec![scope::END; 256];
+    let mut older: Vec<usize> = Vec::new();
+    for i in 0..fields.len() {
+        let mut h: usize = 0;
+        for b in fields[i].0.as_bytes() {
+            h = h.wrapping_mul(31).wrapping_add(*b as usize);
+        }
+        h %= 256;
+        let mut k = heads[h];
+        while k < i {
+            if fields[k].0 == fields[i].0 {
+                return Some(i);
+            }
+            k = older[k];
+        }
+        older.push(heads[h]);
+        heads[h] = i;
+    }
+    None
+}
+
+/// Fills the `[]` of a declaration from its initializer. `value` is the checked initializer, unless it is a list.
+pub fn infer(
+    ast: &Ast,
+    st: &mut State,
+    at: Pos,
+    dims: &Vec<Option<u32>>,
+    init: ExprId,
+    value: Option<ir::ExprId>,
+) -> Result<Vec<u32>, Diag> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut list = init;
+    let mut ty = Type::Void;
+    if let Some(v) = value {
+        ty = ty_of(st, v);
+    }
+    for d in dims {
+        let found = if ty != Type::Void {
+            match ty {
+                Type::Array(i) if i < st.ir.types.arrays.len() => {
+                    let a = st.ir.types.arrays[i];
+                    ty = a.0;
+                    a.1
+                }
+                _ => {
+                    let msg = format!("this array's value has fewer dimensions than its type: got {}", quoted(st, ty));
+                    return fail(at, msg);
+                }
+            }
+        } else {
+            let items = match &expr::get(ast, list)?.kind {
+                ExprKind::List(items) => items,
+                _ => return fail(at, "this array needs a size, such as `[4]`".to_string()),
+            };
+            if items.is_empty() {
+                return fail(at, "this array needs a size or at least one value".to_string());
+            }
+            list = items[0];
+            if !expr::is_list(ast, list) {
+                let v = expr::value(ast, st, list)?;
+                ty = ty_of(st, v);
+            }
+            items.len() as u32
+        };
+        out.push(match d {
+            Some(n) => *n,
+            None => found,
+        });
+    }
+    Ok(out)
+}
+
+// Conversions
+
+fn promotes(from: Scalar, to: Scalar) -> bool {
+    match (from, to) {
+        (Scalar::Int, Scalar::Uint) | (Scalar::Int, Scalar::Float) | (Scalar::Uint, Scalar::Float) => true,
+        _ => from == to,
+    }
+}
+
+/// Is a value of type `from` accepted where `to` is wanted (S4.1.10)?
+pub fn widens(from: Type, to: Type) -> bool {
+    match (from, to) {
+        (Type::Scalar(a), Type::Scalar(b)) => promotes(a, b),
+        (Type::Vector(a, n), Type::Vector(b, m)) => n == m && promotes(a, b),
+        _ => from == to,
+    }
+}
+
+/// The type like `ty` with components of type `s`. A matrix stays.
+pub fn with_scalar(ty: Type, s: Scalar) -> Type {
+    match ty {
+        Type::Scalar(_) => Type::Scalar(s),
+        Type::Vector(_, n) => Type::Vector(s, n),
+        _ => ty,
+    }
+}
+
+/// Changes the scalar type of a scalar or a vector, as a constructor does.
+pub fn cast(st: &mut State, id: ir::ExprId, s: Scalar) -> ir::ExprId {
+    let from = ty_of(st, id);
+    let to = with_scalar(from, s);
+    if from == to {
+        return id;
+    }
+    if let (Some(old), Kind::Const(bits)) = (fold::scalar(from), &st.ir.exprs[id].kind) {
+        let new = fold::cast(*bits, old, s);
+        return node(st, to, Kind::Const(new));
+    }
+    node(st, to, Kind::Convert(id))
+}
+
+/// The value as type `to`, if it is accepted there.
+pub fn convert(st: &mut State, id: ir::ExprId, to: Type) -> Option<ir::ExprId> {
+    let from = ty_of(st, id);
+    if from == Type::Void || !widens(from, to) {
+        return None;
+    }
+    match fold::scalar(to) {
+        Some(s) => Some(cast(st, id, s)),
+        None => Some(id),
+    }
+}
+
+/// What to write so that a value of type `from` fits `to`. Starts with ". ", or is empty.
+pub fn advice(st: &State, from: Type, to: Type) -> String {
+    let name = st.ir.types.spell(to);
+    let text = match (from, to) {
+        (Type::Scalar(_), Type::Scalar(_)) | (Type::Scalar(_), Type::Vector(_, _)) => format!("Write `{}(..)` around it", name),
+        (Type::Scalar(_), Type::Matrix(_, _)) => format!("`{}(x)` makes one with x on its diagonal", name),
+        (Type::Vector(_, _), Type::Scalar(_)) => "Pick one component, such as `.x`".to_string(),
+        (Type::Vector(a, n), Type::Vector(b, m)) => {
+            if n == m {
+                format!("Write `{}(..)` around it", name)
+            } else if n > m {
+                let picks = if m == 2 { ".xy" } else { ".xyz" };
+                if promotes(a, b) {
+                    format!("Pick the components you want, such as `{}`", picks)
+                } else {
+                    format!("Write `{}(..)` around it, which takes the first {}", name, m)
+                }
+            } else {
+                let one = if b == Scalar::Bool { "false" } else if m == 4 { "1.0" } else { "0.0" };
+                let mut more = String::new();
+                for _i in n..m {
+                    more.push_str(", ");
+                    more.push_str(one);
+                }
+                format!("Add the missing components, such as `{}(..{})`", name, more)
+            }
+        }
+        _ => return String::new(),
+    };
+    format!(". {}", text)
+}
+
+/// Converts a value to the type that `who` needs, or says why it doesn't fit.
+pub fn fit(st: &mut State, at: Pos, id: ir::ExprId, to: Type, who: &str) -> Result<ir::ExprId, Diag> {
+    match convert(st, id, to) {
+        Some(v) => Ok(v),
+        None => {
+            let from = ty_of(st, id);
+            fail(at, format!("{} must be {}, but this is {}{}", who, quoted(st, to), quoted(st, from), advice(st, from, to)))
+        }
+    }
+}

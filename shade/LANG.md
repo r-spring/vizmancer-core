@@ -1,81 +1,49 @@
-# shade LANG v1
-purpose=fragment shader source -> SPIR-V 1.3 (Vulkan 1.3); api=INTERFACES.md##shade; sources=SOURCES.md
-impl: lex.rt(text->Tok) parse.rt(Tok->ast) check.rt(types) emit.rt(ast+types->asm) asm.rt(SPIR-V words) builtin.rt(fn table) vs.rt(fullscreen_vs)
+# shade LANG v2 = subset of GLSL 4.60 fragment shaders + conveniences
+purpose=GLSL fragment source -> SPIR-V 1.3 (Vulkan 1.3); api=INTERFACES.md##shade; norm=Khronos GLSL 4.60.8 (S x.y = its section); anything not listed here behaves as the spec says or is refused with a message
+goal=artists paste common fragment shaders (desktop GL, compat profile, ES 1.00/3.00) and run them with few or no edits; every refusal names the thing and says in plain words what to change
+impl: pre.rt(text->tokens, preprocessor) parse.rt(tokens->ast.rt) check.rt(ast->ir.rt, names+types) builtin.rt(function overloads) fold.rt(constants) emit.rt(ir->SPIR-V) asm.rt(words) vs.rt
 
-## lex
-utf8 src; non-ASCII only in comments; tab/CR/space=blank; `#`..eol=comment
-NL=token; also `;`; dropped inside ( ) [ ]; dropped after: binary op `,` `(` `[` `{` `->` `=` `op=` `:` `..` and or not in; runs collapse
-ident=[A-Za-z_][A-Za-z0-9_]*  int=[0-9]+  float=[0-9]+'.'[0-9]+(e[+-]?[0-9]+)? | [0-9]+e[+-]?[0-9]+   (`0..8` lexes 0 .. 8; `1.` `.5` invalid)
-kw: input param fn out let var if else for in while break continue return and or not true false
-int>2147483647 err; float not finite as f32 err
-Diag col=1-based byte column; pos=first byte of offending token; eof pos=1 past last byte; pos: binary op wrong types=the operator; swizzle=its letters; wrong arg=the arg; param decl=its name; else first token of the expr
+## host interface
+sampler: `uniform sampler2D name;` -> Module.inputs, set0 binding 1.. in declaration order (`a, b` lists ok)
+param: `uniform T name [= const];` T in float vec2 vec3 vec4 int bool -> Module.params, set0 binding0 std140
+param default: initializer = constant expression (S4.3.3, implicit conv ok), omitted=0/false
+param range: comment on the declaration's last line, first thing in it `LO..HI` or `LO to HI`: `uniform float gain = 1.0; // 0..4` ; `uniform vec3 tint = vec3(1); // 0 to 2 colour of glow`. applies to every declarator of that declaration. omitted: lo=min(0,def..) hi=max(1,def..). LO<=HI and defs inside else err. ignored on bool/samplers. other comments = plain comments
+host values, no declaration needed; a `uniform` of same name+type without initializer = the host value; any other declaration of the name, in any scope, hides it (an initializer or another type makes it a param): float time (s) ; float dt (s) ; int frame ; vec2 res (px) ; vec2 uv (0..1, 0,0=bottom-left)
+in: at most one `in|varying vec2 NAME;` (any name, opt. layout/interpolation qualifiers) = uv ; other `in` refused
+out: `out vec4 NAME;` (any name, at most one) or gl_FragColor / gl_FragData[0] (compat) ; starts (0,0,0,0)
+gl_FragCoord: vec4 px, y up, .z=0 .w=1 ; gl_FragDepth, other gl_* refused
+layout(...) parsed, content ignored ; explicit binding/set/location never change the order above
+Param std140: float int bool align4 size4; vec2 8/8; vec3 16/12; vec4 16/16; ubo_len round up 16; 0 if none. host writes f32 LE / i32 / bool u32 0|1. Param.def: int,bool as f32; unused 0
 
-## grammar (EBNF; NL* allowed after `{` and before `}`)
-file   = {NL|top} ; exactly one out
-top    = "input" ident | "param" ident ":" type ["=" const] ["in" num ".." num] | "fn" ident "(" [p{"," p}] ")" "->" type block | "out" block      ; each top ends NL|eof
-p      = ident ":" type
-type   = f1|f2|f3|f4|i1|b1          (idents, reserved as names)
-num    = ["-"] (int|float)
-const  = num | "true" | "false" | "(" num {"," num} ")"
-block  = "{" [stmt {NL stmt}] "}"
-stmt   = ("let"|"var") ident [":" type] "=" expr | ident ["." swz] ("="|"+="|"-="|"*="|"/=") expr | "for" ident "in" expr ".." expr block | "while" expr block | "break" | "continue" | "return" expr | expr
-expr   = or ; or=and{"or" and} ; and=cmp{"and" cmp} ; cmp=add[("=="|"!="|"<"|"<="|">"|">=") add]
-add    = mul{("+"|"-") mul} ; mul=un{("*"|"/"|"//"|"%") un} ; un=("-"|"not") un | post ; post=prim{"." swz}
-prim   = int | float | "true" | "false" | ident | ident "(" [expr{"," expr}] ")" | "(" expr ")" | if
-if     = "if" expr block ["else" (block|if)]      ; `else` on same line as `}`
-swz    = 1..4 of xyzw | 1..4 of rgba (no mixing)
+## preprocessor (S3.3)
+#version N [core|compatibility|es] first or anywhere: accepted, ignored ; #extension, #pragma, #line ignored ; #error -> Diag
+#define object+function-like (incl. ## no; `#` no), #undef, #if #ifdef #ifndef #elif #else #endif, defined, int expr ; __LINE__ __FILE__=0 __VERSION__=460 ; GL_ES undefined ; line continuation `\`
+unknown name in #if = 0 ; same #define twice ok, a different one err ; range = first comment after the `;` on its line, else plain
+limits: name|number 1024 chars, macro params 256, expansion work 4M tokens, array dims 32
+macro expansion result <=1M tokens, depth <=64 ; tokens from a macro carry position of its use
 
-## limits
-src<=1MiB nest(expr tree depth, incl. operator chains; blocks)<=200 inputs<=16 params<=256 fn params<=16 while<=65536 iterations then exits
+## accepted
+types: void bool int uint float, [biu]vec2..4, mat2..4 matCxR, arrays (sized, or sized by initializer; arrays of arrays), structs (opt. with declarators), sampler2D as uniform or function parameter (passed on whole)
+qualifiers: const in out inout uniform varying ; ignored: precision statements, lowp mediump highp, flat smooth noperspective centroid, invariant, precise, layout(...)
+literals S4.1.3-4: dec octal hex, u, floats with f/F, `1.` `.5` ; 
+expr S5: all operators incl ++ -- op= ?: && || ^^ bit ops shifts % , ; swizzles xyzw rgba stpq, also as lvalue ; .length() ; array/struct/matrix/vector constructors ; {..} initializer lists ; == != on every type but samplers ; short circuit and ?: evaluate only what is chosen
+stmt S6: decl (lists), expr, if else, for while do (no declaration in while/for condition), switch (fallthrough), break continue return discard, blocks
+functions: overloads, prototypes, in/out/inout/const params (copied), arrays+structs as params/results ; recursion refused ; `for` body and its header, and a function's body and params, share a scope ; user fn may redefine a builtin's signature
+globals: const, plain (initializer any expr; set at start of main in order)
+implicit conv S4.1.10: int->uint, int|uint->float, same for vectors
+uninitialized variables = 0
+builtins S8 (float genType unless said): radians degrees sin cos tan asin acos atan(1,2) sinh cosh tanh asinh acosh atanh ; pow exp log exp2 log2 sqrt inversesqrt ; abs sign floor trunc round roundEven ceil fract mod min max clamp mix(float, bool selector) step smoothstep isnan isinf fma modf ldexp frexp floatBitsToInt floatBitsToUint intBitsToFloat uintBitsToFloat (int/uint overloads for abs sign min max clamp mix) ; length distance dot cross normalize faceforward reflect refract ; matrixCompMult outerProduct transpose determinant inverse ; lessThan.. equal notEqual any all not ; bitCount bitfieldReverse bitfieldExtract bitfieldInsert findLSB findMSB ; packUnorm2x16 packSnorm2x16 packUnorm4x8 packSnorm4x8 packHalf2x16 + unpack* ; dFdx dFdy fwidth + Fine/Coarse
+  textures(sampler2D): texture(s,p[,bias]) textureLod textureGrad textureOffset textureLodOffset texelFetch texelFetchOffset textureSize textureProj ; compat texture2D texture2DLod texture2DProj ; no mipmaps: lod/bias/grad args evaluated then lod 0 used
+smoothstep: falling edges ok, equal edges give 0 or 1 by side
 
-## types
-f1..f4=f32 scalar/vec; i1=i32; b1=bool. widen: i1->f1 implicit everywhere f1 wanted; no other implicit conv
-scope: names unique per scope; inner scope may shadow; fn/input/param/global/builtin names share top scope, not redefinable at top; `fn` visible only after its definition (no recursion); params immutable; inputs usable only as `src(uv)`, texel, size
+## deviations
+while, do, for without condition: stop after 65536 turns ; for with condition: no cap
+int / and % by 0: divisor 0 acts as 1 ; INT_MIN/-1 wraps ; float->int out of range clamps ; index out of range clamps to the array/vector/matrix
+texelFetch outside clamps to the edge
+nesting (blocks+expr tree) <=200 ; src <=1MiB ; samplers <=16 ; params <=256 ; array total <=65536 components ; ids <=4194303
 
-## semantics
-block value=last stmt if expr, else none. out block value: f4 (f3 -> alpha 1); fn block value=declared type; `return` allowed only in fn, `break|continue` only in loop; stmt after return/break/continue in same block=err
-non-final expr stmt must be `if` (value dropped, must be none or never) else err "unused value"
-if expr: cond b1; value used => both arms, types join(same | i1,f1->f1); arm ending in return/break/continue takes the other arm's type
-if as final stmt without else => none
-for: i1 bounds evaluated once, `a..b` excludes b, var immutable
-and/or: both sides evaluated (exprs pure)
-+ - * /: (fN,fN) (fN,f1) (f1,fN)->fN ; i1,i1->i1 for + - * (wrap); `/` always float; `//` `%` : i1,i1->i1 floor div/mod, b==0 acts as 1; `%` on floats=floor mod, broadcast as above; `//` i1 only
-cmp: i1|f1 -> b1 ; == != also b1,b1
-assign: target var; `v.swz = e` distinct components; e type = swz width; op= is `t = t op e`
-conv/ctor: f1(i1|f1|b1) i1(f1|i1|b1)(f->i truncates, clamps to range, nan unspecified) b1(i1|f1|b1)(!=0) ; f2..f4(args f*: widths sum to N, or single f1 splat)
-swizzle on f2..f4 only, component must exist
-unspecified value: pow x<0; sqrt/log <0; asin/acos |x|>1; normalize(0); x/0 per IEEE driver
+## refused with advice
+other samplers/images, uniform of other types (uint, ivec, mat, struct, array), interface/uniform/buffer blocks, double/dvec, atomics, subroutine, attribute, gl_FragDepth, 2nd out, recursion, #include, geometry/compute things, missing main, `mainImage`-style files without main: say to add `void main()`
 
-## globals (immutable)
-uv:f2 (0,0=bottom-left, v up) time:f1 dt:f1 frame:i1 res:f2 pi:f1 tau:f1
-
-## builtins (G=f1..f4; "bc"=f1 arg broadcasts to widest)
-G->G: sign abs floor ceil fract round(half even) trunc sin cos tan asin acos atan sinh cosh tanh exp log exp2 log2 sqrt invsqrt radians degrees dx dy ; sat(clamp 0..1)
-i1->i1: abs sign
-bc: min max atan2 pow step(edge,x) clamp(x,lo,hi) mix(a,b,t) smoothstep(e0,e1,x; falling edges ok, equal edges unspecified) ; min max clamp also all-i1->i1
-len(G)->f1 dist(G,G)->f1 dot(G,G)->f1 cross(f3,f3)->f3 norm(G)->G reflect(i,n)->G refract(i,n,eta:f1)->G
-rot(v:f2,a:f1)->f2 = (x cos a - y sin a, x sin a + y cos a) ; counterclockwise
-luma(f3)->f1 = dot(c,(0.2126,0.7152,0.0722))
-IN(p:f2)->f4 for each input IN: sampler filter/wrap set by host, lod 0 ; texel(IN,x:i1,y:i1)->f4 clamped to edge, y=0 is the bottom row ; size(IN)->f2 pixels
-
-## params
-def omitted=0 (b1 false); scalar def splats to fN; tuple arity=N; range default lo=min(0,def..) hi=max(1,def..); range must lo<=hi, every def component in range; b1 no range
-Module.params order=declaration; Param.off std140: f1,i1,b1 align4 size4; f2 8/8; f3 16/12; f4 16/16; ubo_len=round up 16; 0 if no params
-host writes: f*=f32 LE; i1=i32; b1=u32 0|1 ; Param.def: i1,b1 stored as f32 value; unused comps 0
-Module.inputs[k] -> set0 binding k+1; params -> set0 binding0
-
-## example
-```
-input src
-param gain: f1 = 1 in 0..4
-param tint: f3 = (1, 0.5, 0.25)
-fn ring(p: f2, r: f1) -> f1 {
-  smoothstep(0.02, 0, abs(len(p) - r))
-}
-out {
-  let p = (uv * 2 - 1) * f2(res.x / res.y, 1)
-  var c = src(uv).rgb * gain
-  for i in 0..4 { c += tint * ring(rot(p, time), i * 0.2 + 0.1) }
-  f4(c, 1)
-}
-```
+## Diag
+col=1-based byte column ; first error only ; pos: binary op wrong types=the operator ; preprocessor=its `#` ; unsupported type=the type ; not assignable=the thing written ; swizzle/field=the name after the dot ; wrong arg/no overload=function name ; unknown name=it ; assignment type=the `=` ; missing main=eof ; declaration=its name ; else first token of expr/stmt ; eof=1 past last byte ; msgs plain english, names in `backticks`, types in GLSL spelling

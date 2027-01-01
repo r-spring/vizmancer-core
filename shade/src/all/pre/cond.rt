@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The value of the integer expression of `#if` and `#elif`. A name that is no macro counts as 0.
+
+use super::expand::Expander;
+use super::lex;
+use super::{Kind, PTok, Punct, Tok};
+use super::super::ast::{fail, Pos};
+use super::super::Diag;
+
+const MAX_DEPTH: u32 = 200;
+
+struct Eval {
+    toks: Vec<PTok>,
+    /// The value of each token that is a number.
+    values: Vec<i32>,
+    i: usize,
+    depth: u32,
+    at: Pos,
+}
+
+/// The binding strength of a binary operator.
+fn strength(p: Punct) -> u32 {
+    match p {
+        Punct::OrOr => 1,
+        Punct::AndAnd => 2,
+        Punct::Pipe => 3,
+        Punct::Caret => 4,
+        Punct::Amp => 5,
+        Punct::EqEq | Punct::Ne => 6,
+        Punct::Lt | Punct::Gt | Punct::Le | Punct::Ge => 7,
+        Punct::Shl | Punct::Shr => 8,
+        Punct::Plus | Punct::Minus => 9,
+        Punct::Star | Punct::Slash | Punct::Percent => 10,
+        _ => 0,
+    }
+}
+
+fn apply(p: Punct, a: i32, b: i32) -> i32 {
+    match p {
+        Punct::OrOr => (a != 0 || b != 0) as i32,
+        Punct::AndAnd => (a != 0 && b != 0) as i32,
+        Punct::Pipe => a | b,
+        Punct::Caret => a ^ b,
+        Punct::Amp => a & b,
+        Punct::EqEq => (a == b) as i32,
+        Punct::Ne => (a != b) as i32,
+        Punct::Lt => (a < b) as i32,
+        Punct::Gt => (a > b) as i32,
+        Punct::Le => (a <= b) as i32,
+        Punct::Ge => (a >= b) as i32,
+        Punct::Shl => a.wrapping_shl(b as u32),
+        Punct::Shr => a.wrapping_shr(b as u32),
+        Punct::Plus => a.wrapping_add(b),
+        Punct::Minus => a.wrapping_sub(b),
+        Punct::Star => a.wrapping_mul(b),
+        Punct::Slash => {
+            if b == 0 {
+                0
+            } else {
+                a.wrapping_div(b)
+            }
+        }
+        Punct::Percent => {
+            if b == 0 {
+                0
+            } else {
+                a.wrapping_rem(b)
+            }
+        }
+        _ => 0,
+    }
+}
+
+impl Eval {
+    fn here(&self) -> Pos {
+        if self.i < self.toks.len() {
+            self.toks[self.i].at
+        } else {
+            self.at
+        }
+    }
+
+    fn punct(&self) -> Option<Punct> {
+        if self.i < self.toks.len() {
+            if let Kind::Punct(p) = self.toks[self.i].kind {
+                return Some(p);
+            }
+        }
+        Option::None
+    }
+
+    fn unary(&mut self, live: bool) -> Result<i32, Diag> {
+        if self.i >= self.toks.len() {
+            return fail(self.at, String::from("the condition of `#if` is incomplete"));
+        }
+        let t = self.toks[self.i];
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return fail(t.at, String::from("the condition of `#if` is nested too deep"));
+        }
+        self.i += 1;
+        let v = match t.kind {
+            Kind::Punct(Punct::Plus) => self.unary(live)?,
+            Kind::Punct(Punct::Minus) => self.unary(live)?.wrapping_neg(),
+            Kind::Punct(Punct::Tilde) => !self.unary(live)?,
+            Kind::Punct(Punct::Bang) => (self.unary(live)? == 0) as i32,
+            Kind::Punct(Punct::LParen) => {
+                let v = self.binary(1, live)?;
+                if self.punct() != Some(Punct::RParen) {
+                    return fail(self.here(), String::from("expected `)` in the condition of `#if`"));
+                }
+                self.i += 1;
+                v
+            }
+            Kind::Ident(_) => 0,
+            Kind::Num(_) => self.values[self.i - 1],
+            _ => return fail(t.at, String::from("expected a number or a name in the condition of `#if`")),
+        };
+        self.depth -= 1;
+        Ok(v)
+    }
+
+    fn binary(&mut self, min: u32, live: bool) -> Result<i32, Diag> {
+        let mut left = self.unary(live)?;
+        loop {
+            let p = match self.punct() {
+                Some(p) => p,
+                Option::None => return Ok(left),
+            };
+            let s = strength(p);
+            if s < min || s == 0 {
+                return Ok(left);
+            }
+            let at = self.here();
+            self.i += 1;
+            let needed = !(p == Punct::AndAnd && left == 0) && !(p == Punct::OrOr && left != 0);
+            let right = self.binary(s + 1, live && needed)?;
+            if live && right == 0 && (p == Punct::Slash || p == Punct::Percent) {
+                return fail(at, String::from("division by zero in the condition of `#if`"));
+            }
+            left = apply(p, left, right);
+        }
+    }
+}
+
+/// Expands and computes the tokens after `#if` or `#elif`.
+pub(super) fn value(pp: &mut Expander, at: Pos, rest: &[PTok]) -> Result<i32, Diag> {
+    let mut input = Vec::new();
+    for t in rest {
+        input.push(*t);
+    }
+    let mut toks = Vec::new();
+    pp.expand(input, 0, true, &mut toks)?;
+    // Numbers are turned into their values first, so that a bad one is found even where it is not used.
+    let mut values = Vec::new();
+    for t in &toks {
+        let mut v = 0;
+        if let Kind::Num(_) = t.kind {
+            v = match lex::number(pp.spell(t).as_str(), t.at)? {
+                Tok::Int(n) => n,
+                Tok::Uint(n) => n as i32,
+                _ => return fail(t.at, String::from("`#if` takes whole numbers only")),
+            };
+        }
+        values.push(v);
+    }
+    if toks.len() == 0 {
+        return fail(at, String::from("expected a condition after `#if` or `#elif`"));
+    }
+    let mut e = Eval { toks, values, i: 0, depth: 0, at };
+    let result = e.binary(1, true)?;
+    if e.i < e.toks.len() {
+        return fail(e.here(), String::from("expected an operator or the end of the line in the condition of `#if`"));
+    }
+    Ok(result)
+}

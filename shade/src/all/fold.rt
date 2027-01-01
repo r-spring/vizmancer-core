@@ -1,0 +1,491 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Computes constant expressions while compiling (GLSL 4.60 section 4.3.3).
+//!
+//! A value is the bits of its components in order: columns of a matrix, elements of an array and fields of a struct
+//! one after the other. Arithmetic follows `LANG.md`: a divisor 0 of whole numbers acts as 1, conversions clamp.
+
+mod library;
+
+use super::ir::{ExprId, Ir, Kind, Op1, Op2, Scalar, Type, VarId};
+
+/// Longer values are not computed.
+pub const MAX_PARTS: usize = 1024;
+
+/// The components of `id`, or `None` if it is not constant or can't be computed here.
+/// `consts` holds the values of `const` variables.
+pub fn fold(ir: &Ir, consts: &[Option<Vec<u32>>], id: ExprId) -> Option<Vec<u32>> {
+    let e = ir.exprs.get(id)?;
+    match &e.kind {
+        Kind::Const(bits) => Some(vec![*bits]),
+        Kind::Zero => Some(vec![0; size_of(ir, e.ty)?]),
+        Kind::Var(_) | Kind::Field(_, _) | Kind::Index(_, _) => part(ir, consts, id),
+        Kind::Swizzle(x, picks) => {
+            let from = fold(ir, consts, *x)?;
+            let mut out = Vec::new();
+            for p in picks {
+                out.push(*from.get(*p as usize)?);
+            }
+            Some(out)
+        }
+        Kind::Un(op, x) => unary(*op, scalar_of(ir, *x)?, &fold(ir, consts, *x)?),
+        Kind::Bin(op, a, b) => {
+            let x = fold(ir, consts, *a)?;
+            let y = fold(ir, consts, *b)?;
+            binary(ir, *op, *a, *b, &x, &y)
+        }
+        Kind::Equal(a, b, differ) => {
+            let x = fold(ir, consts, *a)?;
+            let y = fold(ir, consts, *b)?;
+            let mut kinds = Vec::new();
+            scalars(ir, ir.exprs.get(*a)?.ty, &mut kinds);
+            Some(vec![(same(&kinds, &x, &y) != *differ) as u32])
+        }
+        Kind::Logic(a, b, is_or) => {
+            let x = first(&fold(ir, consts, *a)?)? != 0;
+            if x == *is_or {
+                return Some(vec![x as u32]);
+            }
+            fold(ir, consts, *b)
+        }
+        Kind::Cond(c, yes, no) => {
+            if first(&fold(ir, consts, *c)?)? != 0 {
+                fold(ir, consts, *yes)
+            } else {
+                fold(ir, consts, *no)
+            }
+        }
+        _ => built(ir, consts, id),
+    }
+}
+
+/// The kinds that put a value together from others.
+fn built(ir: &Ir, consts: &[Option<Vec<u32>>], id: ExprId) -> Option<Vec<u32>> {
+    let e = ir.exprs.get(id)?;
+    match &e.kind {
+        Kind::Convert(x) => {
+            let from = scalar_of(ir, *x)?;
+            let to = scalar(e.ty)?;
+            let mut out = Vec::new();
+            for bits in &fold(ir, consts, *x)? {
+                out.push(cast(*bits, from, to));
+            }
+            Some(out)
+        }
+        Kind::Splat(x) => {
+            let one = first(&fold(ir, consts, *x)?)?;
+            Some(vec![one; size_of(ir, e.ty)?])
+        }
+        Kind::Make(parts) => {
+            let size = size_of(ir, e.ty)?;
+            let mut out: Vec<u32> = Vec::new();
+            for p in parts {
+                for bits in &fold(ir, consts, *p)? {
+                    if out.len() < size {
+                        out.push(*bits);
+                    }
+                }
+            }
+            if out.len() == size {
+                Some(out)
+            } else {
+                None
+            }
+        }
+        Kind::Diagonal(x) => {
+            let one = first(&fold(ir, consts, *x)?)?;
+            diagonal(e.ty, one)
+        }
+        Kind::Resize(x) => resize(ir.exprs.get(*x)?.ty, e.ty, &fold(ir, consts, *x)?),
+        Kind::Builtin(op, args) => {
+            let mut values = Vec::new();
+            for a in args {
+                values.push(fold(ir, consts, *a)?);
+            }
+            match args.first() {
+                Some(a) => library::builtin(ir, *op, e.ty, *a, &values),
+                None => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn first(v: &Vec<u32>) -> Option<u32> {
+    let bits = v.get(0)?;
+    Some(*bits)
+}
+
+/// Where a part of a variable is, so that a long constant is not copied for each use.
+fn spot(ir: &Ir, consts: &[Option<Vec<u32>>], id: ExprId) -> Option<(VarId, usize)> {
+    let e = ir.exprs.get(id)?;
+    match &e.kind {
+        Kind::Var(v) => Some((*v, 0)),
+        Kind::Field(x, i) => {
+            let (v, at) = spot(ir, consts, *x)?;
+            Some((v, at.checked_add(field_offset(ir, ir.exprs.get(*x)?.ty, *i)?)?))
+        }
+        Kind::Index(x, i) => {
+            let (v, at) = spot(ir, consts, *x)?;
+            // Only then can the rest be constant.
+            if consts.get(v)?.is_none() {
+                return None;
+            }
+            Some((v, at.checked_add(element_offset(ir, consts, *x, *i)?)?))
+        }
+        _ => None,
+    }
+}
+
+/// A variable, or a field or an element of anything.
+fn part(ir: &Ir, consts: &[Option<Vec<u32>>], id: ExprId) -> Option<Vec<u32>> {
+    let e = ir.exprs.get(id)?;
+    let size = size_of(ir, e.ty)?;
+    if let Some((v, at)) = spot(ir, consts, id) {
+        return match consts.get(v)? {
+            Some(all) => slice(all, at, size),
+            None => None,
+        };
+    }
+    match &e.kind {
+        Kind::Field(x, i) => {
+            let at = field_offset(ir, ir.exprs.get(*x)?.ty, *i)?;
+            slice(&fold(ir, consts, *x)?, at, size)
+        }
+        Kind::Index(x, i) => {
+            let all = fold(ir, consts, *x)?;
+            slice(&all, element_offset(ir, consts, *x, *i)?, size)
+        }
+        _ => None,
+    }
+}
+
+fn slice(all: &Vec<u32>, at: usize, size: usize) -> Option<Vec<u32>> {
+    let mut out = Vec::new();
+    for i in 0..size {
+        out.push(*all.get(at.checked_add(i)?)?);
+    }
+    Some(out)
+}
+
+fn field_offset(ir: &Ir, ty: Type, field: u32) -> Option<usize> {
+    let s = match ty {
+        Type::Struct(i) => ir.types.structs.get(i)?,
+        _ => return None,
+    };
+    let mut at: usize = 0;
+    for i in 0..field as usize {
+        at = at.checked_add(size_of(ir, s.fields.get(i)?.1)?)?;
+    }
+    Some(at)
+}
+
+/// Offset of an element of `x`. An index that is out of range is clamped.
+fn element_offset(ir: &Ir, consts: &[Option<Vec<u32>>], x: ExprId, index: ExprId) -> Option<usize> {
+    let (count, size) = match ir.exprs.get(x)?.ty {
+        Type::Vector(_, n) => (n, 1),
+        Type::Matrix(c, r) => (c, r as usize),
+        Type::Array(i) => {
+            let a = ir.types.arrays.get(i)?;
+            (a.1, size_of(ir, a.0)?)
+        }
+        _ => return None,
+    };
+    let bits = first(&fold(ir, consts, index)?)?;
+    let mut i = bits;
+    if scalar_of(ir, index)? == Scalar::Int && (bits as i32) < 0 {
+        i = 0;
+    }
+    if i >= count {
+        i = count.checked_sub(1)?;
+    }
+    (i as usize).checked_mul(size)
+}
+
+/// Number of components, if it is at most `MAX_PARTS`.
+pub fn size_of(ir: &Ir, ty: Type) -> Option<usize> {
+    let n = match ty {
+        Type::Scalar(_) => 1,
+        Type::Vector(_, n) => n as usize,
+        Type::Matrix(c, r) => (c as usize).checked_mul(r as usize)?,
+        Type::Array(i) => {
+            let a = ir.types.arrays.get(i)?;
+            size_of(ir, a.0)?.checked_mul(a.1 as usize)?
+        }
+        Type::Struct(i) => {
+            let mut sum: usize = 0;
+            for f in &ir.types.structs.get(i)?.fields {
+                sum = sum.checked_add(size_of(ir, f.1)?)?;
+                if sum > MAX_PARTS {
+                    return None;
+                }
+            }
+            sum
+        }
+        _ => return None,
+    };
+    if n <= MAX_PARTS {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+/// The scalar type of a scalar's, a vector's or a matrix's components.
+pub fn scalar(ty: Type) -> Option<Scalar> {
+    match ty {
+        Type::Scalar(s) | Type::Vector(s, _) => Some(s),
+        Type::Matrix(_, _) => Some(Scalar::Float),
+        _ => None,
+    }
+}
+
+fn scalar_of(ir: &Ir, id: ExprId) -> Option<Scalar> {
+    scalar(ir.exprs.get(id)?.ty)
+}
+
+/// The scalar type of each component of a type of at most `MAX_PARTS`.
+fn scalars(ir: &Ir, ty: Type, out: &mut Vec<Scalar>) {
+    match ty {
+        Type::Array(i) => {
+            if let Some(a) = ir.types.arrays.get(i) {
+                for _k in 0..a.1 {
+                    scalars(ir, a.0, out);
+                }
+            }
+        }
+        Type::Struct(i) => {
+            if let Some(s) = ir.types.structs.get(i) {
+                for f in &s.fields {
+                    scalars(ir, f.1, out);
+                }
+            }
+        }
+        _ => {
+            if let (Some(s), Some(n)) = (scalar(ty), size_of(ir, ty)) {
+                for _k in 0..n {
+                    out.push(s);
+                }
+            }
+        }
+    }
+}
+
+fn same(kinds: &Vec<Scalar>, x: &Vec<u32>, y: &Vec<u32>) -> bool {
+    for i in 0..kinds.len() {
+        if i >= x.len() || i >= y.len() {
+            return false;
+        }
+        let equal = if kinds[i] == Scalar::Float { float(x[i]) == float(y[i]) } else { x[i] == y[i] };
+        if !equal {
+            return false;
+        }
+    }
+    true
+}
+
+fn float(bits: u32) -> f32 {
+    f32::from_bits(bits)
+}
+
+/// Converts a component as a constructor such as `int(x)` does.
+pub fn cast(bits: u32, from: Scalar, to: Scalar) -> u32 {
+    if from == to {
+        return bits;
+    }
+    match (from, to) {
+        (Scalar::Float, Scalar::Bool) => (float(bits) != 0.0) as u32,
+        (_, Scalar::Bool) => (bits != 0) as u32,
+        (Scalar::Float, Scalar::Int) => (float(bits) as i32) as u32,
+        (Scalar::Float, Scalar::Uint) => float(bits) as u32,
+        (Scalar::Int, Scalar::Float) => ((bits as i32) as f32).to_bits(),
+        (_, Scalar::Float) => (bits as f32).to_bits(),
+        _ => bits,
+    }
+}
+
+// Operators
+
+fn unary(op: Op1, s: Scalar, x: &Vec<u32>) -> Option<Vec<u32>> {
+    let mut out = Vec::new();
+    for bits in x {
+        out.push(match op {
+            Op1::Neg => {
+                if s == Scalar::Float {
+                    (-float(*bits)).to_bits()
+                } else {
+                    0u32.wrapping_sub(*bits)
+                }
+            }
+            Op1::Not => (*bits == 0) as u32,
+            Op1::BitNot => !*bits,
+        });
+    }
+    Some(out)
+}
+
+fn binary(ir: &Ir, op: Op2, a: ExprId, b: ExprId, x: &Vec<u32>, y: &Vec<u32>) -> Option<Vec<u32>> {
+    let ta = ir.exprs.get(a)?.ty;
+    let tb = ir.exprs.get(b)?.ty;
+    match op {
+        Op2::MatScale => {
+            let (m, k) = if x.len() == 1 { (y, first(x)?) } else { (x, first(y)?) };
+            let mut out = Vec::new();
+            for bits in m {
+                out.push((float(*bits) * float(k)).to_bits());
+            }
+            Some(out)
+        }
+        Op2::MatVec | Op2::VecMat | Op2::MatMat => product(ta, tb, x, y),
+        _ => {
+            if x.len() != y.len() {
+                return None;
+            }
+            let s = scalar(ta)?;
+            let mut out = Vec::new();
+            for i in 0..x.len() {
+                out.push(component(op, s, x[i], y[i])?);
+            }
+            Some(out)
+        }
+    }
+}
+
+/// Columns and rows, where a vector on the left is a row and one on the right is a column.
+fn product(ta: Type, tb: Type, x: &Vec<u32>, y: &Vec<u32>) -> Option<Vec<u32>> {
+    let (inner, rows) = match ta {
+        Type::Matrix(c, r) => (c as usize, r as usize),
+        Type::Vector(_, n) => (n as usize, 1),
+        _ => return None,
+    };
+    let columns = match tb {
+        Type::Matrix(c, _) => c as usize,
+        _ => 1,
+    };
+    let mut out = Vec::new();
+    for c in 0..columns {
+        for r in 0..rows {
+            let mut sum: f32 = 0.0;
+            for k in 0..inner {
+                sum += float(*x.get(k * rows + r)?) * float(*y.get(c * inner + k)?);
+            }
+            out.push(sum.to_bits());
+        }
+    }
+    Some(out)
+}
+
+fn component(op: Op2, s: Scalar, x: u32, y: u32) -> Option<u32> {
+    match s {
+        Scalar::Float => float_component(op, float(x), float(y)),
+        Scalar::Int => match op {
+            Op2::Div => Some(int_div(x as i32, y as i32)),
+            Op2::Mod => {
+                let d = y as i32;
+                // The second would be INT_MIN % -1, which overflows.
+                Some(if d == 0 || d == -1 { 0 } else { (x as i32 % d) as u32 })
+            }
+            Op2::Shr => Some(((x as i32) >> (y & 31)) as u32),
+            Op2::Lt => Some(((x as i32) < (y as i32)) as u32),
+            Op2::Le => Some(((x as i32) <= (y as i32)) as u32),
+            Op2::Gt => Some(((x as i32) > (y as i32)) as u32),
+            Op2::Ge => Some(((x as i32) >= (y as i32)) as u32),
+            _ => uint_component(op, x, y),
+        },
+        Scalar::Uint => uint_component(op, x, y),
+        Scalar::Bool => {
+            if op == Op2::Xor {
+                Some((x != y) as u32)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn int_div(x: i32, y: i32) -> u32 {
+    if y == 0 {
+        x as u32
+    } else if y == -1 {
+        0u32.wrapping_sub(x as u32)
+    } else {
+        (x / y) as u32
+    }
+}
+
+fn float_component(op: Op2, x: f32, y: f32) -> Option<u32> {
+    match op {
+        Op2::Add => Some((x + y).to_bits()),
+        Op2::Sub => Some((x - y).to_bits()),
+        Op2::Mul => Some((x * y).to_bits()),
+        Op2::Div => Some((x / y).to_bits()),
+        Op2::Lt => Some((x < y) as u32),
+        Op2::Le => Some((x <= y) as u32),
+        Op2::Gt => Some((x > y) as u32),
+        Op2::Ge => Some((x >= y) as u32),
+        _ => None,
+    }
+}
+
+fn uint_component(op: Op2, x: u32, y: u32) -> Option<u32> {
+    let out = match op {
+        Op2::Add => x.wrapping_add(y),
+        Op2::Sub => x.wrapping_sub(y),
+        Op2::Mul => x.wrapping_mul(y),
+        Op2::Div => {
+            if y == 0 {
+                x
+            } else {
+                x / y
+            }
+        }
+        Op2::Mod => {
+            if y == 0 {
+                0
+            } else {
+                x % y
+            }
+        }
+        Op2::Shl => x << (y & 31),
+        Op2::Shr => x >> (y & 31),
+        Op2::BitAnd => x & y,
+        Op2::BitOr => x | y,
+        Op2::BitXor => x ^ y,
+        Op2::Lt => (x < y) as u32,
+        Op2::Le => (x <= y) as u32,
+        Op2::Gt => (x > y) as u32,
+        Op2::Ge => (x >= y) as u32,
+        _ => return None,
+    };
+    Some(out)
+}
+
+// Matrices
+
+fn diagonal(ty: Type, one: u32) -> Option<Vec<u32>> {
+    let (columns, rows) = match ty {
+        Type::Matrix(c, r) => (c, r),
+        _ => return None,
+    };
+    let mut out = Vec::new();
+    for c in 0..columns {
+        for r in 0..rows {
+            out.push(if c == r { one } else { 0 });
+        }
+    }
+    Some(out)
+}
+
+fn resize(from: Type, to: Type, x: &Vec<u32>) -> Option<Vec<u32>> {
+    let mut out = diagonal(to, 1.0f32.to_bits())?;
+    if let (Type::Matrix(c0, r0), Type::Matrix(c1, r1)) = (from, to) {
+        for c in 0..c1 {
+            for r in 0..r1 {
+                let at = (c * r1 + r) as usize;
+                if c < c0 && r < r0 && at < out.len() {
+                    out[at] = *x.get((c * r0 + r) as usize)?;
+                }
+            }
+        }
+    }
+    Some(out)
+}

@@ -1,0 +1,408 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Expressions and initializers (GLSL S5).
+
+use super::{words, Parser, MAX_DEPTH};
+use super::super::ast::{fail, BinOp, Expr, ExprId, ExprKind, Pos, TypeRef, UnOp};
+use super::super::pre::{Punct, Tok};
+use super::super::Diag;
+
+/// The operator of `=` (none) or `op=`; the outer `None` means `p` does not assign.
+fn assign_op(p: Punct) -> Option<Option<BinOp>> {
+    let op = match p {
+        Punct::Eq => Option::None,
+        Punct::PlusEq => Some(BinOp::Add),
+        Punct::MinusEq => Some(BinOp::Sub),
+        Punct::StarEq => Some(BinOp::Mul),
+        Punct::SlashEq => Some(BinOp::Div),
+        Punct::PercentEq => Some(BinOp::Mod),
+        Punct::ShlEq => Some(BinOp::Shl),
+        Punct::ShrEq => Some(BinOp::Shr),
+        Punct::AndEq => Some(BinOp::BitAnd),
+        Punct::XorEq => Some(BinOp::BitXor),
+        Punct::OrEq => Some(BinOp::BitOr),
+        _ => return Option::None,
+    };
+    Some(op)
+}
+
+/// A binary operator and its binding strength.
+fn binary_op(p: Punct) -> Option<(u32, BinOp)> {
+    let found = match p {
+        Punct::OrOr => (1, BinOp::Or),
+        Punct::XorXor => (2, BinOp::Xor),
+        Punct::AndAnd => (3, BinOp::And),
+        Punct::Pipe => (4, BinOp::BitOr),
+        Punct::Caret => (5, BinOp::BitXor),
+        Punct::Amp => (6, BinOp::BitAnd),
+        Punct::EqEq => (7, BinOp::Eq),
+        Punct::Ne => (7, BinOp::Ne),
+        Punct::Lt => (8, BinOp::Lt),
+        Punct::Gt => (8, BinOp::Gt),
+        Punct::Le => (8, BinOp::Le),
+        Punct::Ge => (8, BinOp::Ge),
+        Punct::Shl => (9, BinOp::Shl),
+        Punct::Shr => (9, BinOp::Shr),
+        Punct::Plus => (10, BinOp::Add),
+        Punct::Minus => (10, BinOp::Sub),
+        Punct::Star => (11, BinOp::Mul),
+        Punct::Slash => (11, BinOp::Div),
+        Punct::Percent => (11, BinOp::Mod),
+        _ => return Option::None,
+    };
+    Some(found)
+}
+
+/// A binary operator and its left side, while its right side is read.
+struct Waiting {
+    left: ExprId,
+    strength: u32,
+    op: BinOp,
+    at: Pos,
+}
+
+impl Parser {
+    /// A node over children of which the highest has height `below`; `start` is its first token.
+    fn node(&mut self, at: Pos, start: Pos, kind: ExprKind, below: u32) -> Result<ExprId, Diag> {
+        if below + 1 + self.level > MAX_DEPTH {
+            return self.too_deep(at);
+        }
+        self.exprs.push(Expr { at, kind });
+        self.height.push(below + 1);
+        self.starts.push(start);
+        Ok(self.exprs.len() - 1)
+    }
+
+    fn highest(&self, list: &Vec<ExprId>) -> u32 {
+        let mut h = 0;
+        for &e in list {
+            if self.height[e] > h {
+                h = self.height[e];
+            }
+        }
+        h
+    }
+
+    fn higher(&self, a: ExprId, b: ExprId) -> u32 {
+        if self.height[a] > self.height[b] {
+            self.height[a]
+        } else {
+            self.height[b]
+        }
+    }
+
+    /// An expression, with the comma operator.
+    pub(super) fn expression(&mut self) -> Result<ExprId, Diag> {
+        let mut left = self.assignment()?;
+        while self.eat(Punct::Comma) {
+            let right = self.assignment()?;
+            let start = self.starts[left];
+            let h = self.higher(left, right);
+            left = self.node(start, start, ExprKind::Comma(left, right), h)?;
+        }
+        Ok(left)
+    }
+
+    /// An expression without the comma operator.
+    pub(super) fn assignment(&mut self) -> Result<ExprId, Diag> {
+        let (target, plain) = self.conditional()?;
+        let p = match self.punct() {
+            Some(p) => p,
+            Option::None => return Ok(target),
+        };
+        let op = match assign_op(p) {
+            Some(op) => op,
+            Option::None => return Ok(target),
+        };
+        let at = self.pos();
+        if !plain {
+            return fail(at, String::from("the left side of an assignment must be a variable or a part of one"));
+        }
+        self.bump();
+        self.enter()?;
+        let value = self.assignment()?;
+        self.leave();
+        let h = self.higher(target, value);
+        let start = self.starts[target];
+        self.node(at, start, ExprKind::Assign(target, op, value), h)
+    }
+
+    /// `a ? b : c` or less. The flag says that no binary operator was applied outside parentheses.
+    pub(super) fn conditional(&mut self) -> Result<(ExprId, bool), Diag> {
+        let (cond, plain) = self.binary(1)?;
+        if !self.eat(Punct::Question) {
+            return Ok((cond, plain));
+        }
+        self.enter()?;
+        let yes = self.expression()?;
+        self.expect(Punct::Colon)?;
+        let no = self.assignment()?;
+        self.leave();
+        let mut h = self.higher(yes, no);
+        if self.height[cond] > h {
+            h = self.height[cond];
+        }
+        let start = self.starts[cond];
+        let id = self.node(start, start, ExprKind::Cond(cond, yes, no), h)?;
+        Ok((id, false))
+    }
+
+    /// Operators that bind at least as strongly as `min`; all associate to the left. The operators that wait for
+    /// their right side are kept in a list, so that precedence costs no recursion.
+    fn binary(&mut self, min: u32) -> Result<(ExprId, bool), Diag> {
+        let mut right = self.unary()?;
+        let mut waiting = Vec::new();
+        let mut plain = true;
+        loop {
+            let found = match self.punct() {
+                Some(p) => binary_op(p),
+                Option::None => Option::None,
+            };
+            let (strength, op) = match found {
+                Some(f) => f,
+                Option::None => break,
+            };
+            if strength < min {
+                break;
+            }
+            right = self.reduce(&mut waiting, strength, right)?;
+            waiting.push(Waiting { left: right, strength, op, at: self.pos() });
+            self.bump();
+            right = self.unary()?;
+            plain = false;
+        }
+        let id = self.reduce(&mut waiting, 0, right)?;
+        Ok((id, plain))
+    }
+
+    /// Builds the nodes of the waiting operators that bind at least as strongly as `strength`.
+    fn reduce(&mut self, waiting: &mut Vec<Waiting>, strength: u32, right: ExprId) -> Result<ExprId, Diag> {
+        let mut right = right;
+        while waiting.len() > 0 && waiting[waiting.len() - 1].strength >= strength {
+            if let Some(w) = waiting.pop() {
+                let h = self.higher(w.left, right);
+                let start = self.starts[w.left];
+                right = self.node(w.at, start, ExprKind::Bin(w.op, w.left, right), h)?;
+            }
+        }
+        Ok(right)
+    }
+
+    fn unary(&mut self) -> Result<ExprId, Diag> {
+        self.enter()?;
+        let id = match self.punct() {
+            Some(Punct::Inc) => self.prefix_step(true)?,
+            Some(Punct::Dec) => self.prefix_step(false)?,
+            Some(Punct::Plus) => self.prefix(UnOp::Plus)?,
+            Some(Punct::Minus) => self.prefix(UnOp::Neg)?,
+            Some(Punct::Bang) => self.prefix(UnOp::Not)?,
+            Some(Punct::Tilde) => self.prefix(UnOp::BitNot)?,
+            _ => self.postfix()?,
+        };
+        self.leave();
+        Ok(id)
+    }
+
+    fn prefix(&mut self, op: UnOp) -> Result<ExprId, Diag> {
+        let at = self.pos();
+        self.bump();
+        let e = self.unary()?;
+        let h = self.height[e];
+        self.node(at, at, ExprKind::Un(op, e), h)
+    }
+
+    fn prefix_step(&mut self, up: bool) -> Result<ExprId, Diag> {
+        let at = self.pos();
+        self.bump();
+        let e = self.unary()?;
+        let h = self.height[e];
+        self.node(at, at, ExprKind::Step(e, up, true), h)
+    }
+
+    /// Indexing, fields, `.length()`, `++` and `--` after a primary expression.
+    fn postfix(&mut self) -> Result<ExprId, Diag> {
+        let mut e = self.primary()?;
+        loop {
+            let start = self.starts[e];
+            let h = self.height[e];
+            match self.punct() {
+                Some(Punct::LBracket) => {
+                    self.bump();
+                    let index = self.expression()?;
+                    self.expect(Punct::RBracket)?;
+                    let h = self.higher(e, index);
+                    e = self.node(start, start, ExprKind::Index(e, index), h)?;
+                }
+                Some(Punct::Dot) => e = self.member(e)?,
+                Some(Punct::Inc) => {
+                    self.bump();
+                    e = self.node(start, start, ExprKind::Step(e, true, false), h)?;
+                }
+                Some(Punct::Dec) => {
+                    self.bump();
+                    e = self.node(start, start, ExprKind::Step(e, false, false), h)?;
+                }
+                _ => return Ok(e),
+            }
+        }
+    }
+
+    /// `.name` or `.length()` after `e`.
+    fn member(&mut self, e: ExprId) -> Result<ExprId, Diag> {
+        self.bump();
+        let at = self.pos();
+        let name = self.word();
+        if name.len() == 0 {
+            return self.found("a field or swizzle name after `.`");
+        }
+        self.bump();
+        let start = self.starts[e];
+        let h = self.height[e];
+        if !self.is(Punct::LParen) {
+            return self.node(at, start, ExprKind::Field(e, name), h);
+        }
+        if name.as_str() != "length" {
+            return fail(at, format!("`.{}()` is not supported; only `.length()` can be called this way", name));
+        }
+        self.bump();
+        if self.word().as_str() == "void" {
+            self.bump();
+        }
+        self.expect(Punct::RParen)?;
+        self.node(at, start, ExprKind::Length(e), h)
+    }
+
+    fn primary(&mut self) -> Result<ExprId, Diag> {
+        let at = self.pos();
+        let kind = match &self.toks[self.index(0)].tok {
+            Tok::Int(v) => ExprKind::Int(*v),
+            Tok::Uint(v) => ExprKind::Uint(*v),
+            Tok::Float(v) => ExprKind::Float(*v),
+            Tok::Ident(_) => return self.named(),
+            Tok::Op(Punct::LParen) => return self.parenthesized(),
+            Tok::Op(Punct::LBrace) => {
+                return fail(at, String::from("`{ }` can only give a declared variable its value; use a constructor such as `vec3(..)`"));
+            }
+            _ => return self.found("an expression"),
+        };
+        self.bump();
+        self.node(at, at, kind, 0)
+    }
+
+    fn parenthesized(&mut self) -> Result<ExprId, Diag> {
+        let at = self.pos();
+        self.bump();
+        let e = self.expression()?;
+        self.expect(Punct::RParen)?;
+        self.starts[e] = at;
+        Ok(e)
+    }
+
+    /// An expression that starts with a name or a keyword.
+    fn named(&mut self) -> Result<ExprId, Diag> {
+        let at = self.pos();
+        let name = self.word();
+        if name.as_str() == "true" || name.as_str() == "false" {
+            self.bump();
+            return self.node(at, at, ExprKind::Bool(name.as_str() == "true"), 0);
+        }
+        if let Some(msg) = words::refusal(name.as_str()) {
+            return fail(at, msg);
+        }
+        if words::is_type(name.as_str()) {
+            return self.constructor(true);
+        }
+        if words::is_reserved(name.as_str()) {
+            return self.found("an expression");
+        }
+        // An array's constructor: also for an unknown type such as `float3[](..)`.
+        let next = self.punct_at(self.index(1));
+        if next == Some(Punct::LBracket) {
+            let after = self.punct_at(self.after_dims(self.index(1)));
+            if after == Some(Punct::LParen) || self.struct_depth(name.as_str()) > 0 {
+                return self.constructor(false);
+            }
+        }
+        self.bump();
+        if self.is(Punct::LParen) {
+            let args = self.arguments()?;
+            let h = self.highest(&args);
+            return self.node(at, at, ExprKind::Call(name, args), h);
+        }
+        if self.struct_depth(name.as_str()) > 0 {
+            return fail(at, format!("`{}` is a struct type; make one with `{}(..)`", name, name));
+        }
+        self.node(at, at, ExprKind::Name(name), 0)
+    }
+
+    /// A type's constructor, from the type on.
+    fn constructor(&mut self, keyword: bool) -> Result<ExprId, Diag> {
+        let at = self.pos();
+        let name = self.word();
+        self.bump();
+        let dims = self.dims()?;
+        if !self.is(Punct::LParen) {
+            return self.found("`(` after the type");
+        }
+        let args = self.arguments()?;
+        let mut h = self.highest(&args);
+        for d in &dims {
+            if let Some(e) = d {
+                if self.height[*e] > h {
+                    h = self.height[*e];
+                }
+            }
+        }
+        if !keyword && dims.len() == 0 {
+            return self.node(at, at, ExprKind::Call(name, args), h);
+        }
+        let ty = TypeRef { at, name, dims };
+        self.node(at, at, ExprKind::Make(ty, args), h)
+    }
+
+    /// `(a, b)`, with `()` and `(void)` for none.
+    fn arguments(&mut self) -> Result<Vec<ExprId>, Diag> {
+        self.expect(Punct::LParen)?;
+        let mut args = Vec::new();
+        if self.word().as_str() == "void" && self.punct_at(self.index(1)) == Some(Punct::RParen) {
+            self.bump();
+        }
+        if self.eat(Punct::RParen) {
+            return Ok(args);
+        }
+        loop {
+            args.push(self.assignment()?);
+            if self.eat(Punct::RParen) {
+                return Ok(args);
+            }
+            if !self.eat(Punct::Comma) {
+                return self.found("`,` or `)`");
+            }
+        }
+    }
+
+    /// The value of a declared variable: an expression or a `{ .. }` list.
+    pub(super) fn initializer(&mut self) -> Result<ExprId, Diag> {
+        let at = self.pos();
+        if !self.eat(Punct::LBrace) {
+            return self.assignment();
+        }
+        self.enter()?;
+        if self.is(Punct::RBrace) {
+            return fail(self.pos(), String::from("`{ }` needs at least one value"));
+        }
+        let mut list = Vec::new();
+        loop {
+            list.push(self.initializer()?);
+            if !self.eat(Punct::Comma) {
+                self.expect(Punct::RBrace)?;
+                break;
+            }
+            if self.eat(Punct::RBrace) {
+                break;
+            }
+        }
+        self.leave();
+        let h = self.highest(&list);
+        self.node(at, at, ExprKind::List(list), h)
+    }
+}
