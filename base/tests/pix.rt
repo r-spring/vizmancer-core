@@ -1,0 +1,106 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use base::{Pix, Store};
+
+fn eq(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+fn main() -> u8 {
+    // number, channels, bytes
+    let stores: [(Store, u32, usize, usize); 14] = [
+        (Store::R8, 1, 1, 1), (Store::R16, 2, 1, 2), (Store::R16f, 3, 1, 2), (Store::R32f, 4, 1, 4),
+        (Store::Rg8, 5, 2, 2), (Store::Rg16, 6, 2, 4), (Store::Rg16f, 7, 2, 4), (Store::Rg32f, 8, 2, 8),
+        (Store::Rgba8, 9, 4, 4), (Store::Rgba16, 10, 4, 8), (Store::Rgba16f, 11, 4, 8), (Store::Rgba32f, 12, 4, 16),
+        (Store::Rgb10a2, 13, 4, 4), (Store::Rg11b10f, 14, 3, 4),
+    ];
+    let mut i = 0;
+    while i < 14 {
+        let (s, num, ch, bytes) = stores[i];
+        if s.num() != num || s.channels() != ch || s.bytes() != bytes || s.stride(3) != Some(3 * bytes) {
+            return 1;
+        }
+        i += 1;
+    }
+    let m: [f32; 4] = [0.1, 0.2, 0.3, 0.4];
+    let c: [f32; 4] = [0.5, 0.6, 0.7, 0.8];
+    let rgba: [(Pix, Store); 5] = [
+        (Pix::Rgba8Fixed, Store::Rgba8), (Pix::Rgba16Fixed, Store::Rgba16), (Pix::Rgba16Float, Store::Rgba16f),
+        (Pix::Rgba32Float, Store::Rgba32f), (Pix::Rgb10a2Fixed, Store::Rgb10a2),
+    ];
+    let mut i = 0;
+    while i < 5 {
+        let (p, s) = rgba[i];
+        if p.store() != s || !eq(base::read(p, m), m) || !eq(base::write(p, c), c) {
+            return 2;
+        }
+        i += 1;
+    }
+    if Pix::Rgba11Float.store() != Store::Rg11b10f || !eq(base::read(Pix::Rgba11Float, m), [0.1, 0.2, 0.3, 1.0])
+        || !eq(base::write(Pix::Rgba11Float, c), [0.5, 0.6, 0.7, 0.0])
+    {
+        return 3;
+    }
+    let one: [(Pix, Store, Pix); 4] = [
+        (Pix::Mono8Fixed, Store::R8, Pix::A8Fixed), (Pix::Mono16Fixed, Store::R16, Pix::A16Fixed),
+        (Pix::Mono16Float, Store::R16f, Pix::A16Float), (Pix::Mono32Float, Store::R32f, Pix::A32Float),
+    ];
+    let mut i = 0;
+    while i < 4 {
+        let (mono, s, alpha) = one[i];
+        if mono.store() != s || !eq(base::read(mono, m), [0.1, 0.1, 0.1, 1.0]) || !eq(base::write(mono, c), [0.5, 0.0, 0.0, 0.0]) {
+            return 4;
+        }
+        if alpha.store() != s || !eq(base::read(alpha, m), [0.0, 0.0, 0.0, 0.1]) || !eq(base::write(alpha, c), [0.8, 0.0, 0.0, 0.0]) {
+            return 5;
+        }
+        i += 1;
+    }
+    let two: [(Pix, Store, Pix); 4] = [
+        (Pix::Rg8Fixed, Store::Rg8, Pix::MonoAlpha8Fixed), (Pix::Rg16Fixed, Store::Rg16, Pix::MonoAlpha16Fixed),
+        (Pix::Rg16Float, Store::Rg16f, Pix::MonoAlpha16Float), (Pix::Rg32Float, Store::Rg32f, Pix::MonoAlpha32Float),
+    ];
+    let mut i = 0;
+    while i < 4 {
+        let (rg, s, ma) = two[i];
+        if rg.store() != s || !eq(base::read(rg, m), [0.1, 0.2, 0.0, 1.0]) || !eq(base::write(rg, c), [0.5, 0.6, 0.0, 0.0]) {
+            return 6;
+        }
+        if ma.store() != s || !eq(base::read(ma, m), [0.1, 0.1, 0.1, 0.2]) || !eq(base::write(ma, c), [0.5, 0.8, 0.0, 0.0]) {
+            return 7;
+        }
+        i += 1;
+    }
+    // 2 x 3 pixels of Rg8
+    let mut px: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    if base::flip_rows(&mut px, 2, 3, Store::Rg8).is_err() || px[0] != 8 || px[3] != 11 || px[4] != 4 || px[8] != 0 {
+        return 8;
+    }
+    if base::flip_rows(&mut px, 2, 3, Store::Rg8).is_err() {
+        return 9;
+    }
+    let mut i = 0;
+    while i < 12 {
+        if px[i] != i as u8 {
+            return 10;
+        }
+        i += 1;
+    }
+    match base::flip_rows(&mut px, 2, 2, Store::Rg8) {
+        Ok(_) => return 11,
+        Err(f) => {
+            if f.code != base::SHAPE {
+                return 12;
+            }
+        }
+    }
+    // Sizes that overflow.
+    if base::flip_rows(&mut px, 4294967295, 4294967295, Store::Rgba32f).is_ok() {
+        return 13;
+    }
+    let mut none: [u8; 0] = [];
+    if base::flip_rows(&mut none, 0, 5, Store::R8).is_err() || base::flip_rows(&mut none, 5, 0, Store::R8).is_err() {
+        return 14;
+    }
+    0
+}

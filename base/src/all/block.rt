@@ -1,0 +1,176 @@
+// CHOP data, core.values R1 R2 R8 R9. Made once, never changed: no &mut access.
+use super::{Fail, Rate, ARG, LIMIT, SHAPE};
+use std::collections::BTreeSet;
+
+pub const MAX_CHANNELS: usize = 65536;
+pub const MAX_SAMPLES: usize = 268435456; // 2^28, all channels together
+
+fn refuse(code: i32, msg: &str) -> Fail {
+    Fail { code: code, msg: String::from(msg) }
+}
+
+// R2: one or more of a-z A-Z 0-9 _ - : /
+fn name_ok(name: &str) -> bool {
+    let b = name.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        let ok = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9')
+            || c == b'_' || c == b'-' || c == b':' || c == b'/';
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    b.len() > 0
+}
+
+pub struct Chan {
+    name: String,
+    v: Vec<f64>,
+}
+
+impl Chan {
+    // ARG if the name breaks R2.
+    pub fn new(name: &str, v: Vec<f64>) -> Result<Chan, Fail> {
+        if !name_ok(name) {
+            return Err(refuse(ARG, "base: bad channel name"));
+        }
+        Ok(Chan { name: String::from(name), v: v })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn samples(&self) -> &[f64] {
+        &self.v
+    }
+}
+
+// All channels have the same length; names are unique, case counts.
+pub struct Block {
+    rate: Rate,
+    start: i64,
+    sliced: bool,
+    ch: Vec<Chan>,
+}
+
+fn same_samples(a: &[f64], b: &[f64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if !(a[i] == b[i] || (a[i].is_nan() && b[i].is_nan())) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+impl Block {
+    // LIMIT above MAX_CHANNELS or MAX_SAMPLES, SHAPE for unequal lengths, ARG for a double name.
+    pub fn new(rate: Rate, start: i64, sliced: bool, ch: Vec<Chan>) -> Result<Block, Fail> {
+        if ch.len() > MAX_CHANNELS {
+            return Err(refuse(LIMIT, "base: too large"));
+        }
+        let mut total: usize = 0;
+        let mut i = 0;
+        while i < ch.len() {
+            let n = ch[i].v.len();
+            if n > MAX_SAMPLES - total {
+                return Err(refuse(LIMIT, "base: too large"));
+            }
+            total += n;
+            i += 1;
+        }
+        let mut seen = BTreeSet::new();
+        let mut j = 0;
+        while j < ch.len() {
+            if ch[j].v.len() != ch[0].v.len() {
+                return Err(refuse(SHAPE, "base: channel lengths differ"));
+            }
+            if !seen.insert(ch[j].name()) {
+                return Err(refuse(ARG, "base: channel name twice"));
+            }
+            j += 1;
+        }
+        Ok(Block { rate: rate, start: start, sliced: sliced, ch: ch })
+    }
+
+    // R8: no channels, rate 60, start 0, not sliced, len 0.
+    pub fn empty() -> Block {
+        Block { rate: Rate::near(60.0), start: 0, sliced: false, ch: Vec::new() }
+    }
+
+    pub fn rate(&self) -> Rate {
+        self.rate
+    }
+
+    pub fn start(&self) -> i64 {
+        self.start
+    }
+
+    pub fn sliced(&self) -> bool {
+        self.sliced
+    }
+
+    // Samples per channel; 0 with no channels.
+    pub fn len(&self) -> usize {
+        if self.ch.len() == 0 {
+            0
+        } else {
+            self.ch[0].v.len()
+        }
+    }
+
+    // Index of the last sample, start + len - 1; stops at the ends of i64.
+    pub fn end(&self) -> i64 {
+        let n = self.len() as i64;
+        if n == 0 {
+            self.start.saturating_sub(1)
+        } else {
+            self.start.saturating_add(n - 1)
+        }
+    }
+
+    pub fn chans(&self) -> &[Chan] {
+        &self.ch
+    }
+
+    pub fn find(&self, name: &str) -> Option<&Chan> {
+        let mut i = 0;
+        while i < self.ch.len() {
+            if self.ch[i].name() == name {
+                return Some(&self.ch[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    // Rate, start, sliced, channels: to build the next block.
+    pub fn into_parts(self) -> (Rate, i64, bool, Vec<Chan>) {
+        (self.rate, self.start, self.sliced, self.ch)
+    }
+
+    // R9: names, order, rate, start, slice and every sample agree; nan equals nan, 0 equals -0.
+    pub fn same(&self, o: &Block) -> bool {
+        if self.rate != o.rate || self.start != o.start || self.sliced != o.sliced {
+            return false;
+        }
+        if self.ch.len() != o.ch.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < self.ch.len() {
+            if self.ch[i].name() != o.ch[i].name() || !same_samples(&self.ch[i].v, &o.ch[i].v) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+}
