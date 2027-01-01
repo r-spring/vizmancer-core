@@ -82,4 +82,8 @@ build|proving steps, std options|rattle 3237c1496|rattle/bazel/{rules,proofs,log
 build|call table, logic hashes|rattle 3237c1496|rattle/bootstrap/steps.sh, bazel/hash_library.sh
 build|cache deletion|rattle 3237c1496|rattle/docs/THREAT_MODEL.md "Stale AnTT caches"
 specs|values, network, cooking, task plan|user-supplied spec pack core-1 (2026-12-27)|docs/specs/, hashes docs/specs/packs.jsonl
+base|Rate::near (bounded best fraction by continued fraction), Block/Chan (CHOP data, names, sameness)|user-supplied spec|docs/specs/core/values.md R1 R2 R8 R9 R16, docs/specs/tasks/core-1.md
+base|continued fraction convergents and intermediate fractions|plain maths|Khinchin, Continued Fractions, ch. 1-2
+base|to_pcm from_pcm, Pix/Store tables, flip_rows|user-supplied spec|docs/specs/core/values.md R10, docs/specs/tasks/core-1.md
+base|pixel pack/unpack, packed layouts A2B10G10R10_UNORM_PACK32 B10G11R11_UFLOAT_PACK32, small floats|Vulkan 1.3 spec; IEEE 754|Vulkan "Format Definition", "Unsigned 11/10-Bit Floating-Point Numbers", "16-Bit Floating-Point Numbers"
 build|in-crate tests: --tests build, harness, runner|rattle 3237c1496|rattle/tests/runner/README.md, rattle/bazel/{rules.bzl,harness/plain.rt,run_tests.sh}

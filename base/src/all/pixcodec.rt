@@ -1,0 +1,209 @@
+// One pixel <-> bytes, little endian. Packed kinds as Vulkan A2B10G10R10_UNORM_PACK32 and
+// B10G11R11_UFLOAT_PACK32 (red in the lowest bits). Float rounding: nearest, ties to even.
+use super::{Fail, Store, SHAPE};
+
+// n-bit fixed point: nan -> 0, clamp 0..1, floor(x * max + 0.5).
+fn fix(x: f32, max: u32) -> u32 {
+    if x.is_nan() || x <= 0.0 {
+        0
+    } else if x >= 1.0 {
+        max
+    } else {
+        ((x as f64) * (max as f64) + 0.5) as u32
+    }
+}
+
+fn unfix(v: u32, max: u32) -> f32 {
+    (v as f32) / (max as f32)
+}
+
+fn round_shift(v: u32, s: u32) -> u32 {
+    let q = v >> s;
+    let rest = v & ((1u32 << s) - 1);
+    let half = 1u32 << (s - 1);
+    if rest > half || (rest == half && (q & 1) == 1) {
+        q + 1
+    } else {
+        q
+    }
+}
+
+// Magnitude of a float (sign bit cleared) -> 5 exponent bits and `mb` mantissa bits, bias 15.
+fn narrow(abs: u32, mb: u32) -> u32 {
+    let inf = 31u32 << mb;
+    if abs > 0x7F80_0000 {
+        return inf | (1u32 << (mb - 1));
+    }
+    let exp = abs >> 23;
+    // 2^16 and above, infinity included.
+    if exp > 142 {
+        return inf;
+    }
+    if exp >= 113 {
+        // Normal: rebias, then drop mantissa bits; a carry moves into the exponent.
+        let r = round_shift(abs - (112u32 << 23), 23 - mb);
+        return if r >= inf { inf } else { r };
+    }
+    // Below 2^-14: subnormal of the narrow kind.
+    if exp == 0 {
+        return 0;
+    }
+    let shift = (136 - mb) - exp;
+    if shift > 24 {
+        return 0;
+    }
+    round_shift((abs & 0x007F_FFFF) | 0x0080_0000, shift)
+}
+
+// Inverse of `narrow`, without sign.
+fn widen(v: u32, mb: u32) -> f32 {
+    let exp = (v >> mb) & 31;
+    let man = v & ((1u32 << mb) - 1);
+    if exp == 0 {
+        // man * 2^(-14 - mb)
+        (man as f32) * f32::from_bits((113 - mb) << 23)
+    } else if exp == 31 {
+        f32::from_bits(0x7F80_0000 | (man << (23 - mb)))
+    } else {
+        f32::from_bits(((exp + 112) << 23) | (man << (23 - mb)))
+    }
+}
+
+fn half_of(x: f32) -> u32 {
+    let b = x.to_bits();
+    ((b >> 16) & 0x8000) | narrow(b & 0x7FFF_FFFF, 10)
+}
+
+fn from_half(h: u32) -> f32 {
+    let m = widen(h & 0x7FFF, 10);
+    f32::from_bits(m.to_bits() | ((h & 0x8000) << 16))
+}
+
+// 11- and 10-bit floats have no sign: negative -> 0, above the largest finite value -> infinity.
+fn ufloat_of(x: f32, mb: u32) -> u32 {
+    let b = x.to_bits();
+    if x.is_nan() {
+        return narrow(b & 0x7FFF_FFFF, mb);
+    }
+    if x <= 0.0 {
+        return 0;
+    }
+    let largest = widen((31u32 << mb) - 1, mb);
+    if x > largest {
+        return 31u32 << mb;
+    }
+    narrow(b, mb)
+}
+
+// The low `n` bytes of v at out[at..].
+fn put(out: &mut [u8], at: usize, n: usize, v: u32) {
+    let mut i = 0;
+    while i < n {
+        out[at + i] = (v >> ((8 * i) as u32)) as u8;
+        i += 1;
+    }
+}
+
+fn get(b: &[u8], at: usize, n: usize) -> u32 {
+    let mut v: u32 = 0;
+    let mut i = 0;
+    while i < n {
+        v |= (b[at + i] as u32) << ((8 * i) as u32);
+        i += 1;
+    }
+    v
+}
+
+fn wrong_size() -> Fail {
+    Fail { code: SHAPE, msg: String::from("base: a pixel of the wrong size") }
+}
+
+// Components of one kind share a width: 1, 2 or 4 bytes.
+enum Part {
+    Fixed(u32),
+    Half,
+    Float,
+    A2,
+    B10,
+}
+
+fn part(s: Store) -> Part {
+    match s {
+        Store::R8 | Store::Rg8 | Store::Rgba8 => Part::Fixed(255),
+        Store::R16 | Store::Rg16 | Store::Rgba16 => Part::Fixed(65535),
+        Store::R16f | Store::Rg16f | Store::Rgba16f => Part::Half,
+        Store::R32f | Store::Rg32f | Store::Rgba32f => Part::Float,
+        Store::Rgb10a2 => Part::A2,
+        Store::Rg11b10f => Part::B10,
+    }
+}
+
+// v[0..channels] into exactly s.bytes() bytes; SHAPE for another length.
+pub fn pack(s: Store, v: [f32; 4], out: &mut [u8]) -> Result<(), Fail> {
+    if out.len() != s.bytes() {
+        return Err(wrong_size());
+    }
+    match part(s) {
+        Part::A2 => {
+            let w = fix(v[0], 1023) | (fix(v[1], 1023) << 10) | (fix(v[2], 1023) << 20) | (fix(v[3], 3) << 30);
+            put(out, 0, 4, w);
+        }
+        Part::B10 => {
+            let w = ufloat_of(v[0], 6) | (ufloat_of(v[1], 6) << 11) | (ufloat_of(v[2], 5) << 22);
+            put(out, 0, 4, w);
+        }
+        kind => {
+            let n = s.channels();
+            let size = s.bytes() / n;
+            let mut i = 0;
+            while i < n {
+                let w = match kind {
+                    Part::Fixed(max) => fix(v[i], max),
+                    Part::Half => half_of(v[i]),
+                    _ => v[i].to_bits(),
+                };
+                put(out, i * size, size, w);
+                i += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+// The stored components; those the kind lacks are 0. SHAPE unless b.len() == s.bytes().
+pub fn unpack(s: Store, b: &[u8]) -> Result<[f32; 4], Fail> {
+    if b.len() != s.bytes() {
+        return Err(wrong_size());
+    }
+    let mut v = [0.0f32; 4];
+    match part(s) {
+        Part::A2 => {
+            let w = get(b, 0, 4);
+            v[0] = unfix(w & 1023, 1023);
+            v[1] = unfix((w >> 10) & 1023, 1023);
+            v[2] = unfix((w >> 20) & 1023, 1023);
+            v[3] = unfix(w >> 30, 3);
+        }
+        Part::B10 => {
+            let w = get(b, 0, 4);
+            v[0] = widen(w & 2047, 6);
+            v[1] = widen((w >> 11) & 2047, 6);
+            v[2] = widen(w >> 22, 5);
+        }
+        kind => {
+            let n = s.channels();
+            let size = s.bytes() / n;
+            let mut i = 0;
+            while i < n {
+                let w = get(b, i * size, size);
+                v[i] = match kind {
+                    Part::Fixed(max) => unfix(w, max),
+                    Part::Half => from_half(w),
+                    _ => f32::from_bits(w),
+                };
+                i += 1;
+            }
+        }
+    }
+    Ok(v)
+}

@@ -1,0 +1,154 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use base::Store;
+
+// The stored word of a one-word kind (1, 2 or 4 bytes).
+fn word(s: Store, v: [f32; 4]) -> u32 {
+    let mut b: [u8; 4] = [0; 4];
+    let n = s.bytes();
+    if base::pack(s, v, &mut b[0..n]).is_err() {
+        std::process::abort();
+    }
+    (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16) | ((b[3] as u32) << 24)
+}
+
+fn one(s: Store, x: f32) -> u32 {
+    word(s, [x, 0.0, 0.0, 0.0])
+}
+
+fn back(s: Store, w: u32) -> [f32; 4] {
+    let b: [u8; 4] = [w as u8, (w >> 8) as u8, (w >> 16) as u8, (w >> 24) as u8];
+    let n = s.bytes();
+    match base::unpack(s, &b[0..n]) {
+        Ok(v) => v,
+        Err(_) => std::process::abort(),
+    }
+}
+
+fn pow2(e: i32) -> f32 {
+    f32::from_bits(((e + 127) as u32) << 23)
+}
+
+fn main() -> u8 {
+    let inf = f32::INFINITY;
+    let nan = f32::NAN;
+    // Fixed point: nan, clamp, ties up.
+    if one(Store::R8, nan) != 0 || one(Store::R8, -1.0) != 0 || one(Store::R8, 2.0) != 255 || one(Store::R8, inf) != 255 {
+        return 1;
+    }
+    if one(Store::R8, 0.5) != 128 || one(Store::R16, 0.5) != 32768 || one(Store::R8, 1.0) != 255 {
+        return 2;
+    }
+    let mut k: u32 = 0;
+    while k <= 65535 {
+        if one(Store::R16, back(Store::R16, k)[0]) != k {
+            return 3;
+        }
+        if k <= 255 && one(Store::R8, back(Store::R8, k)[0]) != k {
+            return 4;
+        }
+        k += 1;
+    }
+    // Half floats: every value that is not nan comes back; nan stays nan.
+    let mut h: u32 = 0;
+    while h <= 65535 {
+        let x = back(Store::R16f, h)[0];
+        let is_nan = (h & 0x7C00) == 0x7C00 && (h & 0x03FF) != 0;
+        if x.is_nan() != is_nan {
+            return 5;
+        }
+        if !is_nan && one(Store::R16f, x) != h {
+            return 6;
+        }
+        h += 1;
+    }
+    if one(Store::R16f, 1.0) != 0x3C00 || one(Store::R16f, -2.0) != 0xC000 || one(Store::R16f, 65504.0) != 0x7BFF {
+        return 7;
+    }
+    // Ties to even, overflow, too small.
+    if one(Store::R16f, 1.0 + pow2(-11)) != 0x3C00 || one(Store::R16f, 1.0 + 3.0 * pow2(-11)) != 0x3C02
+        || one(Store::R16f, 65519.0) != 0x7BFF || one(Store::R16f, 65520.0) != 0x7C00 || one(Store::R16f, 1e30) != 0x7C00
+        || one(Store::R16f, -1e30) != 0xFC00 || one(Store::R16f, pow2(-25)) != 0 || one(Store::R16f, 3.0 * pow2(-25)) != 2
+        || one(Store::R16f, pow2(-24)) != 1 || (one(Store::R16f, nan) & 0x7FFF) <= 0x7C00
+    {
+        return 8;
+    }
+    // 32-bit floats as they are.
+    if one(Store::R32f, -3.25) != (-3.25f32).to_bits() || !back(Store::R32f, nan.to_bits())[0].is_nan() {
+        return 9;
+    }
+    // 2-10-10-10: red in the low bits.
+    if word(Store::Rgb10a2, [1.0, 0.0, 0.0, 0.0]) != 1023 || word(Store::Rgb10a2, [0.0, 1.0, 0.0, 0.0]) != 1023 << 10
+        || word(Store::Rgb10a2, [0.0, 0.0, 1.0, 0.0]) != 1023 << 20 || word(Store::Rgb10a2, [0.0, 0.0, 0.0, 1.0]) != 3 << 30
+        || word(Store::Rgb10a2, [nan, -1.0, 2.0, 0.5]) != (1023 << 20) | (2 << 30)
+    {
+        return 10;
+    }
+    // 11-11-10 floats: 1.0 = exponent 15.
+    if word(Store::Rg11b10f, [1.0, 0.0, 0.0, 0.0]) != 15 << 6 || word(Store::Rg11b10f, [0.0, 1.0, 0.0, 0.0]) != (15 << 6) << 11
+        || word(Store::Rg11b10f, [0.0, 0.0, 1.0, 0.0]) != (15 << 5) << 22
+    {
+        return 11;
+    }
+    // Negative -> 0; largest finite stays; above it -> inf; nan stays nan.
+    if word(Store::Rg11b10f, [-1.0, -inf, -0.0, 0.0]) != 0 {
+        return 12;
+    }
+    let v = back(Store::Rg11b10f, word(Store::Rg11b10f, [65024.0, 65025.0, 64512.0, 0.0]));
+    if v[0] != 65024.0 || v[1] != inf || v[2] != 64512.0 || v[3] != 0.0 {
+        return 13;
+    }
+    let v = back(Store::Rg11b10f, word(Store::Rg11b10f, [inf, nan, 64513.0, 0.0]));
+    if v[0] != inf || !v[1].is_nan() || v[2] != inf {
+        return 14;
+    }
+    // Ties to even: 6 mantissa bits step 1/64, 5 bits step 1/32.
+    let v = back(Store::Rg11b10f, word(Store::Rg11b10f, [1.0 + pow2(-7), 1.0 + 3.0 * pow2(-7), 1.0 + pow2(-6), 0.0]));
+    if v[0] != 1.0 || v[1] != 1.0 + pow2(-5) || v[2] != 1.0 {
+        return 15;
+    }
+    // Every finite 11- and 10-bit value comes back.
+    let mut u: u32 = 0;
+    while u < (31 << 6) {
+        let w = if u < (31 << 5) { u | (u << 11) | (u << 22) } else { u | (u << 11) };
+        let v = back(Store::Rg11b10f, w);
+        if word(Store::Rg11b10f, v) != w {
+            return 16;
+        }
+        u += 1;
+    }
+    // Several channels, byte order, wrong lengths.
+    let mut b: [u8; 4] = [0; 4];
+    if base::pack(Store::Rg16, [1.0, 0.5, 0.0, 0.0], &mut b).is_err() || b[0] != 255 || b[1] != 255 || b[2] != 0 || b[3] != 128 {
+        return 17;
+    }
+    match base::pack(Store::Rg16, [0.0; 4], &mut b[0..3]) {
+        Ok(_) => return 18,
+        Err(f) => {
+            if f.code != base::SHAPE {
+                return 19;
+            }
+        }
+    }
+    match base::unpack(Store::R8, &b) {
+        Ok(_) => return 20,
+        Err(f) => {
+            if f.code != base::SHAPE {
+                return 21;
+            }
+        }
+    }
+    let mut big: [u8; 16] = [0; 16];
+    if base::pack(Store::Rgba32f, [1.0, -2.0, 3.0, -4.0], &mut big).is_err() {
+        return 22;
+    }
+    match base::unpack(Store::Rgba32f, &big) {
+        Ok(v) => {
+            if v[0] != 1.0 || v[1] != -2.0 || v[2] != 3.0 || v[3] != -4.0 {
+                return 23;
+            }
+        }
+        Err(_) => return 24,
+    }
+    0
+}
