@@ -1,0 +1,75 @@
+// FORMAT `## cases`: every line of every file under docs/specs/cases/. `check` lines are counted and left to the tests
+// of the pieces; kinds that no spec here has yet count as failures.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+mod kit { pub mod json; pub mod run; }
+use kit::json::{get, items, number, read, same, text, write, J};
+use kit::run::{call, run_do};
+
+struct Tally { files: usize, run: usize, passed: usize, skipped: usize, failed: usize }
+
+fn line(file: &str, s: &str, n: &mut Tally) {
+    let j = match read(s) { Some(j) => j, None => { n.failed += 1; println!("{}: not JSON: {}", file, s); return; } };
+    if get(&j, "check").is_some() { n.skipped += 1; return; }
+    let case = match get(&j, "t") { Some(t) => match text(&t) { Some(t) => t, None => String::new() }, None => String::new() };
+    let want = match get(&j, "want") { Some(w) => w, None => J::Null };
+    let tol = match get(&j, "tol") { Some(x) => match number(&x) { Some(x) => x, None => 0.0 }, None => 0.0 };
+    n.run += 1;
+    let got = match get(&j, "do") {
+        Some(d) => run_do(&items(&d)),
+        None => match get(&j, "fn") {
+            Some(f) => {
+                let args = match get(&j, "args") { Some(a) => items(&a), None => Vec::new() };
+                match text(&f) { Some(f) => call(f.as_str(), &args), None => None }
+            }
+            None => None,
+        },
+    };
+    match got {
+        Some(g) => if same(&g, &want, tol) { n.passed += 1; } else {
+            n.failed += 1;
+            println!("{} {}: got {} want {}", file, case, write(&g), write(&want));
+        },
+        None => { n.failed += 1; println!("{} {}: cannot be run: {}", file, case, s); }
+    }
+}
+
+// files below dir, sorted
+#[partial]
+#[unconfined]
+fn files(dir: &str, depth: u32, out: &mut Vec<String>) {
+    let list = match std::fs::read_dir(dir) { Ok(l) => l, Err(_) => return };
+    for e in list {
+        let e = match e { Ok(e) => e, Err(_) => continue };
+        let name = match e.file_name().into_string() { Ok(s) => s, Err(_) => continue };
+        let path = format!("{}/{}", dir, name);
+        if name.as_str().ends_with(".jsonl") {
+            let mut at: usize = 0;
+            while at < out.len() && out[at] < path { at += 1; }
+            out.insert(at, path);
+        } else if depth > 0 {
+            files(path.as_str(), depth - 1, out);
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn main() -> u8 {
+    let mut found: Vec<String> = Vec::new();
+    for dir in ["docs/specs/cases", "../docs/specs/cases", "../../docs/specs/cases", "../../../docs/specs/cases"].iter() {
+        files(dir, 4, &mut found);
+        if found.len() > 0 { break; }
+    }
+    let mut n = Tally { files: 0, run: 0, passed: 0, skipped: 0, failed: 0 };
+    for f in found.iter() {
+        let all = match std::fs::read_to_string(f.as_str()) {
+            Ok(s) => s,
+            Err(_) => { n.failed += 1; println!("{}: cannot be read", f); continue; }
+        };
+        n.files += 1;
+        for l in all.as_str().lines() { if l.trim() != "" { line(f.as_str(), l, &mut n); } }
+    }
+    println!("cases: {} files, {} run, {} passed, {} check lines skipped, {} failed", n.files, n.run, n.passed, n.skipped, n.failed);
+    if n.failed > 0 || n.run == 0 { 1 } else { 0 }
+}

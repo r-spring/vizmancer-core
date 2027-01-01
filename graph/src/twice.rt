@@ -1,0 +1,91 @@
+// op.md piece twice: one case of an operator, run on the rig without Ask and with Ask at every read. An effect of a
+// start that ended in Ask shows as a difference.
+#![dialect(Rust)]
+use super::{Data, OpDef, Ran, Rig, Val};
+
+// nan is nan
+fn same_info(a: &Vec<(String, Val)>, b: &Vec<(String, Val)>) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut i: usize = 0;
+    while i < a.len() && i < b.len() {
+        let v = match (&a[i].1, &b[i].1) {
+            (Val::F(x), Val::F(y)) => x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()),
+            (x, y) => *x == *y,
+        };
+        if !v || a[i].0 != b[i].0 { return false; }
+        i = i.saturating_add(1);
+    }
+    true
+}
+
+// empty, or of a family without content behind a Handle
+fn plain(d: &Data) -> bool {
+    match d {
+        Data::Chop(_) | Data::Dat(_) => true,
+        Data::Top(i) => i.pixels().is_none(),
+        Data::Sop(h) | Data::Pop(h) | Data::Mat(h) => h.is_none(),
+    }
+}
+
+// None: same. Content behind a Handle is compared by what `show` writes
+fn differ(a: &Option<Data>, b: &Option<Data>, show: Option<fn(&Data) -> String>) -> Option<&'static str> {
+    let (a, b) = match (a, b) {
+        (Some(a), Some(b)) => (a, b),
+        (None, None) => return None,
+        _ => return Some("outputs"),
+    };
+    if plain(a) && plain(b) { return if a.same(b) { None } else { Some("outputs") }; }
+    if a.family() != b.family() || plain(a) != plain(b) { return Some("outputs"); }
+    if let (Data::Top(x), Data::Top(y)) = (a, b) {
+        if x.width() != y.width() || x.height() != y.height() || x.slices() != y.slices() || x.pix() != y.pix() {
+            return Some("outputs");
+        }
+    }
+    match show {
+        Some(f) => if f(a) == f(b) { None } else { Some("outputs") },
+        None => Some("content"),
+    }
+}
+
+fn compare(a: &Ran, b: &Ran, show: Option<fn(&Data) -> String>) -> Option<&'static str> {
+    if a.fail != b.fail { return Some("fail"); }
+    if a.outs.len() != b.outs.len() { return Some("outputs"); }
+    let mut i: usize = 0;
+    while i < a.outs.len() && i < b.outs.len() {
+        if let Some(t) = differ(&a.outs[i], &b.outs[i], show) { return Some(t); }
+        i = i.saturating_add(1);
+    }
+    if a.keep != b.keep || a.spare != b.spare || a.again != b.again { return Some("keep, spare or again"); }
+    if a.warnings != b.warnings { return Some("warnings"); }
+    if !same_info(&a.info, &b.info) { return Some("info"); }
+    if a.state != b.state { return Some("state"); }
+    if a.services != b.services { return Some("service calls"); }
+    if a.pulses != b.pulses { return Some("pulses"); }
+    None
+}
+
+// `case` sets up a new rig, cooks as often as it likes and may check what it sees; it runs twice. It has to cook at
+// least once, and to set `show_state` when the operator keeps state. Err: `cook <n> from 0: <what> differ`, or what is
+// missing in the case
+pub fn twice(def: &'static OpDef, case: fn(&mut Rig)) -> Result<(), String> {
+    let mut a = Rig::new(def);
+    case(&mut a);
+    let mut b = Rig::new(def);
+    b.every = true;
+    case(&mut b);
+    if let Some(t) = a.failed.get(0) { return Err(format!("case: {}", t)); }
+    if let Some(t) = b.failed.get(0) { return Err(format!("case with Ask: {}", t)); }
+    if a.log.len() == 0 { return Err(String::from("no cook")); }
+    if a.log.len() != b.log.len() { return Err(String::from("number of cooks differs")); }
+    let mut i: usize = 0;
+    while i < a.log.len() && i < b.log.len() {
+        if a.log[i].state.is_some() && a.show_state.is_none() { return Err(String::from("state without show_state")); }
+        match compare(&a.log[i], &b.log[i], a.show_data) {
+            Some("content") => return Err(String::from("content without show_data")),
+            Some(t) => return Err(format!("cook {} from 0: {} differ", i, t)),
+            None => {}
+        }
+        i = i.saturating_add(1);
+    }
+    Ok(())
+}

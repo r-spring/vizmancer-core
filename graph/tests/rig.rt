@@ -1,0 +1,325 @@
+// op.md piece rig: rules 5-8, expression counted once over 3 restarts, swallowed Ask restarts, made-up Ask fails,
+// X changed by Y's cook ends; and what a test sets by hand
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use base::Rate;
+use graph::*;
+use std::any::Any;
+use std::sync::Mutex;
+
+const CHOP3: &[InDef] = &[
+    InDef { family: Family::Chop, need: false, label: "" },
+    InDef { family: Family::Chop, need: false, label: "" },
+    InDef { family: Family::Chop, need: false, label: "" },
+];
+const MANY: &[InDef] = &[InDef { family: Family::Chop, need: true, label: "" }];
+const OUT: &[Family] = &[Family::Chop];
+const X: usize = 0;
+const GO: usize = 1;
+
+static SUM: OpDef = OpDef {
+    name: "sumCHOP", family: Family::Chop, ins: CHOP3, outs: OUT, cook: sum,
+    pars: &[ParDef { name: "x", ..ParDef::NONE }, ParDef { name: "go", kind: Kind::Pulse, ..ParDef::NONE }],
+    ..OpDef::NONE
+};
+static SWALLOW: OpDef = OpDef { name: "swallowCHOP", family: Family::Chop, ins: CHOP3, outs: OUT, cook: swallow, ..OpDef::NONE };
+static MADEUP: OpDef = OpDef { name: "madeupCHOP", family: Family::Chop, outs: OUT, cook: madeup, ..OpDef::NONE };
+static DRIFT: OpDef = OpDef { name: "driftCHOP", family: Family::Chop, outs: OUT, cook: drift, ..OpDef::NONE };
+static SERVE: OpDef = OpDef { name: "serveCHOP", family: Family::Chop, ins: CHOP3, outs: OUT, cook: serve, ..OpDef::NONE };
+static STEP: OpDef = OpDef { name: "stepCHOP", family: Family::Chop, ins: CHOP3, outs: OUT, cook: step, ..OpDef::NONE };
+static TIMES: OpDef = OpDef { name: "timesCHOP", family: Family::Chop, outs: OUT, cook: times, ..OpDef::NONE };
+static LOOK: OpDef = OpDef {
+    name: "lookCHOP", family: Family::Chop, ins: MANY, many: true, outs: OUT, cook: look,
+    pars: &[
+        ParDef { name: "op", kind: Kind::Op(None), default: Def::S(""), ..ParDef::NONE },
+        ParDef { name: "mode", kind: Kind::Menu, default: Def::S("b"), menu: &[("a", "A"), ("b", "B")], ..ParDef::NONE },
+        ParDef { name: "k", kind: Kind::Sequence, default: Def::I(1), ..ParDef::NONE },
+        ParDef { name: "v", default: Def::F(0.5), seq: Some(2), ..ParDef::NONE },
+    ],
+    ..OpDef::NONE
+};
+
+fn value(d: &Option<Data>) -> f64 {
+    match d { Some(d) => match test_last(d) { Some(x) => x, None => 0.0 }, None => 0.0 }
+}
+
+// X, then the three inputs; a pulse counts 1000
+fn sum(cx: &mut Cx) -> Result<(), Stop> {
+    let mut s = cx.num(X)?;
+    let mut i: usize = 0;
+    while i < 3 { s = s + value(&cx.input(i)?); i += 1; }
+    if cx.pulsed(GO)? { s = s + 1000.0; }
+    cx.out(0, test_sample(s)?);
+    Ok(())
+}
+// goes on after an Ask
+fn swallow(cx: &mut Cx) -> Result<(), Stop> {
+    let a = match cx.input(0) { Ok(d) => value(&d), Err(_) => { cx.warn("lost"); 1000.0 } };
+    cx.warn("w");
+    cx.out(0, test_sample(a)?);
+    Ok(())
+}
+fn madeup(cx: &mut Cx) -> Result<(), Stop> {
+    cx.warn("w");
+    Err(Stop::Ask)
+}
+// a read that is another one at every start: it breaks rule 3 by a count in its state
+struct Count(Mutex<u64>);
+fn drift(cx: &mut Cx) -> Result<(), Stop> {
+    let n = match cx.state::<Count>() {
+        Some(c) => match c.0.lock() { Ok(mut g) => { *g = g.saturating_add(1); *g } Err(_) => 0 },
+        None => { cx.set_state(Count(Mutex::new(0))); return Ok(()); }
+    };
+    cx.par_of(Op::new(base::Id::NONE), &format!("p{}", n))?;
+    Ok(())
+}
+fn serve(cx: &mut Cx) -> Result<(), Stop> {
+    let r = cx.input(0);
+    let n = match cx.service::<u64>() { Some(n) => { *n = n.saturating_add(1); *n } None => 0 };
+    if value(&r?) < 0.0 { cx.input(1)?; }
+    cx.out(0, test_sample(n as f64)?);
+    Ok(())
+}
+struct Total(f64);
+// fails below 0
+fn step(cx: &mut Cx) -> Result<(), Stop> {
+    let x = value(&cx.input(0)?);
+    let s = x + match cx.state::<Total>() { Some(s) => s.0, None => 0.0 };
+    cx.set_state(Total(s));
+    if x < 0.0 { return Err(Stop::Fail(String::from("below 0"))); }
+    cx.out(0, test_sample(s)?);
+    Ok(())
+}
+fn times(cx: &mut Cx) -> Result<(), Stop> {
+    let f = cx.frame();
+    let v = match cx.slice(Rate::near(120.0)) { Some((a, b)) => (b - a) as f64 + 1.0, None => { cx.keep(); 0.0 } };
+    cx.out(0, test_sample(100.0 * (f as f64) + v)?);
+    Ok(())
+}
+fn look(cx: &mut Cx) -> Result<(), Stop> {
+    let mut s = 0.0;
+    for d in cx.all()?.iter() { s = s * 10.0 + value(d); }
+    // a read is bound first: `cx.info(.., cx.read()?)` borrows Cx twice
+    let wired = cx.inputs()? as i64;
+    cx.info("inputs", Val::I(wired));
+    let mode = cx.menu(1)? as i64;
+    cx.info("mode", Val::I(mode));
+    let n = cx.blocks(2)?;
+    let mut i: usize = 0;
+    while i < n {
+        let v = cx.num_at(3, i)?;
+        cx.info(if i == 0 { "v0" } else { "v1" }, Val::F(v));
+        i += 1;
+    }
+    match cx.find(0)? {
+        Some(o) => {
+            let a = cx.about(o)?;
+            cx.info("name", Val::S(a.name));
+            let par = match cx.par_of(o, "value")? { Some(v) => v, None => Val::B(false) };
+            cx.info("par", par);
+            let data = cx.data(o, 0)?;
+            cx.info("data", Val::F(value(&data)));
+            let last = cx.last(o, 0)?;
+            cx.info("last", Val::F(value(&last)));
+            let found = cx.finds(0)?.len() as i64;
+            cx.info("finds", Val::I(found));
+        }
+        None => {}
+    }
+    cx.out(0, test_sample(s)?);
+    Ok(())
+}
+
+fn bad(t: &str) -> bool {
+    println!("{}", t);
+    false
+}
+
+fn sample(x: f64) -> Data {
+    match test_sample(x) { Ok(d) => d, Err(_) => Data::dat(Dat::text(String::from("no sample"))) }
+}
+
+fn got(r: &Rig) -> Option<f64> {
+    match r.out(0) { Some(d) => test_last(&d), None => None }
+}
+
+fn info(r: &Rig, name: &str) -> Option<Val> {
+    if let Some(l) = r.ran() { for (k, v) in l.info.iter() { if k.as_str() == name { return Some(v.clone()); } } }
+    None
+}
+
+fn last_starts(r: &Rig) -> usize { match r.ran() { Some(l) => l.starts, None => 0 } }
+
+fn three(r: &mut Rig) {
+    r.wire(0, sample(1.0));
+    r.wire(1, sample(2.0));
+    r.wire(2, sample(3.0));
+}
+
+// rules 5, 6: one expression, three reads that wait
+fn restarts() -> bool {
+    let mut r = Rig::new(&SUM);
+    three(&mut r);
+    if !r.expr("x", Val::F(10.0)) || r.set("none", Val::F(0.0)) || r.set("x", Val::B(true)) || r.set("go", Val::B(true)) { return bad("set"); }
+    r.ask_at(1, 1);
+    r.ask_at(2, 1);
+    r.ask_at(3, 1);
+    if r.cook() != Ok(()) || got(&r) != Some(16.0) { return bad("value"); }
+    if r.starts != 4 || r.exprs != 1 || r.reads != 5 { return bad("counts"); }
+    // every read waits once: reads+1 starts
+    let mut e = Rig::new(&SUM);
+    three(&mut e);
+    e.every = true;
+    if e.cook() != Ok(()) || got(&e) != Some(6.0) || e.starts != 6 || e.reads != 5 { return bad("every"); }
+    // rule 9: a read stays pending over several starts
+    let mut w = Rig::new(&SUM);
+    three(&mut w);
+    w.ask_at(1, 20);
+    if w.cook() != Ok(()) || w.starts != 21 || got(&w) != Some(6.0) { return bad("long wait"); }
+    true
+}
+
+fn swallowed() -> bool {
+    let mut r = Rig::new(&SWALLOW);
+    r.wire(0, sample(4.0));
+    r.ask_at(0, 1);
+    if r.cook() != Ok(()) || r.starts != 2 || got(&r) != Some(4.0) { return bad("swallowed"); }
+    match r.ran() { Some(l) => l.warnings.len() == 1, None => false }
+}
+
+fn made_up() -> bool {
+    let mut r = Rig::new(&MADEUP);
+    if r.cook() != Err(String::from("ask without read")) || r.starts != 1 || r.out(0).is_some() { return bad("made up"); }
+    // the start is thrown away as a whole
+    match r.ran() { Some(l) => l.warnings.len() == 0, None => false }
+}
+
+fn unsettled() -> bool {
+    let mut r = Rig::new(&DRIFT);
+    if r.cook() != Ok(()) { return bad("drift state"); }
+    r.tick();
+    r.every = true;
+    if r.cook() != Err(String::from("cook does not settle")) || last_starts(&r) != 2 { return bad("settle"); }
+    true
+}
+
+// X changes while input 0 waits: the listed X stays, the cook ends
+fn changed_meanwhile() -> bool {
+    let mut r = Rig::new(&SUM);
+    three(&mut r);
+    r.expr("x", Val::F(100.0));
+    r.ask_at(1, 1);
+    r.set_later("x", Val::F(200.0));
+    if r.cook() != Ok(()) || r.starts != 2 || r.exprs != 1 || got(&r) != Some(106.0) { return bad("changed"); }
+    r.tick();
+    if r.cook() != Ok(()) || got(&r) != Some(206.0) { return bad("changed, next cook"); }
+    r.broken("x", "boom");
+    r.tick();
+    if r.cook() != Err(String::from("parameter x: boom")) || r.out(0).is_some() { return bad("broken"); }
+    true
+}
+
+fn pulses() -> bool {
+    let mut r = Rig::new(&SUM);
+    r.press(GO);
+    r.every = true;
+    if r.cook() != Ok(()) || got(&r) != Some(1000.0) { return bad("pulse"); }
+    match r.ran() { Some(l) => if l.pulses.len() != 1 { return bad("taken"); }, None => return false }
+    r.tick();
+    if r.cook() != Ok(()) || got(&r) != Some(0.0) { return bad("taken once"); }
+    true
+}
+
+fn show(a: &dyn Any) -> String {
+    match a.downcast_ref::<u64>() { Some(n) => format!("{}", n), None => String::new() }
+}
+
+// rule 7, and no service in a start that ends in Ask
+fn services() -> bool {
+    let mut r = Rig::new(&SERVE);
+    r.set_service(0u64, show);
+    r.wire(0, sample(1.0));
+    r.every = true;
+    if r.cook() != Ok(()) || got(&r) != Some(1.0) { return bad("service"); }
+    match r.ran() { Some(l) => if l.services.len() != 1 || l.services[0] != "1" { return bad("service record"); }, None => return false }
+    r.every = false;
+    r.tick();
+    r.wire(0, sample(-1.0));
+    if r.cook() != Err(String::from("read after service")) { return bad("read after service"); }
+    let mut n = Rig::new(&SERVE);
+    if n.cook() != Ok(()) || got(&n) != Some(0.0) { return bad("no service"); }
+    match n.ran() { Some(l) => l.services.len() == 1 && l.services[0] == "none", None => false }
+}
+
+fn total(a: &dyn Any) -> String {
+    match a.downcast_ref::<Total>() { Some(t) => format!("{}", t.0), None => String::new() }
+}
+
+// rule 8
+fn states() -> bool {
+    let mut r = Rig::new(&STEP);
+    r.show_state = Some(total);
+    r.wire(0, sample(2.0));
+    if r.cook() != Ok(()) || got(&r) != Some(2.0) { return bad("state"); }
+    r.wire(0, sample(5.0));
+    if r.cook() != Ok(()) || got(&r) != Some(5.0) { return bad("same frame"); }
+    r.tick();
+    r.wire(0, sample(1.0));
+    if r.cook() != Ok(()) || got(&r) != Some(6.0) { return bad("next frame"); }
+    match r.ran() { Some(l) => if l.state != Some(String::from("6")) { return bad("state shown"); }, None => return false }
+    r.tick();
+    r.wire(0, sample(-1.0));
+    if r.cook() != Err(String::from("below 0")) || r.out(0).is_some() { return bad("fail"); }
+    r.tick();
+    r.wire(0, sample(1.0));
+    if r.cook() != Ok(()) || got(&r) != Some(7.0) { return bad("state after fail"); }
+    true
+}
+
+fn frames() -> bool {
+    let mut r = Rig::new(&TIMES);
+    if r.cook() != Ok(()) || got(&r) != Some(102.0) { return bad("slice"); }
+    r.tick();
+    if r.cook() != Ok(()) || got(&r) != Some(202.0) { return bad("tick"); }
+    r.stand();
+    if r.cook() != Ok(()) || got(&r) != Some(202.0) { return bad("keep"); }
+    match r.ran() { Some(l) => l.keep, None => false }
+}
+
+fn reads() -> bool {
+    let mut r = Rig::new(&LOOK);
+    if r.cook() != Err(String::from("input 0 missing")) { return bad("missing"); }
+    r.wire(0, sample(1.0));
+    r.wire(2, sample(2.0));
+    r.every = true;
+    if r.cook() != Ok(()) || got(&r) != Some(12.0) { return bad("all"); }
+    if info(&r, "inputs") != Some(Val::I(2)) || info(&r, "mode") != Some(Val::I(1)) || info(&r, "v0") != Some(Val::F(0.5)) { return bad("defaults"); }
+    if info(&r, "name").is_some() { return bad("nothing found"); }
+    let o = r.add("/there");
+    if let Some(x) = r.other(o) {
+        x.data.push(Some(sample(3.0)));
+        x.last.push(Some(sample(4.0)));
+        x.pars.push((String::from("value"), Val::F(9.0)));
+    }
+    if !r.set("op", Val::S(String::from("/there"))) || !r.set("mode", Val::S(String::from("a"))) || r.set("mode", Val::S(String::from("z"))) { return bad("set"); }
+    if !r.set("k", Val::I(2)) || !r.set("k1v", Val::F(7.0)) { return bad("sequence"); }
+    if r.cook() != Ok(()) { return bad("cook"); }
+    if info(&r, "mode") != Some(Val::I(0)) || info(&r, "v1") != Some(Val::F(7.0)) || info(&r, "finds") != Some(Val::I(1)) { return bad("set values"); }
+    if info(&r, "name") != Some(Val::S(String::from("there"))) || info(&r, "par") != Some(Val::F(9.0)) { return bad("other"); }
+    if info(&r, "data") != Some(Val::F(3.0)) || info(&r, "last") != Some(Val::F(4.0)) { return bad("other data"); }
+    r.unwire(0);
+    r.unwire(2);
+    r.cook() == Err(String::from("input 0 missing"))
+}
+
+fn main() -> u8 {
+    let all = [
+        restarts(), swallowed(), made_up(), unsettled(), changed_meanwhile(), pulses(), services(), states(), frames(),
+        reads(),
+    ];
+    let mut out = 0;
+    for (i, ok) in all.iter().enumerate() {
+        if !*ok { println!("rig {} failed", i); out = 1; }
+    }
+    out
+}

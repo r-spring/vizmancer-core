@@ -1,0 +1,167 @@
+// The two kinds of case lines of `core`: `fn` (core.values, core.network) and `do` (N R19-R21, K R19).
+#![dialect(Rust)]
+use base::Rate;
+use graph::*;
+use super::json::{float, items, number, string, text, write, J};
+
+fn nth(v: &Vec<J>, i: usize) -> J { match v.get(i) { Some(x) => x.clone(), None => J::Null } }
+
+fn whole(j: &J) -> Option<i64> {
+    match j { J::Num(s) => match s.parse::<i64>() { Ok(n) => Some(n), Err(_) => None }, _ => None }
+}
+
+fn count(n: u64) -> J { J::Num(format!("{}", n)) }
+
+fn switch(on: bool) -> J { count(if on { 1 } else { 0 }) }
+
+fn names(v: &Vec<String>) -> J {
+    let mut a: Vec<J> = Vec::new();
+    for s in v.iter() { a.push(string(s.as_str())); }
+    J::Arr(a)
+}
+
+// None: no such function, or arguments it cannot take
+pub fn call(name: &str, args: &Vec<J>) -> Option<J> {
+    let a = nth(args, 0);
+    match name {
+        "str" => Some(string(str_text(number(&a)?).as_str())),
+        "sampletext" => Some(string(sampletext(number(&a)?).as_str())),
+        "num" => Some(match num(text(&a)?.as_str()) { Some(x) => float(x), None => J::Null }),
+        "on" => match &a {
+            J::Str(s) => Some(switch(on(s.as_str()))),
+            _ => Some(switch(number(&a)? > 0.0)),
+        },
+        "legalname" => Some(string(legalname(text(&a)?.as_str()).as_str())),
+        "channelname" => Some(string(channelname(text(&a)?.as_str()).as_str())),
+        "unique" => {
+            let mut v: Vec<String> = Vec::new();
+            for x in items(&a).iter() { v.push(text(x)?); }
+            Some(names(&unique(&v)))
+        }
+        "fraction" => {
+            let r = Rate::near(number(&a)?);
+            Some(J::Arr(vec![count(r.num() as u64), count(r.den() as u64)]))
+        }
+        "hash" | "rand" | "randn" => {
+            let seed = number(&a)?;
+            let stream = whole(&nth(args, 1))?;
+            let i = whole(&nth(args, 2))?;
+            if name == "hash" { Some(string(format!("{:016x}", hash(seed, stream, i)).as_str())) }
+            else if name == "rand" { Some(float(rand(seed, stream, i))) }
+            else { Some(float(randn(seed, stream, i))) }
+        }
+        _ => None,
+    }
+}
+
+// a new empty project with the test types
+struct Project { w: World, u: Undo, c: Cooks, f: Frames }
+
+impl Project {
+    // None: a type was refused
+    fn new() -> Option<Project> {
+        let mut t = Types::new();
+        for d in test_types().iter() { if t.add(*d).is_err() { return None; } }
+        let f = Frames::new(Rate::near(60.0));
+        Some(Project { w: World::new(t), u: Undo::new(), c: Cooks::new(f.clock()), f: f })
+    }
+
+    fn at(&self, j: &J) -> Option<Op> {
+        match j { J::Str(s) => find_path(&self.w, self.w.root(), s.as_str()), _ => None }
+    }
+
+    // `?` commands; null: nothing there
+    fn query(&self, name: &str, a: &Vec<J>) -> J {
+        if name == "?frame" { return count(self.f.frame()); }
+        let o = match self.at(&nth(a, 1)) { Some(o) => o, None => return J::Null };
+        let w = &self.w;
+        let arg = match text(&nth(a, 2)) { Some(s) => s, None => String::new() };
+        match name {
+            "?list" => {
+                let mut v: Vec<J> = Vec::new();
+                for k in w.children(o).iter() { if *k != w.local() { v.push(string(w.name(*k))); } }
+                J::Arr(v)
+            }
+            "?find" => match find_path(w, o, arg.as_str()) { Some(x) => string(w.path(x).as_str()), None => J::Null },
+            "?wires" => {
+                let mut v: Vec<J> = Vec::new();
+                for x in wires(w, o).iter() {
+                    match x {
+                        Some((s, out)) => v.push(J::Arr(vec![string(w.path(*s).as_str()), count(*out as u64)])),
+                        None => v.push(J::Null),
+                    }
+                }
+                J::Arr(v)
+            }
+            "?inputs" => {
+                let mut v: Vec<J> = Vec::new();
+                for k in comp_inputs(w, o).iter() { v.push(string(w.name(*k))); }
+                J::Arr(v)
+            }
+            "?par" => match w.par(o, arg.as_str()) {
+                Some(Val::F(x)) => float(x),
+                Some(Val::I(n)) => J::Num(format!("{}", n)),
+                Some(Val::B(b)) => switch(b),
+                Some(Val::S(s)) => string(s.as_str()),
+                None => J::Null,
+            },
+            "?flag" => match Flag::find(arg.as_str()) { Some(f) => switch(w.flag(o, f)), None => J::Null },
+            "?type" => string(w.type_name(o)),
+            "?id" => count(o.id().raw() as u64),
+            "?current" => match w.current(o) { Some(x) => string(w.name(x)), None => J::Null },
+            "?dock" => match w.dock(o) { Some(x) => string(w.name(x)), None => J::Null },
+            "?place" => { let (x, y) = w.place(o); J::Arr(vec![float(x), float(y)]) }
+            "?value" => match self.c.value(w, o) { Some(x) => float(x), None => J::Null },
+            "?cooks" => count(self.c.cooks(w, o)),
+            "?error" => switch(self.c.has_error(w, o)),
+            "?warning" => switch(self.c.has_warning(w, o)),
+            _ => J::Null,
+        }
+    }
+
+    // false: refused, nothing changed
+    fn command(&mut self, name: &str, line: &J) -> bool {
+        let a = items(line);
+        match name {
+            "frame" => {
+                let n = match whole(&nth(&a, 1)) { Some(n) => n, None => return false };
+                if n < 0 { return false; }
+                let mut s = NoSteps;
+                let mut i: i64 = 0;
+                while i < n {
+                    self.f.run(&mut self.w, &mut self.c, &mut s);
+                    i = i.saturating_add(1);
+                }
+            }
+            "ask" => match self.at(&nth(&a, 1)) { Some(o) => self.c.ask(&self.w, o), None => return false },
+            "watch" => {
+                let o = match self.at(&nth(&a, 1)) { Some(o) => o, None => return false };
+                match whole(&nth(&a, 2)) { Some(x) => self.f.watch(o, x != 0), None => return false }
+            }
+            _ => {
+                let c = match Cmd::from_json(write(line).as_str()) { Ok(c) => c, Err(_) => return false };
+                if self.u.run(&mut self.w, &c).is_err() { return false; }
+                if let Cmd::Par(p, n, _) = &c {
+                    if let Some(o) = find_path(&self.w, self.w.root(), p.as_str()) { self.c.par_set(&self.w, o, n.as_str()); }
+                }
+            }
+        }
+        true
+    }
+}
+
+// the answers of a `do` line; None: no project
+pub fn run_do(lines: &Vec<J>) -> Option<J> {
+    let mut p = Project::new()?;
+    let mut got: Vec<J> = Vec::new();
+    for l in lines.iter() {
+        let a = items(l);
+        let name = match text(&nth(&a, 0)) { Some(s) => s, None => String::new() };
+        if name.as_str().starts_with("?") {
+            got.push(p.query(name.as_str(), &a));
+        } else if !p.command(name.as_str(), l) {
+            got.push(J::Obj(vec![(String::from("error"), J::Bool(true))]));
+        }
+    }
+    Some(J::Arr(got))
+}

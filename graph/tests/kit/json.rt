@@ -1,0 +1,213 @@
+// JSON (RFC 8259) for the case runner: read, write back, compare by FORMAT `## cases`.
+#![dialect(Rust)]
+
+// a number keeps its text, so writing a command back changes nothing
+#[derive(Clone, Drop)]
+pub enum J { Null, Bool(bool), Num(String), Str(String), Arr(Vec<J>), Obj(Vec<(String, J)>) }
+
+struct Reader { c: Vec<char>, at: usize }
+
+impl Reader {
+    fn peek(&self) -> char { if self.at < self.c.len() { self.c[self.at] } else { '\0' } }
+    fn next(&mut self) -> char {
+        let c = self.peek();
+        if self.at < self.c.len() { self.at = self.at.saturating_add(1); }
+        c
+    }
+    fn eat(&mut self, c: char) -> bool {
+        while self.peek() == ' ' || self.peek() == '\t' || self.peek() == '\r' || self.peek() == '\n' { self.next(); }
+        if self.peek() != c { return false; }
+        self.next();
+        true
+    }
+    fn hex4(&mut self) -> Option<u32> {
+        let mut n: u32 = 0;
+        let mut i: usize = 0;
+        while i < 4 {
+            let d = match self.next().to_digit(16) { Some(d) => d, None => return None };
+            n = n.wrapping_mul(16).wrapping_add(d);
+            i = i.saturating_add(1);
+        }
+        Some(n)
+    }
+    // after the opening quote
+    fn text(&mut self) -> Option<String> {
+        let mut s = String::new();
+        loop {
+            if self.at >= self.c.len() { return None; }
+            let c = self.next();
+            if c == '"' { return Some(s); }
+            if c != '\\' { s.push(c); continue; }
+            let e = self.next();
+            let c = match e {
+                '"' => '"', '\\' => '\\', '/' => '/', 'b' => '\u{8}', 'f' => '\u{c}', 'n' => '\n', 'r' => '\r', 't' => '\t',
+                'u' => {
+                    let mut n = self.hex4()?;
+                    if n >= 0xD800 && n < 0xDC00 {
+                        if self.next() != '\\' || self.next() != 'u' { return None; }
+                        let low = self.hex4()?;
+                        n = 0x10000u32.wrapping_add(n.wrapping_sub(0xD800).wrapping_mul(1024)).wrapping_add(low.wrapping_sub(0xDC00));
+                    }
+                    match char::from_u32(n) { Some(c) => c, None => return None }
+                }
+                _ => return None,
+            };
+            s.push(c);
+        }
+    }
+    // None: not JSON, or nested deeper than `deep`
+    fn value(&mut self, deep: u32) -> Option<J> {
+        if deep == 0 { return None; }
+        if self.eat('"') { return Some(J::Str(self.text()?)); }
+        if self.eat('[') {
+            let mut v: Vec<J> = Vec::new();
+            if self.eat(']') { return Some(J::Arr(v)); }
+            loop {
+                v.push(self.value(deep - 1)?);
+                if self.eat(']') { return Some(J::Arr(v)); }
+                if !self.eat(',') { return None; }
+            }
+        }
+        if self.eat('{') {
+            let mut v: Vec<(String, J)> = Vec::new();
+            if self.eat('}') { return Some(J::Obj(v)); }
+            loop {
+                if !self.eat('"') { return None; }
+                let k = self.text()?;
+                if !self.eat(':') { return None; }
+                let x = self.value(deep - 1)?;
+                v.push((k, x));
+                if self.eat('}') { return Some(J::Obj(v)); }
+                if !self.eat(',') { return None; }
+            }
+        }
+        let mut s = String::new();
+        loop {
+            let c = self.peek();
+            if !(c.is_ascii_alphanumeric() || c == '-' || c == '+' || c == '.') { break; }
+            s.push(self.next());
+        }
+        if s == "null" { return Some(J::Null); }
+        if s == "true" { return Some(J::Bool(true)); }
+        if s == "false" { return Some(J::Bool(false)); }
+        match s.parse::<f64>() { Ok(_) => Some(J::Num(s)), Err(_) => None }
+    }
+}
+
+pub fn read(line: &str) -> Option<J> {
+    let mut c: Vec<char> = Vec::new();
+    for x in line.chars() { c.push(x); }
+    let mut r = Reader { c: c, at: 0 };
+    r.value(64)
+}
+
+fn put_text(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => if (c as u32) < 32 { out.push_str(&format!("\\u{:04x}", c as u32)); } else { out.push(c); },
+        }
+    }
+    out.push('"');
+}
+
+fn put(out: &mut String, j: &J) {
+    match j {
+        J::Null => out.push_str("null"),
+        J::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        J::Num(s) => out.push_str(s.as_str()),
+        J::Str(s) => put_text(out, s.as_str()),
+        J::Arr(v) => {
+            out.push('[');
+            let mut first = true;
+            for x in v.iter() { if !first { out.push(','); } first = false; put(out, x); }
+            out.push(']');
+        }
+        J::Obj(v) => {
+            out.push('{');
+            let mut first = true;
+            for (k, x) in v.iter() {
+                if !first { out.push(','); }
+                first = false;
+                put_text(out, k.as_str());
+                out.push(':');
+                put(out, x);
+            }
+            out.push('}');
+        }
+    }
+}
+
+pub fn write(j: &J) -> String {
+    let mut s = String::new();
+    put(&mut s, j);
+    s
+}
+
+pub fn get(j: &J, key: &str) -> Option<J> {
+    if let J::Obj(v) = j { for (k, x) in v.iter() { if k.as_str() == key { return Some(x.clone()); } } }
+    None
+}
+
+pub fn items(j: &J) -> Vec<J> { match j { J::Arr(v) => v.clone(), _ => Vec::new() } }
+
+pub fn text(j: &J) -> Option<String> { match j { J::Str(s) => Some(s.clone()), _ => None } }
+
+// a number; `"nan" "inf" "-inf"` as text too
+pub fn number(j: &J) -> Option<f64> {
+    match j {
+        J::Num(s) => match s.parse::<f64>() { Ok(x) => Some(x), Err(_) => None },
+        J::Str(s) => {
+            if s == "nan" { Some(f64::NAN) } else if s == "inf" { Some(f64::INFINITY) }
+            else if s == "-inf" { Some(f64::NEG_INFINITY) } else { None }
+        }
+        _ => None,
+    }
+}
+
+pub fn float(x: f64) -> J {
+    if x.is_nan() { J::Str(String::from("nan")) }
+    else if x == f64::INFINITY { J::Str(String::from("inf")) }
+    else if x == f64::NEG_INFINITY { J::Str(String::from("-inf")) }
+    else { J::Num(format!("{}", x)) }
+}
+
+pub fn string(s: &str) -> J { J::Str(String::from(s)) }
+
+// whole numbers, text, names, counts and order exactly, other numbers within tol
+pub fn same(got: &J, want: &J, tol: f64) -> bool {
+    match (got, want) {
+        (J::Null, J::Null) => true,
+        (J::Bool(a), J::Bool(b)) => *a == *b,
+        (J::Str(a), J::Str(b)) => a == b,
+        (J::Num(_), J::Num(_)) => {
+            let a = match number(got) { Some(x) => x, None => return false };
+            let b = match number(want) { Some(x) => x, None => return false };
+            if a == b { return true; }
+            b != b.trunc() && (a - b).abs() <= tol * b.abs().max(1.0)
+        }
+        (J::Arr(a), J::Arr(b)) => {
+            if a.len() != b.len() { return false; }
+            let mut i: usize = 0;
+            while i < a.len() && i < b.len() {
+                if !same(&a[i], &b[i], tol) { return false; }
+                i += 1;
+            }
+            true
+        }
+        (J::Obj(a), J::Obj(b)) => {
+            if a.len() != b.len() { return false; }
+            for (k, x) in b.iter() {
+                let y = match get(got, k.as_str()) { Some(y) => y, None => return false };
+                if !same(&y, x, tol) { return false; }
+            }
+            true
+        }
+        _ => false,
+    }
+}

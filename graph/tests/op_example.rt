@@ -1,0 +1,488 @@
+// op.md piece example: THE PATTERN TO COPY for an operator. One made-up operator each: CHOP with input, sliced CHOP
+// with slice + keep, DAT, state, error, pulse, sequence, shared page. Timelines are not there yet.
+// An operator = constants for its parameters (the tool writes them), one static `OpDef`, one `cook`.
+// cook: read everything, then compute, then put out. Pass `Stop` on with `?`. Bind a read to a local before it goes
+// into another call on `cx`. Nothing is kept outside the state.
+// Each case runs twice on the rig (without Ask, with Ask at every read), then the same operator on the real graph.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use base::{Chan, Rate};
+use graph::*;
+use std::any::Any;
+
+const CHOP_NEED: &[InDef] = &[InDef { family: Family::Chop, need: true, label: "source" }];
+const CHOP_MAY: &[InDef] = &[InDef { family: Family::Chop, need: false, label: "source" }];
+const DAT_NEED: &[InDef] = &[InDef { family: Family::Dat, need: true, label: "text" }];
+const CHOP_OUT: &[Family] = &[Family::Chop];
+const DAT_OUT: &[Family] = &[Family::Dat];
+
+// ---- shared helpers of a CHOP crate
+
+fn made(rate: Rate, start: i64, sliced: bool, chans: Vec<Chan>) -> Result<Data, Stop> {
+    match Data::chop(rate, start, sliced, chans) { Ok(d) => Ok(d), Err(f) => Err(Stop::Fail(f.msg.clone())) }
+}
+
+fn chan(name: &str, v: Vec<f64>) -> Result<Chan, Stop> {
+    match Chan::new(name, v) { Ok(c) => Ok(c), Err(f) => Err(Stop::Fail(f.msg.clone())) }
+}
+
+// every sample of `d` through f, in the same shape
+fn map(d: &Data, f: fn(f64, f64) -> f64, k: f64) -> Result<Data, Stop> {
+    let b = match d { Data::Chop(b) => b, _ => return Err(Stop::Fail(String::from("input is no CHOP"))) };
+    let mut out: Vec<Chan> = Vec::new();
+    for c in b.chans().iter() {
+        let mut v: Vec<f64> = Vec::new();
+        for x in c.samples().iter() { v.push(f(*x, k)); }
+        out.push(chan(c.name(), v)?);
+    }
+    made(b.rate(), b.start(), b.sliced(), out)
+}
+
+fn times_k(x: f64, k: f64) -> f64 { x * k }
+
+// ---- 1. CHOP with input
+const GAIN: usize = 0;
+static EXGAIN: OpDef = OpDef {
+    name: "exgainCHOP", family: Family::Chop, ins: CHOP_NEED, outs: CHOP_OUT, cook: gain,
+    pars: &[ParDef { name: "gain", label: "Gain", default: Def::F(1.0), slider: (0.0, 2.0), ..ParDef::NONE }],
+    ..OpDef::NONE
+};
+fn gain(cx: &mut Cx) -> Result<(), Stop> {
+    // a needed input without wire has already failed here
+    let d = match cx.input(0)? { Some(d) => d, None => return Ok(()) };
+    let g = cx.num(GAIN)?;
+    let out = map(&d, times_k, g)?;
+    cx.out(0, out);
+    Ok(())
+}
+
+// ---- 2. sliced CHOP: only the samples due in this frame
+const RATE: usize = 0;
+static EXRAMP: OpDef = OpDef {
+    name: "exrampCHOP", family: Family::Chop, outs: CHOP_OUT, cook: ramp,
+    pars: &[ParDef { name: "rate", label: "Rate", default: Def::F(120.0), lo: Some(1.0), ..ParDef::NONE }],
+    ..OpDef::NONE
+};
+fn ramp(cx: &mut Cx) -> Result<(), Stop> {
+    let rate = Rate::near(cx.num(RATE)?);
+    // None: nothing due, or time stands: the outputs of the last frame stay
+    let (first, last) = match cx.slice(rate) { Some(s) => s, None => { cx.keep(); return Ok(()); } };
+    let mut v: Vec<f64> = Vec::new();
+    let mut i = first;
+    while i <= last {
+        v.push((i as f64) / rate.as_f64());
+        i = i.saturating_add(1);
+    }
+    let out = made(rate, first, true, vec![chan("seconds", v)?])?;
+    cx.out(0, out);
+    Ok(())
+}
+
+// ---- 3. DAT: a table of the words of each line; selective; warning and info
+static EXWORDS: OpDef = OpDef {
+    name: "exwordsDAT", family: Family::Dat, ins: DAT_NEED, outs: DAT_OUT, cook: words, ..OpDef::NONE
+};
+fn words(cx: &mut Cx) -> Result<(), Stop> {
+    let d = match cx.input(0)? { Some(d) => d, None => return Ok(()) };
+    let text = match &d {
+        Data::Dat(t) => match t.as_text() { Some(s) => s, None => return Err(Stop::Fail(String::from("input is a table"))) },
+        _ => return Err(Stop::Fail(String::from("input is no DAT"))),
+    };
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut blank = false;
+    for line in text.split('\n') {
+        let mut row: Vec<String> = Vec::new();
+        for w in line.split_whitespace() { row.push(String::from(w)); }
+        if row.len() == 0 { blank = true; } else { rows.push(row); }
+    }
+    let n = rows.len() as i64;
+    let t = match Dat::table(rows, 0) { Ok(t) => t, Err(f) => return Err(Stop::Fail(f.msg.clone())) };
+    if blank { cx.warn("blank lines left out"); }
+    cx.info("rows", Val::I(n));
+    cx.out(0, Data::dat(t));
+    cx.spare_if_same();
+    Ok(())
+}
+
+// ---- 4. state: adds up the first sample of its input, once per frame; `hold` stops it
+const HOLD: usize = 0;
+static EXSUM: OpDef = OpDef {
+    name: "exsumCHOP", family: Family::Chop, ins: CHOP_MAY, outs: CHOP_OUT, cook: running,
+    pars: &[ParDef { name: "hold", label: "Hold", kind: Kind::Toggle, default: Def::B(false), ..ParDef::NONE }],
+    ..OpDef::NONE
+};
+// a named struct without type parameters
+struct Total(f64);
+fn running(cx: &mut Cx) -> Result<(), Stop> {
+    let add = match cx.input(0)? { Some(d) => match test_last(&d) { Some(x) => x, None => 0.0 }, None => 0.0 };
+    let hold = cx.on(HOLD)?;
+    // without this the operator would cook only when its input changes
+    cx.again();
+    // state of the last cooked frame: a second cook in one frame starts from the same
+    let was = match cx.state::<Total>() { Some(t) => t.0, None => 0.0 };
+    let now = if hold { was } else { was + add };
+    cx.set_state(Total(now));
+    let out = made(Rate::near(60.0), 0, false, vec![chan("sum", vec![now])?])?;
+    cx.out(0, out);
+    Ok(())
+}
+
+// ---- 5. error: a Fail empties the outputs and shows its text
+static EXROOT: OpDef = OpDef { name: "exrootCHOP", family: Family::Chop, ins: CHOP_NEED, outs: CHOP_OUT, cook: root, ..OpDef::NONE };
+fn below_zero(d: &Data) -> bool {
+    if let Data::Chop(b) = d {
+        for c in b.chans().iter() { for x in c.samples().iter() { if *x < 0.0 { return true; } } }
+    }
+    false
+}
+fn square_root(x: f64, _k: f64) -> f64 { x.sqrt() }
+fn root(cx: &mut Cx) -> Result<(), Stop> {
+    let d = match cx.input(0)? { Some(d) => d, None => return Ok(()) };
+    if below_zero(&d) { return Err(Stop::Fail(String::from("sample below 0"))); }
+    let out = map(&d, square_root, 0.0)?;
+    cx.out(0, out);
+    Ok(())
+}
+
+// ---- 6. pulse: takes over the input when pressed, keeps it until the next press
+const TAKE: usize = 0;
+static EXLATCH: OpDef = OpDef {
+    name: "exlatchCHOP", family: Family::Chop, ins: CHOP_NEED, outs: CHOP_OUT, cook: latch,
+    pars: &[ParDef { name: "take", label: "Take", kind: Kind::Pulse, ..ParDef::NONE }], ..OpDef::NONE
+};
+struct Held(f64);
+fn latch(cx: &mut Cx) -> Result<(), Stop> {
+    let take = cx.pulsed(TAKE)?;
+    // read only when pressed: an input that the last cook did not read does not make it cook again
+    let new = if take {
+        match cx.input(0)? { Some(d) => test_last(&d), None => None }
+    } else {
+        None
+    };
+    let v = match new { Some(x) => x, None => match cx.state::<Held>() { Some(h) => h.0, None => 0.0 } };
+    cx.set_state(Held(v));
+    let out = made(Rate::near(60.0), 0, false, vec![chan("held", vec![v])?])?;
+    cx.out(0, out);
+    Ok(())
+}
+
+// ---- 7. sequence: one channel per block
+const CONST: usize = 0;
+const NAME: usize = 1;
+const VALUE: usize = 2;
+static EXBANK: OpDef = OpDef {
+    name: "exbankCHOP", family: Family::Chop, outs: CHOP_OUT, cook: bank,
+    pars: &[
+        ParDef { name: "const", label: "Constants", kind: Kind::Sequence, default: Def::I(1), ..ParDef::NONE },
+        ParDef { name: "name", label: "Name", kind: Kind::Str, default: Def::S("chan"), seq: Some(CONST), ..ParDef::NONE },
+        ParDef { name: "value", label: "Value", default: Def::F(0.0), seq: Some(CONST), ..ParDef::NONE },
+    ],
+    ..OpDef::NONE
+};
+fn bank(cx: &mut Cx) -> Result<(), Stop> {
+    let n = cx.blocks(CONST)?;
+    let mut chans: Vec<Chan> = Vec::new();
+    let mut b: usize = 0;
+    while b < n {
+        let name = cx.text_at(NAME, b)?;
+        let value = cx.num_at(VALUE, b)?;
+        chans.push(chan(&name, vec![value])?);
+        b += 1;
+    }
+    let out = made(Rate::near(60.0), 0, false, chans)?;
+    cx.out(0, out);
+    Ok(())
+}
+
+// ---- 8. shared page: one list per family, numbers from SHARED, the same in every operator of it
+const COMMON: &[ParDef] = &[ParDef { name: "scale", label: "Scale", page: "Common", default: Def::F(1.0), ..ParDef::NONE }];
+const SCALE: usize = SHARED;
+static EXNEG: OpDef = OpDef {
+    name: "exnegCHOP", family: Family::Chop, ins: CHOP_NEED, outs: CHOP_OUT, shared: COMMON, cook: neg, ..OpDef::NONE
+};
+static EXABS: OpDef = OpDef {
+    name: "exabsCHOP", family: Family::Chop, ins: CHOP_NEED, outs: CHOP_OUT, shared: COMMON, cook: absolute, ..OpDef::NONE
+};
+fn negated(x: f64, k: f64) -> f64 { -x * k }
+fn positive(x: f64, k: f64) -> f64 { x.abs() * k }
+fn shared_cook(cx: &mut Cx, f: fn(f64, f64) -> f64) -> Result<(), Stop> {
+    let d = match cx.input(0)? { Some(d) => d, None => return Ok(()) };
+    let k = cx.num(SCALE)?;
+    let out = map(&d, f, k)?;
+    cx.out(0, out);
+    Ok(())
+}
+fn neg(cx: &mut Cx) -> Result<(), Stop> { shared_cook(cx, negated) }
+fn absolute(cx: &mut Cx) -> Result<(), Stop> { shared_cook(cx, positive) }
+
+// ======== cases on the rig, each run by twice
+
+fn one(x: f64) -> Data {
+    match test_sample(x) { Ok(d) => d, Err(_) => Data::dat(Dat::text(String::from("no sample"))) }
+}
+
+fn text(s: &str) -> Data { Data::dat(Dat::text(String::from(s))) }
+
+// samples of the first channel
+fn samples(d: &Option<Data>) -> Vec<f64> {
+    let mut v: Vec<f64> = Vec::new();
+    if let Some(Data::Chop(b)) = d {
+        if let Some(c) = b.chans().get(0) { for x in c.samples().iter() { v.push(*x); } }
+    }
+    v
+}
+
+fn cooked(r: &mut Rig, what: &str, want: &[f64]) {
+    let end = r.cook();
+    let got = samples(&r.out(0));
+    let mut same = end == Ok(()) && got.len() == want.len();
+    let mut i: usize = 0;
+    while same && i < want.len() { if got[i] != want[i] { same = false; } i += 1; }
+    r.check(same, what);
+}
+
+fn failed(r: &mut Rig, text: &str) {
+    let end = r.cook();
+    let empty = r.out(0).is_none();
+    r.check(end == Err(String::from(text)) && empty, text);
+}
+
+fn gain_case(r: &mut Rig) {
+    failed(r, "input 0 missing");
+    r.wire(0, one(3.0));
+    cooked(r, "gain 1", &[3.0]);
+    r.set("gain", Val::F(2.0));
+    r.tick();
+    cooked(r, "gain 2", &[6.0]);
+}
+
+fn ramp_case(r: &mut Rig) {
+    // frame 1 at 60 per second: samples 1 and 2 of 120 per second
+    cooked(r, "first frame", &[1.0 / 120.0, 2.0 / 120.0]);
+    r.tick();
+    cooked(r, "next frame", &[3.0 / 120.0, 4.0 / 120.0]);
+    r.stand();
+    cooked(r, "time stands", &[3.0 / 120.0, 4.0 / 120.0]);
+    let kept = match r.ran() { Some(l) => l.keep, None => false };
+    r.check(kept, "keep");
+}
+
+fn cell(d: &Option<Data>, row: usize, col: usize, want: &str) -> bool {
+    match d { Some(Data::Dat(t)) => t.cell(row, col) == Some(want), _ => false }
+}
+
+fn words_case(r: &mut Rig) {
+    r.wire(0, text("a b\n\nc"));
+    let end = r.cook();
+    let d = r.out(0);
+    r.check(end == Ok(()) && cell(&d, 0, 1, "b") && cell(&d, 1, 0, "c") && cell(&d, 1, 1, ""), "table");
+    let told = match r.ran() { Some(l) => l.warnings.len() == 1 && l.info.len() == 1 && l.spare, None => false };
+    r.check(told, "warning, info, selective");
+    match Dat::table(Vec::new(), 1) { Ok(t) => r.wire(0, Data::dat(t)), Err(_) => r.check(false, "no table") }
+    r.tick();
+    failed(r, "input is a table");
+}
+
+fn total(a: &dyn Any) -> String {
+    if let Some(t) = a.downcast_ref::<Total>() { return format!("{}", t.0); }
+    if let Some(h) = a.downcast_ref::<Held>() { return format!("{}", h.0); }
+    String::new()
+}
+
+fn sum_case(r: &mut Rig) {
+    r.show_state = Some(total);
+    r.wire(0, one(2.0));
+    cooked(r, "first", &[2.0]);
+    cooked(r, "same frame", &[2.0]);
+    r.tick();
+    cooked(r, "adds", &[4.0]);
+    r.set("hold", Val::B(true));
+    r.tick();
+    cooked(r, "held", &[4.0]);
+}
+
+fn root_case(r: &mut Rig) {
+    r.wire(0, one(9.0));
+    cooked(r, "root", &[3.0]);
+    r.wire(0, one(-1.0));
+    r.tick();
+    failed(r, "sample below 0");
+}
+
+fn latch_case(r: &mut Rig) {
+    r.show_state = Some(total);
+    r.wire(0, one(5.0));
+    cooked(r, "not pressed", &[0.0]);
+    r.press(TAKE);
+    r.tick();
+    cooked(r, "pressed", &[5.0]);
+    r.wire(0, one(7.0));
+    r.tick();
+    cooked(r, "kept", &[5.0]);
+}
+
+fn named(d: &Option<Data>, name: &str, x: f64) -> bool {
+    match d {
+        Some(Data::Chop(b)) => match b.find(name) { Some(c) => c.samples().get(0) == Some(&x), None => false },
+        _ => false,
+    }
+}
+
+fn bank_case(r: &mut Rig) {
+    cooked(r, "one block", &[0.0]);
+    r.set("const", Val::I(2));
+    r.set("const0name", Val::S(String::from("a")));
+    r.set("const1name", Val::S(String::from("b")));
+    r.set("const1value", Val::F(4.0));
+    r.tick();
+    let end = r.cook();
+    let d = r.out(0);
+    r.check(end == Ok(()) && named(&d, "a", 0.0) && named(&d, "b", 4.0), "two blocks");
+}
+
+fn neg_case(r: &mut Rig) {
+    r.wire(0, one(-3.0));
+    r.set("scale", Val::F(2.0));
+    cooked(r, "negated", &[6.0]);
+}
+
+fn abs_case(r: &mut Rig) {
+    r.wire(0, one(-3.0));
+    r.set("scale", Val::F(2.0));
+    cooked(r, "absolute", &[6.0]);
+}
+
+fn on_rig() -> bool {
+    let cases: [(&'static OpDef, fn(&mut Rig)); 9] = [
+        (&EXGAIN, gain_case), (&EXRAMP, ramp_case), (&EXWORDS, words_case), (&EXSUM, sum_case), (&EXROOT, root_case),
+        (&EXLATCH, latch_case), (&EXBANK, bank_case), (&EXNEG, neg_case), (&EXABS, abs_case),
+    ];
+    let mut ok = true;
+    for (def, case) in cases.iter() {
+        let def: &'static OpDef = *def;
+        if let Err(t) = twice(def, *case) { println!("{}: {}", def.name, t); ok = false; }
+    }
+    ok
+}
+
+// ======== the same operators on the graph
+
+// a DAT source: the graph has no test type for it
+static EXTEXT: OpDef = OpDef {
+    name: "extextDAT", family: Family::Dat, outs: DAT_OUT, cook: textsrc,
+    pars: &[ParDef { name: "text", kind: Kind::Str, default: Def::S(""), ..ParDef::NONE }], ..OpDef::NONE
+};
+fn textsrc(cx: &mut Cx) -> Result<(), Stop> {
+    let s = cx.text(0)?;
+    cx.out(0, text(&s));
+    Ok(())
+}
+
+struct Net { w: World, c: Cooks, f: Frames, bad: bool }
+
+impl Net {
+    fn new() -> Net {
+        let mut types = Types::new();
+        let mut bad = false;
+        for d in test_types().iter() { if types.add(*d).is_err() { bad = true; } }
+        let own: [&'static OpDef; 10] =
+            [&EXGAIN, &EXRAMP, &EXWORDS, &EXSUM, &EXROOT, &EXLATCH, &EXBANK, &EXNEG, &EXABS, &EXTEXT];
+        for d in own.iter() { if types.add(*d).is_err() { bad = true; } }
+        let f = Frames::new(Rate::near(60.0));
+        Net { w: World::new(types), c: Cooks::new(f.clock()), f: f, bad: bad }
+    }
+
+    fn make(&mut self, t: &str, name: &str) -> Op {
+        let root = self.w.root();
+        match self.w.create(root, t, Some(name)) { Ok(o) => o, Err(_) => { self.bad = true; root } }
+    }
+
+    fn wire(&mut self, from: Op, to: Op) {
+        if connect(&mut self.w, from, 0, to, Some(0)).is_err() { self.bad = true; }
+    }
+
+    fn set(&mut self, op: Op, name: &str, v: Val) {
+        if self.w.set_par(op, name, v).is_err() { self.bad = true; }
+        self.c.par_set(&self.w, op, name);
+    }
+
+    fn run(&mut self) {
+        let mut s = NoSteps;
+        self.f.run(&mut self.w, &mut self.c, &mut s);
+    }
+
+    fn got(&self, op: Op) -> Vec<f64> { samples(&self.c.data(&self.w, op, 0)) }
+
+    fn is(&mut self, what: &str, op: Op, want: &[f64]) {
+        let got = self.got(op);
+        let mut same = got.len() == want.len();
+        let mut i: usize = 0;
+        while same && i < want.len() { if got[i] != want[i] { same = false; } i += 1; }
+        if !same { println!("graph: {}", what); self.bad = true; }
+    }
+
+    fn check(&mut self, ok: bool, what: &str) { if !ok { println!("graph: {}", what); self.bad = true; } }
+}
+
+fn on_graph() -> bool {
+    let mut n = Net::new();
+    let src = n.make("testconstCHOP", "src");
+    n.set(src, "value", Val::F(-4.0));
+    let neg = n.make("exnegCHOP", "neg");
+    let abs = n.make("exabsCHOP", "abs");
+    let gain = n.make("exgainCHOP", "gain");
+    let root = n.make("exrootCHOP", "root");
+    let bad = n.make("exrootCHOP", "bad");
+    let sum = n.make("exsumCHOP", "sum");
+    let latch = n.make("exlatchCHOP", "latch");
+    let ramp = n.make("exrampCHOP", "ramp");
+    let bank = n.make("exbankCHOP", "bank");
+    let txt = n.make("extextDAT", "txt");
+    let words = n.make("exwordsDAT", "words");
+    n.wire(src, neg);
+    n.wire(src, abs);
+    n.wire(abs, gain);
+    n.wire(abs, root);
+    n.wire(src, bad);
+    n.wire(abs, sum);
+    n.wire(abs, latch);
+    n.wire(txt, words);
+    n.set(gain, "gain", Val::F(3.0));
+    n.set(neg, "scale", Val::F(0.5));
+    n.set(bank, "const0value", Val::F(8.0));
+    n.set(txt, "text", Val::S(String::from("x y")));
+    let all = [neg, abs, gain, root, bad, sum, latch, ramp, bank, words];
+    for o in all.iter() { n.f.watch(*o, true); }
+
+    n.run();
+    n.is("neg", neg, &[2.0]);
+    n.is("abs", abs, &[4.0]);
+    n.is("gain", gain, &[12.0]);
+    n.is("root", root, &[2.0]);
+    let error = n.c.error(&n.w, bad) == Some(String::from("sample below 0"));
+    n.check(error, "error");
+    n.is("error output", bad, &[]);
+    n.is("sum", sum, &[4.0]);
+    n.is("latch", latch, &[0.0]);
+    n.is("ramp", ramp, &[1.0 / 120.0, 2.0 / 120.0]);
+    n.is("bank", bank, &[8.0]);
+    let table = cell(&n.c.data(&n.w, words, 0), 0, 1, "y");
+    n.check(table, "words");
+
+    n.c.press(&n.w, latch, TAKE);
+    n.run();
+    n.is("sum adds", sum, &[8.0]);
+    n.is("latch pressed", latch, &[4.0]);
+    n.is("ramp moves", ramp, &[3.0 / 120.0, 4.0 / 120.0]);
+
+    n.f.stand(true);
+    n.run();
+    n.is("ramp keeps", ramp, &[3.0 / 120.0, 4.0 / 120.0]);
+    !n.bad
+}
+
+fn main() -> u8 {
+    let a = on_rig();
+    let b = on_graph();
+    if a && b { 0 } else { 1 }
+}
