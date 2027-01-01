@@ -1,0 +1,401 @@
+// The lines `param:`, `in:`, `out:` of a spec file as data, FORMAT.md "spec file". Every Err is `line <n>: <reason>`.
+#![dialect(Rust)]
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Float, Int, Toggle, Str, Pulse, Momentary, Color, File, FileSave, Folder, Header, Python, Menu, StrMenu, Op, Sequence,
+}
+
+// one parameter; a group `t{x,y,z}` gives one per member
+#[derive(Clone)]
+pub struct Par {
+    pub name: String, // in a sequence without `const<n>`
+    pub label: String,
+    pub page: String,
+    pub help: String,
+    pub off: String,
+    pub kind: Kind,
+    pub default: String, // checked: a number, 0 or 1, the name of an entry
+    pub lo: Option<String>,
+    pub hi: Option<String>,
+    pub slider: Option<(String, String)>,
+    pub menu: Vec<(String, String)>, // empty: entries appear at run time
+    pub family: Option<String>, // of an `op(..)`, as in FAMILIES
+    pub sep: bool,
+    pub row: u8,
+    pub seq: Option<String>, // name of its sequence
+    pub line: usize,
+}
+
+#[derive(Clone)]
+pub struct In { pub family: String, pub need: bool, pub label: String }
+
+pub struct Spec { pub id: String, pub pars: Vec<Par>, pub ins: Vec<In>, pub many: bool, pub outs: Vec<String> }
+
+pub const FAMILIES: [&str; 7] = ["TOP", "CHOP", "SOP", "POP", "DAT", "MAT", "COMP"];
+
+// each alone on its line starts a part
+const PARTS: [&str; 17] = [
+    "title:", "does:", "work:", "needs:", "in:", "out:", "param:", "fn:", "info:", "callback:", "state:", "layout:",
+    "command:", "pointer:", "rule:", "edge:", "open:",
+];
+
+fn at<T>(line: usize, why: &str) -> Result<T, String> { Err(format!("line {}: {}", line, why)) }
+
+fn is_part(s: &str) -> bool {
+    for p in PARTS.iter() { if *p == s { return true; } }
+    false
+}
+
+fn is_family(s: &str) -> bool {
+    for f in FAMILIES.iter() { if *f == s { return true; } }
+    false
+}
+
+// a letter, then letters and digits
+pub fn is_name(s: &str) -> bool {
+    let mut first = true;
+    for c in s.chars() {
+        if !(c.is_ascii_alphabetic() || (!first && c.is_ascii_digit())) { return false; }
+        first = false;
+    }
+    !first
+}
+
+// a finite number as it may stand in a program: `.5` gets its 0, `+` goes. None: no number
+fn number(s: &str, whole: bool) -> Option<String> {
+    let (sign, t) = match s.strip_prefix('-') {
+        Some(t) => ("-", t),
+        None => ("", match s.strip_prefix('+') { Some(t) => t, None => s }),
+    };
+    for c in t.chars() {
+        if !(c.is_ascii_digit() || (!whole && (c == '.' || c == 'e' || c == 'E' || c == '-' || c == '+'))) { return None; }
+    }
+    let first = match t.chars().next() { Some(c) => c, None => return None };
+    if !(first.is_ascii_digit() || first == '.') { return None; }
+    if whole {
+        let n = format!("{}{}", sign, t);
+        return match n.parse::<i64>() { Ok(i) => Some(format!("{}", i)), Err(_) => None };
+    }
+    match t.parse::<f64>() { Ok(x) => if !x.is_finite() { return None; }, Err(_) => return None }
+    let mut body = String::new();
+    if first == '.' { body.push('0'); }
+    // `5.` and `5.e3` are no numbers in a program
+    let mut after_dot = false;
+    let mut dot = false;
+    for c in t.chars() {
+        if after_dot && !c.is_ascii_digit() { body.push('0'); }
+        after_dot = c == '.';
+        if c == '.' || c == 'e' || c == 'E' { dot = true; }
+        body.push(c);
+    }
+    if after_dot { body.push('0'); }
+    if !dot { body.push_str(".0"); }
+    Some(format!("{}{}", sign, body))
+}
+
+fn words(s: &str) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for w in s.split_whitespace() { v.push(String::from(w)); }
+    v
+}
+
+// text inside the brackets of `head(..)`; None: there are none
+fn inside(s: &str, head: &str) -> Option<String> {
+    let t = s.strip_prefix(head)?;
+    let t = t.trim_start();
+    let t = t.strip_prefix('(')?;
+    let t = t.strip_suffix(')')?;
+    Some(String::from(t.trim()))
+}
+
+// does `name=` start here
+fn entry_starts(s: &str) -> bool {
+    let mut any = false;
+    for c in s.trim_start().chars() {
+        if c == '=' { return any; }
+        if c == ',' || c.is_whitespace() { return false; }
+        any = true;
+    }
+    false
+}
+
+// `a=Label, still a,b=Other`
+fn entries(s: &str) -> Option<Vec<(String, String)>> {
+    let mut found: Vec<String> = Vec::new();
+    for piece in s.split(',') {
+        if found.len() == 0 || entry_starts(piece) {
+            found.push(String::from(piece));
+        } else if let Some(mut last) = found.pop() {
+            last.push(',');
+            last.push_str(piece);
+            found.push(last);
+        }
+    }
+    let mut v: Vec<(String, String)> = Vec::new();
+    for e in found.iter() {
+        if !entry_starts(e.as_str()) { return None; }
+        match e.split_once('=') {
+            Some((name, label)) => v.push((String::from(name.trim()), String::from(label.trim()))),
+            None => return None,
+        }
+    }
+    Some(v)
+}
+
+struct Type { kind: Kind, menu: Vec<(String, String)>, family: Option<String>, blocks: Option<String> }
+
+fn plain(kind: Kind) -> Type { Type { kind: kind, menu: Vec::new(), family: None, blocks: None } }
+
+fn type_of(s: &str, line: usize) -> Result<Type, String> {
+    let simple: [(&str, Kind); 15] = [
+        ("float", Kind::Float), ("int", Kind::Int), ("toggle", Kind::Toggle), ("str", Kind::Str), ("pulse", Kind::Pulse),
+        ("momentary", Kind::Momentary), ("color", Kind::Color), ("file", Kind::File), ("filesave", Kind::FileSave),
+        ("folder", Kind::Folder), ("header", Kind::Header), ("python", Kind::Python), ("menu", Kind::Menu),
+        ("strmenu", Kind::StrMenu), ("op", Kind::Op),
+    ];
+    for (name, kind) in simple.iter() { if *name == s { return Ok(plain(*kind)); } }
+    for (head, kind) in [("menu", Kind::Menu), ("strmenu", Kind::StrMenu)].iter() {
+        if let Some(t) = inside(s, *head) {
+            return match entries(t.as_str()) {
+                Some(menu) => Ok(Type { kind: *kind, menu: menu, family: None, blocks: None }),
+                None => at(line, "menu entry without `name=`"),
+            };
+        }
+    }
+    if let Some(t) = inside(s, "op") {
+        // what follows the family is a rule of the operator
+        let family = match t.split_whitespace().next() {
+            None => None,
+            Some(f) => if is_family(f) { Some(String::from(f)) } else { return at(line, "unknown family") },
+        };
+        return Ok(Type { kind: Kind::Op, menu: Vec::new(), family: family, blocks: None });
+    }
+    if let Some(t) = inside(s, "sequence") {
+        return match number(t.as_str(), true) {
+            Some(n) => Ok(Type { kind: Kind::Sequence, menu: Vec::new(), family: None, blocks: Some(n) }),
+            None => at(line, "number of blocks"),
+        };
+    }
+    at(line, "unknown type")
+}
+
+struct Range { lo: Option<String>, hi: Option<String>, slider: Option<(String, String)> }
+
+fn bound(s: &str, whole: bool, line: usize) -> Result<Option<String>, String> {
+    if s == "" { return Ok(None); }
+    match number(s, whole) {
+        // limits are f64, also those of whole numbers
+        Some(n) => Ok(Some(if whole { format!("{}.0", n) } else { n })),
+        None => at(line, "range is no number"),
+    }
+}
+
+// `lo..hi` and `lo~hi`, one or both
+fn range_of(s: &str, kind: Kind, line: usize) -> Result<Range, String> {
+    let mut r = Range { lo: None, hi: None, slider: None };
+    let all = words(s);
+    if all.len() > 0 && kind != Kind::Float && kind != Kind::Int && kind != Kind::Color && kind != Kind::Sequence {
+        return at(line, "range for a type without one");
+    }
+    let whole = kind == Kind::Int || kind == Kind::Sequence;
+    let mut limits = false;
+    for w in all.iter() {
+        if let Some((a, b)) = w.split_once("..") {
+            if limits { return at(line, "two ranges"); }
+            limits = true;
+            r.lo = bound(a, whole, line)?;
+            r.hi = bound(b, whole, line)?;
+            if r.lo.is_none() && r.hi.is_none() { return at(line, "empty range"); }
+        } else if let Some((a, b)) = w.split_once('~') {
+            if r.slider.is_some() { return at(line, "two sliders"); }
+            match (bound(a, whole, line)?, bound(b, whole, line)?) {
+                (Some(a), Some(b)) => r.slider = Some((a, b)),
+                _ => return at(line, "slider needs both ends"),
+            }
+        } else {
+            return at(line, "range is neither `lo..hi` nor `lo~hi`");
+        }
+    }
+    Ok(r)
+}
+
+fn default_of(s: &str, t: &Type, line: usize) -> Result<String, String> {
+    match t.kind {
+        Kind::Float | Kind::Color => match number(s, false) { Some(n) => Ok(n), None => at(line, "default is no number") },
+        Kind::Int => match number(s, true) { Some(n) => Ok(n), None => at(line, "default is no whole number") },
+        Kind::Toggle => if s == "0" || s == "1" { Ok(String::from(s)) } else { at(line, "default is neither 0 nor 1") },
+        Kind::Momentary | Kind::Pulse => if s == "" || s == "0" { Ok(String::from("0")) } else { at(line, "a pulse has no default") },
+        Kind::Sequence => match &t.blocks {
+            Some(n) => if s == "" || s == n.as_str() { Ok(n.clone()) } else { at(line, "default and number of blocks differ") },
+            None => at(line, "number of blocks"),
+        },
+        Kind::Menu => {
+            if t.menu.len() == 0 { return Ok(String::from(s)); }
+            for (name, _) in t.menu.iter() { if name.as_str() == s { return Ok(String::from(s)); } }
+            at(line, "default is no entry of the menu")
+        }
+        _ => Ok(String::from(s)),
+    }
+}
+
+// members of `t{x,y,z}`, else the name itself
+fn members(s: &str, line: usize) -> Result<Vec<String>, String> {
+    let mut v: Vec<String> = Vec::new();
+    match s.split_once('{') {
+        None => v.push(String::from(s)),
+        Some((head, rest)) => {
+            let inner = match rest.strip_suffix('}') { Some(r) => r, None => return at(line, "group without `}`") };
+            for m in inner.split(',') { v.push(format!("{}{}", head, m.trim())); }
+        }
+    }
+    for n in v.iter() { if !is_name(n.as_str()) { return at(line, "malformed name"); } }
+    if v.len() > 255 { return at(line, "group too long"); }
+    Ok(v)
+}
+
+// `(off) <condition>: <effect>`
+fn effect(s: &str, line: usize) -> Result<(String, String), String> {
+    match s.strip_prefix("(off)") {
+        None => Ok((String::new(), String::from(s))),
+        Some(t) => match t.split_once(':') {
+            Some((off, help)) => Ok((String::from(off.trim()), String::from(help.trim()))),
+            None => at(line, "`(off)` without `:`"),
+        },
+    }
+}
+
+fn param(s: &str, page: &str, sep: bool, line: usize, out: &mut Vec<Par>) -> Result<(), String> {
+    let mut f: Vec<String> = Vec::new();
+    // what comes after the fifth `|` is all effect
+    for x in s.splitn(6, '|') { f.push(String::from(x.trim())); }
+    if f.len() < 3 { return at(line, "needs name | label | type"); }
+    while f.len() < 6 { f.push(String::new()); }
+    let (seq, rest) = match f[0].split_once("<n>") {
+        Some((q, r)) => {
+            if !is_name(q) { return at(line, "malformed name"); }
+            (Some(String::from(q)), String::from(r))
+        }
+        None => (None, f[0].clone()),
+    };
+    let names = members(rest.as_str(), line)?;
+    let t = type_of(f[2].as_str(), line)?;
+    if t.kind == Kind::Sequence && (seq.is_some() || names.len() != 1) { return at(line, "a sequence inside a sequence or group"); }
+    let range = range_of(f[4].as_str(), t.kind, line)?;
+    let (off, help) = effect(f[5].as_str(), line)?;
+    let several = words(f[3].as_str());
+    let mut row: u8 = 0;
+    for (i, name) in names.iter().enumerate() {
+        let d = if names.len() > 1 && several.len() > 1 {
+            if several.len() != names.len() { return at(line, "number of defaults"); }
+            several[i].clone()
+        } else {
+            f[3].clone()
+        };
+        out.push(Par {
+            name: name.clone(), label: f[1].clone(), page: String::from(page), help: help.clone(), off: off.clone(),
+            kind: t.kind, default: default_of(d.as_str(), &t, line)?, lo: range.lo.clone(), hi: range.hi.clone(),
+            slider: range.slider.clone(), menu: t.menu.clone(), family: t.family.clone(), sep: sep && i == 0, row: row,
+            seq: seq.clone(), line: line,
+        });
+        row = row.saturating_add(1);
+    }
+    Ok(())
+}
+
+// `<n> <FAMILY> ..` or `<n>.. <FAMILY> ..`: number, repeats, family, rest
+fn connector(s: &str, line: usize) -> Result<(usize, bool, String, String), String> {
+    let (n, rest) = match s.split_once(' ') { Some(x) => x, None => return at(line, "needs <n> <FAMILY>") };
+    let (n, many) = match n.strip_suffix("..") { Some(n) => (n, true), None => (n, false) };
+    let n = match n.parse::<usize>() { Ok(n) => n, Err(_) => return at(line, "malformed number") };
+    let rest = rest.trim_start();
+    let mut family = String::new();
+    let mut after = String::new();
+    let mut in_name = true;
+    for c in rest.chars() {
+        if in_name && !c.is_ascii_uppercase() { in_name = false; }
+        if in_name { family.push(c); } else { after.push(c); }
+    }
+    if !is_family(family.as_str()) { return at(line, "unknown family"); }
+    Ok((n, many, family, String::from(after.trim())))
+}
+
+fn input(s: &str, line: usize, spec: &mut Spec) -> Result<(), String> {
+    let (n, many, family, rest) = connector(s, line)?;
+    if spec.many { return at(line, "an input after the one that repeats"); }
+    if n != spec.ins.len() { return at(line, "inputs are not numbered from 0"); }
+    let (how, label) = match rest.split_once(':') { Some(x) => x, None => return at(line, "needs need|may: <role>") };
+    let need = match how.trim() { "need" => true, "may" => false, _ => return at(line, "neither need nor may") };
+    spec.ins.push(In { family: family, need: need, label: String::from(label.trim()) });
+    spec.many = many;
+    Ok(())
+}
+
+fn output(s: &str, line: usize, spec: &mut Spec) -> Result<(), String> {
+    let (n, many, family, rest) = connector(s, line)?;
+    if many { return at(line, "an output that repeats"); }
+    if n != spec.outs.len() { return at(line, "outputs are not numbered from 0"); }
+    if rest.strip_prefix(':').is_none() { return at(line, "needs <n> <FAMILY>: <result>"); }
+    spec.outs.push(family);
+    Ok(())
+}
+
+// name of its constant: FLIPX, in a sequence CONST_VALUE
+pub fn constant(p: &Par) -> String {
+    match &p.seq {
+        Some(q) => format!("{}_{}", q.to_ascii_uppercase(), p.name.to_ascii_uppercase()),
+        None => p.name.to_ascii_uppercase(),
+    }
+}
+
+pub fn position(pars: &Vec<Par>, sequence: &str) -> Option<usize> {
+    for (i, p) in pars.iter().enumerate() {
+        if p.kind == Kind::Sequence && p.name.as_str() == sequence { return Some(i); }
+    }
+    None
+}
+
+pub fn parse(text: &str) -> Result<Spec, String> {
+    let mut spec = Spec { id: String::new(), pars: Vec::new(), ins: Vec::new(), many: false, outs: Vec::new() };
+    let mut part = String::new();
+    let mut page = String::new();
+    let mut sep = false;
+    for (i, raw) in text.lines().enumerate() {
+        let line = i.saturating_add(1);
+        let s = raw.trim();
+        if line == 1 {
+            match s.strip_prefix("# ") {
+                Some(id) => spec.id = String::from(id.trim()),
+                None => return at(line, "needs `# <id>`"),
+            }
+            continue;
+        }
+        if s == "" { continue; }
+        if is_part(s) { part = String::from(s); continue; }
+        match part.as_str() {
+            "param:" => {
+                if s == "--" {
+                    sep = true;
+                } else if let Some(p) = s.strip_prefix("page:") {
+                    page = String::from(p.trim());
+                } else {
+                    param(s, page.as_str(), sep, line, &mut spec.pars)?;
+                    sep = false;
+                }
+            }
+            "in:" => input(s, line, &mut spec)?,
+            "out:" => output(s, line, &mut spec)?,
+            _ => {}
+        }
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for p in spec.pars.iter() {
+        if let Some(q) = &p.seq {
+            if position(&spec.pars, q.as_str()).is_none() { return at(p.line, "no such sequence"); }
+        }
+        let c = constant(p);
+        for o in seen.iter() { if *o == c { return at(p.line, "double parameter"); } }
+        seen.push(c);
+    }
+    Ok(spec)
+}

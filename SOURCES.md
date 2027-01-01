@@ -109,3 +109,5 @@ graph/measure|per operator times, unload, timer handed in by the caller|own desi
 graph|rig: Host without a graph on the list and mark of piece reads; other operators, frame and waits set by hand; log of ended cooks|own design over user-supplied spec|docs/specs/tasks/op.md rules 2, 5-9
 graph|twice: one case run without Ask and with Ask at every read, logs compared; state and handle content by a function of the test|own design from task spec|docs/specs/tasks/op.md pieces
 graph|op example: one made-up operator per pattern, cases run on rig and graph|own design over user-supplied spec|docs/specs/tasks/op.md, docs/specs/core/cook.md R6 R10 R14
+work|Jobs: thread pool with one queue, job ended by a flag when its last copy is dropped, results stamped with the frame, test forms without threads|own design from task spec|docs/specs/tasks/op.md services, piece jobs
+spec_gen, graph_gen|operator files from param/in/out lines between marks, lib.rt from the folder, check, search for full literals|own design from task spec|docs/specs/FORMAT.md "spec file", docs/specs/tasks/op.md piece gen

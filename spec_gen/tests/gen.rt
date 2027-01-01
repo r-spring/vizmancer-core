@@ -1,0 +1,215 @@
+// op.md piece gen: a made-up spec with sequence, group, separator and run-time menu; a changed default is red.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use spec_gen::{block, full_literals, library, parse, place, plan, Plan, Text, BEGIN, END};
+
+const SPEC: &str = "# madeTOP\ntitle:\nMade up\ndoes:\nin: of no use here\nin:\n0 TOP need: picture\n1.. CHOP may: more, \"quoted\"\nout:\n0 TOP: size of input 0\n1 DAT: a table\nparam:\npage: Made\nsize | Size | float | 1 | 0.. 0~10 | (off) mode is b: size of it: all\nt{x,y,z} | Translate | float | 0 .5 -2 | -1..1 |\nmode | Mode | menu(a=One, or two,b=Two) | b | | what | is done\n--\ncount | Count | int | 3 | 1..8 1~4 |\ndevice | Device | menu | | | entries: rule R4\nfree | Free | strmenu(x=X) | y\npage: Blocks\nconst | Constant | sequence(2) | | |\nconst<n>name | Name | str | chan | |\nconst<n>c{r,g} | Color | color | 1 | 0..1 |\non | On | toggle | 1\ngo | Go | pulse\nfrom | From | op(COMP panel) | ../a\nany | Any | op\nrule:\nR1 ! size | not | a parameter\n";
+
+const WANT: &str = "// ---- from the spec, written by graph_gen, never by hand
+const SIZE: usize = 0;
+const TX: usize = 1;
+const TY: usize = 2;
+const TZ: usize = 3;
+const MODE: usize = 4;
+const COUNT: usize = 5;
+const DEVICE: usize = 6;
+const FREE: usize = 7;
+const CONST: usize = 8;
+const CONST_NAME: usize = 9;
+const CONST_CR: usize = 10;
+const CONST_CG: usize = 11;
+const ON: usize = 12;
+const GO: usize = 13;
+const FROM: usize = 14;
+const ANY: usize = 15;
+const SPEC_PARS: &[ParDef] = &[
+    ParDef { name: \"size\", label: \"Size\", page: \"Made\", help: \"size of it: all\", off: \"mode is b\", kind: Kind::Float, default: Def::F(1.0), lo: Some(0.0), slider: (0.0, 10.0), ..ParDef::NONE },
+    ParDef { name: \"tx\", label: \"Translate\", page: \"Made\", kind: Kind::Float, default: Def::F(0.0), lo: Some(-1.0), hi: Some(1.0), ..ParDef::NONE },
+    ParDef { name: \"ty\", label: \"Translate\", page: \"Made\", kind: Kind::Float, default: Def::F(0.5), lo: Some(-1.0), hi: Some(1.0), row: 1, ..ParDef::NONE },
+    ParDef { name: \"tz\", label: \"Translate\", page: \"Made\", kind: Kind::Float, default: Def::F(-2.0), lo: Some(-1.0), hi: Some(1.0), row: 2, ..ParDef::NONE },
+    ParDef { name: \"mode\", label: \"Mode\", page: \"Made\", help: \"what | is done\", kind: Kind::Menu, default: Def::S(\"b\"), menu: &[(\"a\", \"One, or two\"), (\"b\", \"Two\")], ..ParDef::NONE },
+    ParDef { name: \"count\", label: \"Count\", page: \"Made\", kind: Kind::Int, default: Def::I(3), lo: Some(1.0), hi: Some(8.0), slider: (1.0, 4.0), sep: true, ..ParDef::NONE },
+    ParDef { name: \"device\", label: \"Device\", page: \"Made\", help: \"entries: rule R4\", kind: Kind::Menu, default: Def::S(\"\"), ..ParDef::NONE },
+    ParDef { name: \"free\", label: \"Free\", page: \"Made\", kind: Kind::StrMenu, default: Def::S(\"y\"), menu: &[(\"x\", \"X\")], ..ParDef::NONE },
+    ParDef { name: \"const\", label: \"Constant\", page: \"Blocks\", kind: Kind::Sequence, default: Def::I(2), ..ParDef::NONE },
+    ParDef { name: \"name\", label: \"Name\", page: \"Blocks\", kind: Kind::Str, default: Def::S(\"chan\"), seq: Some(CONST), ..ParDef::NONE },
+    ParDef { name: \"cr\", label: \"Color\", page: \"Blocks\", kind: Kind::Color, default: Def::F(1.0), lo: Some(0.0), hi: Some(1.0), seq: Some(CONST), ..ParDef::NONE },
+    ParDef { name: \"cg\", label: \"Color\", page: \"Blocks\", kind: Kind::Color, default: Def::F(1.0), lo: Some(0.0), hi: Some(1.0), row: 1, seq: Some(CONST), ..ParDef::NONE },
+    ParDef { name: \"on\", label: \"On\", page: \"Blocks\", kind: Kind::Toggle, default: Def::B(true), ..ParDef::NONE },
+    ParDef { name: \"go\", label: \"Go\", page: \"Blocks\", kind: Kind::Pulse, default: Def::B(false), ..ParDef::NONE },
+    ParDef { name: \"from\", label: \"From\", page: \"Blocks\", kind: Kind::Op(Some(Family::Comp)), default: Def::S(\"../a\"), ..ParDef::NONE },
+    ParDef { name: \"any\", label: \"Any\", page: \"Blocks\", kind: Kind::Op(None), default: Def::S(\"\"), ..ParDef::NONE },
+];
+const SPEC_INS: &[InDef] = &[
+    InDef { family: Family::Top, need: true, label: \"picture\" },
+    InDef { family: Family::Chop, need: false, label: \"more, \\\"quoted\\\"\" },
+];
+const SPEC_MANY: bool = true;
+const SPEC_OUTS: &[Family] = &[Family::Top, Family::Dat];
+// ---- end of the spec
+";
+
+const AFTER: &str = "pub static DEF: OpDef = OpDef { name: \"madeTOP\", pars: SPEC_PARS, ..OpDef::NONE };\n";
+
+fn bad(what: &str) -> bool { println!("gen: {}", what); false }
+
+fn same(got: &str, want: &str) -> bool {
+    let mut w = want.lines();
+    for g in got.lines() {
+        let x = match w.next() { Some(x) => x, None => "" };
+        if g != x { println!("got  {}\nwant {}", g, x); return false; }
+    }
+    got == want
+}
+
+fn text(name: &str, t: &str) -> Text { Text { name: String::from(name), text: String::from(t) } }
+
+fn written() -> bool {
+    match parse(SPEC) {
+        Ok(s) => if s.id.as_str() != "madeTOP" || !same(block(&s, false).as_str(), WANT) { return bad("block"); },
+        Err(e) => return bad(e.as_str()),
+    }
+    // a page of shared parameters
+    let s = match parse("# TOP._family\nparam:\na | A | int | -1\nb | B | str\n") { Ok(s) => s, Err(e) => return bad(e.as_str()) };
+    let t = block(&s, true);
+    if !t.contains("pub const A: usize = SHARED;\npub const B: usize = SHARED + 1;\npub const SPEC_PARS:") || t.contains("SPEC_INS") || !t.contains("Def::I(-1)") {
+        return bad("shared");
+    }
+    // nothing at all: the named empty lists
+    let s = match parse("# noneCOMP\n") { Ok(s) => s, Err(e) => return bad(e.as_str()) };
+    let t = block(&s, false);
+    if !t.contains("= NO_PARS;") || !t.contains("= NO_INS;") || !t.contains("= NO_OUTS;") || !t.contains("MANY: bool = false;") { return bad("empty"); }
+    true
+}
+
+fn refuses() -> bool {
+    let cases = [
+        ("a | A | float | x", "line 3: default is no number"),
+        ("a | A | float | inf", "line 3: default is no number"),
+        ("a | A | int | 1.5", "line 3: default is no whole number"),
+        ("a | A | toggle | on", "line 3: default is neither 0 nor 1"),
+        ("a | A | menu(x=X) | y", "line 3: default is no entry of the menu"),
+        ("a | A | menu(x,y) | x", "line 3: menu entry without `name=`"),
+        ("a | A | number | 1", "line 3: unknown type"),
+        ("a | A", "line 3: needs name | label | type"),
+        ("a | A | float | 1 | 0-1", "line 3: range is neither `lo..hi` nor `lo~hi`"),
+        ("a | A | str | x | 0..1", "line 3: range for a type without one"),
+        ("t{x,y} | T | float | 1 2 3", "line 3: number of defaults"),
+        ("t{x,y | T | float | 1", "line 3: group without `}`"),
+        ("a | A | float | 1\na | B | float | 1", "line 4: double parameter"),
+        ("s<n>a | A | float | 1", "line 3: no such sequence"),
+        ("s | S | sequence(2) | 3", "line 3: default and number of blocks differ"),
+        ("a | A | op(top) | ", "line 3: unknown family"),
+        ("a | A | str | x | | (off) never", "line 3: `(off)` without `:`"),
+        ("in:\n1 TOP need: a", "line 4: inputs are not numbered from 0"),
+        ("in:\n0 TOP: a", "line 4: neither need nor may"),
+        ("in:\n0.. TOP may: a\n1 TOP may: b", "line 5: an input after the one that repeats"),
+        ("out:\n0 IMAGE: a", "line 4: unknown family"),
+    ];
+    let mut ok = true;
+    for (lines, want) in cases.iter() {
+        let got = match parse(format!("# aTOP\nparam:\n{}\n", lines).as_str()) { Ok(_) => String::from("accepted"), Err(e) => e };
+        if got.as_str() != *want { println!("{}: {}", lines, got); ok = false; }
+    }
+    if parse("aTOP\n").is_ok() { return bad("first line"); }
+    ok
+}
+
+fn red(p: &Plan) -> bool { p.writes.len() > 0 || p.wrong.len() > 0 }
+
+// after the writes of a plan
+fn done(src: &Vec<Text>, p: &Plan) -> Vec<Text> {
+    let mut v: Vec<Text> = Vec::new();
+    for f in src.iter() { if !p.writes.iter().any(|w| w.name == f.name) { v.push(f.clone()); } }
+    for w in p.writes.iter() { v.push(w.clone()); }
+    v
+}
+
+fn folder() -> bool {
+    let none: Vec<Text> = Vec::new();
+    let specs = vec![text("made", SPEC), text("in", "# inTOP\n"), text("later", "# laterTOP\n"), text("_family", "# TOP._family\nparam:\na | A | int | 1\n")];
+    let mut made = String::from("#![dialect(Rust)]\nuse graph::*;\n\n");
+    made.push_str(AFTER);
+    let src = vec![text("tools", "pub fn f() {}\n"), text("made", made.as_str()), text("in", ""), text("_family", "")];
+    let p = plan(&src, &specs, &none);
+    if p.wrong.len() != 0 || p.writes.len() != 4 { return bad("first run"); }
+    let src = done(&src, &p);
+    if red(&plan(&src, &specs, &none)) { return bad("current after one run"); }
+    for f in src.iter() {
+        let t = f.text.as_str();
+        let ok = match f.name.as_str() {
+            "made" => t.contains("use graph::*;\n") && t.contains(WANT) && t.ends_with(AFTER),
+            "in" => t.starts_with("#![dialect(Rust)]\nuse graph::*;\n"),
+            "lib" => t.contains("mod _family;\nmod r#in;\nmod made;\nmod tools;\n")
+                && t.contains("= &[\n    &r#in::DEF,\n    &made::DEF,\n];"),
+            _ => true,
+        };
+        if !ok { println!("{}", t); return bad(f.name.as_str()); }
+    }
+
+    // a changed default in the spec
+    let changed = SPEC.replace("| int | 3 |", "| int | 4 |");
+    let p = plan(&src, &vec![text("made", changed.as_str()), specs[1].clone(), specs[3].clone()], &none);
+    if p.writes.len() != 1 || p.writes[0].name.as_str() != "made" || !p.writes[0].text.contains("Def::I(4)") || !p.writes[0].text.ends_with(AFTER) {
+        return bad("changed default in the spec");
+    }
+    // and in the program; text outside the marks is free
+    let mut hand: Vec<Text> = Vec::new();
+    for f in src.iter() { hand.push(text(f.name.as_str(), f.text.replace("Def::I(3)", "Def::I(4)").as_str())); }
+    let p = plan(&hand, &specs, &none);
+    if p.writes.len() != 1 || !p.writes[0].text.contains("Def::I(3)") { return bad("changed default in the program"); }
+    let mut free: Vec<Text> = Vec::new();
+    for f in src.iter() {
+        let t = if f.name.as_str() == "made" { format!("{}// more\n", f.text) } else { f.text.clone() };
+        free.push(text(f.name.as_str(), t.as_str()));
+    }
+    if red(&plan(&free, &specs, &none)) { return bad("text outside the marks"); }
+
+    // a new file: lib.rt is out of date. A spec that is gone, a spec with a mistake, a literal in the tests
+    free.push(text("z", ""));
+    let p = plan(&free, &specs, &none);
+    if p.writes.len() != 1 || p.writes[0].name.as_str() != "lib" { return bad("lib.rt"); }
+    if plan(&src, &vec![specs[0].clone(), specs[3].clone()], &none).wrong != vec![String::from("src/in.rt: no spec in.md")] { return bad("spec gone"); }
+    let wrong = vec![text("made", "# madeTOP\nparam:\nx\n"), specs[1].clone(), specs[3].clone()];
+    if plan(&src, &wrong, &none).wrong != vec![String::from("made.md line 3: needs name | label | type")] { return bad("mistake"); }
+    let p = plan(&src, &specs, &vec![text("t", "\nlet a = About { name: n };\n")]);
+    if p.wrong != vec![String::from("tests/t.rt line 2: literal without `..NONE`")] { return bad("literal"); }
+    if plan(&vec![text("Bad-name", "")], &none, &none).wrong.len() != 1 { return bad("file name"); }
+    true
+}
+
+fn marks() -> bool {
+    let twice = format!("{}\n{}\n{}\n{}\n", BEGIN, END, BEGIN, END);
+    if place(twice.as_str(), "x\n").is_ok() || place(format!("{}\n{}\n", END, BEGIN).as_str(), "x\n").is_ok() || place(BEGIN, "x\n").is_ok() {
+        return bad("marks");
+    }
+    place(format!("a\n{}\nold\n{}\nb\n", BEGIN, END).as_str(), "new\n") == Ok(String::from("a\nnew\nb\n")) || bad("between the marks")
+}
+
+fn literals() -> bool {
+    let cases: [(&str, usize); 11] = [
+        ("static A: OpDef = OpDef { name: \"a\", ..OpDef::NONE };", 0),
+        ("static A: OpDef = OpDef { name: \"a\", cook: c };", 1),
+        ("&[ParDef { name: \"..\" }]", 1),
+        ("OpDef { pars: &[ParDef { name: \"a\", ..ParDef::NONE }] }", 1),
+        ("graph::About { name: n, kids: 0..3 }", 1),
+        ("pub struct OpDef { a: u8 } impl OpDef { } fn f() -> OpDef { g() }", 0),
+        ("// OpDef { }\n/* ParDef { } */ let s = \"About { }\";", 0),
+        ("let c = '\"'; ParDef { a: 1 } let d = '\"';", 1),
+        ("let c = r#\"a \" OpDef { }\"#;", 0),
+        ("MyOpDef { a: 1 } OpDefs { a: 1 }", 0),
+        ("match d { ParDef { name, .. } => name }", 0),
+    ];
+    let mut ok = true;
+    for (t, n) in cases.iter() { if full_literals(*t).len() != *n { println!("literal: {}", t); ok = false; } }
+    if full_literals("\n\"a\nb\"\nOpDef { a: 1 }") != vec![4] { return bad("line of a literal"); }
+    ok
+}
+
+fn main() -> u8 {
+    let none: Vec<(String, bool)> = Vec::new();
+    let empty = library(&none).contains("static ALL: &[&OpDef] = &[\n];");
+    let all = [written(), refuses(), folder(), marks(), literals(), empty];
+    for ok in all.iter() { if !*ok { return 1; } }
+    0
+}

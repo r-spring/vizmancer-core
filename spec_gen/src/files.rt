@@ -1,0 +1,132 @@
+// What the files of one operator crate have to hold: `src/<name>.rt` for the spec `<name>.md`, and `src/lib.rt`.
+// A file with marks is an operator and holds `pub static DEF: OpDef`; a name that starts with `_` is a page of shared
+// parameters (spec `_family.md`), its `SPEC_PARS` go into `shared:`. A file without marks is a helper.
+#![dialect(Rust)]
+use super::{block, full_literals, parse, BEGIN, END};
+
+// name without folder and ending
+#[derive(Clone)]
+pub struct Text { pub name: String, pub text: String }
+
+pub struct Plan {
+    pub writes: Vec<Text>, // files that differ from what they should be; nothing to write: all current
+    pub wrong: Vec<String>, // what the tool can't put right
+}
+
+fn shared(name: &str) -> bool { name.starts_with("_") }
+
+fn file_name(s: &str) -> bool {
+    let t = match s.strip_prefix('_') { Some(t) => t, None => s };
+    let mut first = true;
+    for c in t.chars() {
+        if !(c.is_ascii_lowercase() || (!first && (c.is_ascii_digit() || c == '_'))) { return false; }
+        first = false;
+    }
+    !first
+}
+
+// as `mod` wants it; None: can't be one
+fn module(s: &str) -> Option<String> {
+    if !file_name(s) || ["self", "super", "crate", "lib", "main", "_"].contains(&s) { return None; }
+    let words = [
+        "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "do", "dyn", "else", "enum",
+        "extern", "false", "final", "fn", "for", "gen", "ghost", "if", "impl", "in", "let", "loop", "macro", "match", "mod",
+        "move", "mut", "override", "priv", "pub", "ref", "return", "static", "struct", "trait", "true", "try", "type",
+        "typeof", "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
+    ];
+    Some(if words.contains(&s) { format!("r#{}", s) } else { String::from(s) })
+}
+
+fn find(v: &Vec<Text>, name: &str) -> Option<usize> {
+    for (i, t) in v.iter().enumerate() { if t.name.as_str() == name { return Some(i); } }
+    None
+}
+
+// lines that are the mark: how many, and the last
+fn marks(text: &str, mark: &str) -> (usize, usize) {
+    let mut n: usize = 0;
+    let mut last: usize = 0;
+    for (i, l) in text.lines().enumerate() { if l.trim_end() == mark { n = n.saturating_add(1); last = i; } }
+    (n, last)
+}
+
+pub fn has_marks(text: &str) -> bool { marks(text, BEGIN).0 > 0 || marks(text, END).0 > 0 }
+
+// The file with this block between its marks; without marks it comes after the `use` lines, in an empty file with a head
+pub fn place(text: &str, new: &str) -> Result<String, String> {
+    let (b, from) = marks(text, BEGIN);
+    let (e, to) = marks(text, END);
+    if b == 0 && e == 0 {
+        if text.trim() == "" { return Ok(format!("#![dialect(Rust)]\nuse graph::*;\n\n{}", new)); }
+        let mut head: usize = 0;
+        for (i, l) in text.lines().enumerate() { if l.starts_with("use ") && l.trim_end().ends_with(";") { head = i.saturating_add(1); } }
+        let mut out = String::new();
+        for (i, l) in text.lines().enumerate() {
+            if i == head { out.push_str(new); }
+            out.push_str(l);
+            out.push('\n');
+        }
+        if text.lines().count() <= head { out.push_str(new); }
+        return Ok(out);
+    }
+    if b != 1 || e != 1 || to < from { return Err(String::from("marks are not one pair")); }
+    let mut out = String::new();
+    for (i, l) in text.lines().enumerate() {
+        if i == from { out.push_str(new); }
+        if i < from || i > to { out.push_str(l); out.push('\n'); }
+    }
+    Ok(out)
+}
+
+// `names` sorted; true: an operator
+pub fn library(names: &Vec<(String, bool)>) -> String {
+    let mut s = String::from("// SPDX-License-Identifier: GPL-3.0-or-later\n// written by graph_gen from the files of this folder, never by hand\n");
+    s.push_str("#![dialect(Rust)]\n#![targets(\"x86_64-linux\")]\nuse graph::OpDef;\n");
+    for (m, _) in names.iter() { s.push_str(&format!("mod {};\n", m)); }
+    s.push_str("\nstatic ALL: &[&OpDef] = &[\n");
+    for (m, op) in names.iter() { if *op { s.push_str(&format!("    &{}::DEF,\n", m)); } }
+    s.push_str("];\n\npub fn all() -> &'static [&'static OpDef] { ALL }\n");
+    s
+}
+
+// src: the files of the folder, `lib` among them if it is there. specs: of the same family. tests: looked through for
+// full literals only. The check is red when there is anything in the plan.
+pub fn plan(src: &Vec<Text>, specs: &Vec<Text>, tests: &Vec<Text>) -> Plan {
+    let mut p = Plan { writes: Vec::new(), wrong: Vec::new() };
+    let mut names: Vec<String> = Vec::new();
+    for f in src.iter() { if f.name.as_str() != "lib" { names.push(f.name.clone()); } }
+    names.sort();
+    let mut mods: Vec<(String, bool)> = Vec::new();
+    for name in names.iter() {
+        let f = match find(src, name.as_str()) { Some(i) => &src[i], None => continue };
+        let m = match module(name.as_str()) {
+            Some(m) => m,
+            None => { p.wrong.push(format!("src/{}.rt: name can't be a module", name)); continue; }
+        };
+        let spec = match find(specs, name.as_str()) { Some(i) => Some(&specs[i]), None => None };
+        let marked = has_marks(f.text.as_str());
+        mods.push((m, (marked || spec.is_some()) && !shared(name.as_str())));
+        let spec = match spec {
+            Some(s) => s,
+            None => { if marked { p.wrong.push(format!("src/{}.rt: no spec {}.md", name, name)); } continue; }
+        };
+        match parse(spec.text.as_str()) {
+            Err(why) => p.wrong.push(format!("{}.md {}", name, why)),
+            Ok(s) => match place(f.text.as_str(), block(&s, shared(name.as_str())).as_str()) {
+                Err(why) => p.wrong.push(format!("src/{}.rt: {}", name, why)),
+                Ok(new) => if new != f.text { p.writes.push(Text { name: name.clone(), text: new }); },
+            },
+        }
+    }
+    let lib = library(&mods);
+    let same = match find(src, "lib") { Some(i) => src[i].text == lib, None => false };
+    if !same { p.writes.push(Text { name: String::from("lib"), text: lib }); }
+    for (folder, list) in [("src", src), ("tests", tests)].iter() {
+        for f in list.iter() {
+            for line in full_literals(f.text.as_str()).iter() {
+                p.wrong.push(format!("{}/{}.rt line {}: literal without `..NONE`", folder, f.name, line));
+            }
+        }
+    }
+    p
+}

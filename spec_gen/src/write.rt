@@ -1,0 +1,131 @@
+// A spec as the lines between the marks of an operator file.
+#![dialect(Rust)]
+use super::{constant, position, Kind, Par, Spec};
+
+pub const BEGIN: &str = "// ---- from the spec, written by graph_gen, never by hand";
+pub const END: &str = "// ---- end of the spec";
+
+// a text as it stands in a program
+fn quoted(s: &str) -> String {
+    let mut t = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => t.push_str("\\\""),
+            '\\' => t.push_str("\\\\"),
+            '\t' => t.push_str("\\t"),
+            c => t.push(c),
+        }
+    }
+    t.push('"');
+    t
+}
+
+// TOP -> Family::Top
+fn family(f: &str) -> String {
+    let mut t = String::from("Family::");
+    let mut first = true;
+    for c in f.chars() { t.push(if first { c } else { c.to_ascii_lowercase() }); first = false; }
+    t
+}
+
+fn kind(p: &Par) -> String {
+    String::from(match p.kind {
+        Kind::Float => "Kind::Float",
+        Kind::Int => "Kind::Int",
+        Kind::Toggle => "Kind::Toggle",
+        Kind::Str => "Kind::Str",
+        Kind::Pulse => "Kind::Pulse",
+        Kind::Momentary => "Kind::Momentary",
+        Kind::Color => "Kind::Color",
+        Kind::File => "Kind::File",
+        Kind::FileSave => "Kind::FileSave",
+        Kind::Folder => "Kind::Folder",
+        Kind::Header => "Kind::Header",
+        Kind::Python => "Kind::Python",
+        Kind::Menu => "Kind::Menu",
+        Kind::StrMenu => "Kind::StrMenu",
+        Kind::Sequence => "Kind::Sequence",
+        Kind::Op => return match &p.family { Some(f) => format!("Kind::Op(Some({}))", family(f.as_str())), None => String::from("Kind::Op(None)") },
+    })
+}
+
+fn default(p: &Par) -> String {
+    match p.kind {
+        Kind::Float | Kind::Color => format!("Def::F({})", p.default),
+        Kind::Int | Kind::Sequence => format!("Def::I({})", p.default),
+        Kind::Toggle | Kind::Pulse | Kind::Momentary => format!("Def::B({})", p.default.as_str() == "1"),
+        _ => format!("Def::S({})", quoted(p.default.as_str())),
+    }
+}
+
+// one line; what equals ParDef::NONE is left out, but for kind and default
+fn par(p: &Par, pars: &Vec<Par>) -> String {
+    let mut s = format!("    ParDef {{ name: {}", quoted(p.name.as_str()));
+    for (field, text) in [("label", &p.label), ("page", &p.page), ("help", &p.help), ("off", &p.off)].iter() {
+        if text.as_str() != "" { s.push_str(&format!(", {}: {}", field, quoted(text.as_str()))); }
+    }
+    s.push_str(&format!(", kind: {}, default: {}", kind(p), default(p)));
+    if let Some(n) = &p.lo { s.push_str(&format!(", lo: Some({})", n)); }
+    if let Some(n) = &p.hi { s.push_str(&format!(", hi: Some({})", n)); }
+    if let Some((a, b)) = &p.slider { s.push_str(&format!(", slider: ({}, {})", a, b)); }
+    if p.menu.len() > 0 {
+        s.push_str(", menu: &[");
+        for (i, (name, label)) in p.menu.iter().enumerate() {
+            if i > 0 { s.push_str(", "); }
+            s.push_str(&format!("({}, {})", quoted(name.as_str()), quoted(label.as_str())));
+        }
+        s.push(']');
+    }
+    if p.sep { s.push_str(", sep: true"); }
+    if p.row > 0 { s.push_str(&format!(", row: {}", p.row)); }
+    if let Some(q) = &p.seq {
+        if position(pars, q.as_str()).is_some() { s.push_str(&format!(", seq: Some({})", q.to_ascii_uppercase())); }
+    }
+    s.push_str(", ..ParDef::NONE },\n");
+    s
+}
+
+// Marks included. shared: parameters of a family, numbered from SHARED and seen by the other files of the crate
+pub fn block(spec: &Spec, shared: bool) -> String {
+    let mut s = format!("{}\n", BEGIN);
+    let see = if shared { "pub " } else { "" };
+    for (i, p) in spec.pars.iter().enumerate() {
+        let n = if !shared { format!("{}", i) } else if i == 0 { String::from("SHARED") } else { format!("SHARED + {}", i) };
+        s.push_str(&format!("{}const {}: usize = {};\n", see, constant(p), n));
+    }
+    // empty lists have to be the named ones of graph, see graph/src/op.rt
+    if spec.pars.len() == 0 {
+        s.push_str(&format!("{}const SPEC_PARS: &[ParDef] = NO_PARS;\n", see));
+    } else {
+        s.push_str(&format!("{}const SPEC_PARS: &[ParDef] = &[\n", see));
+        for p in spec.pars.iter() { s.push_str(&par(p, &spec.pars)); }
+        s.push_str("];\n");
+    }
+    if !shared {
+        if spec.ins.len() == 0 {
+            s.push_str("const SPEC_INS: &[InDef] = NO_INS;\n");
+        } else {
+            s.push_str("const SPEC_INS: &[InDef] = &[\n");
+            for d in spec.ins.iter() {
+                s.push_str(&format!(
+                    "    InDef {{ family: {}, need: {}, label: {} }},\n", family(d.family.as_str()), d.need, quoted(d.label.as_str())
+                ));
+            }
+            s.push_str("];\n");
+        }
+        s.push_str(&format!("const SPEC_MANY: bool = {};\n", spec.many));
+        if spec.outs.len() == 0 {
+            s.push_str("const SPEC_OUTS: &[Family] = NO_OUTS;\n");
+        } else {
+            s.push_str("const SPEC_OUTS: &[Family] = &[");
+            for (i, f) in spec.outs.iter().enumerate() {
+                if i > 0 { s.push_str(", "); }
+                s.push_str(&family(f.as_str()));
+            }
+            s.push_str("];\n");
+        }
+    }
+    s.push_str(END);
+    s.push('\n');
+    s
+}

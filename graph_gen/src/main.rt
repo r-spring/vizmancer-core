@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// graph_gen [--check] SPECS CRATE: brings the operator files of CRATE/src up to date with the specs in SPECS (one family,
+// docs/specs/ops/TOP), see spec_gen. --check writes nothing. Exit 0: all current; 1: something is not; 2: can't read or write
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use spec_gen::{plan, Text};
+
+// files of a folder with this ending, by name. Err: the path
+fn load(dir: &str, ending: &str) -> Result<Vec<Text>, String> {
+    let list = match std::fs::read_dir(dir) { Ok(l) => l, Err(_) => return Err(String::from(dir)) };
+    let mut names: Vec<String> = Vec::new();
+    for e in list {
+        let e = match e { Ok(e) => e, Err(_) => return Err(String::from(dir)) };
+        let name = match e.file_name().into_string() { Ok(n) => n, Err(_) => return Err(format!("{}: a name that is no text", dir)) };
+        if let Some(s) = name.strip_suffix(ending) { names.push(String::from(s)); }
+    }
+    names.sort();
+    let mut v: Vec<Text> = Vec::new();
+    for n in names.iter() {
+        let path = format!("{}/{}{}", dir, n, ending);
+        match std::fs::read_to_string(path.as_str()) { Ok(t) => v.push(Text { name: n.clone(), text: t }), Err(_) => return Err(path) }
+    }
+    Ok(v)
+}
+
+fn run(check: bool, specs: &str, krate: &str) -> Result<u8, String> {
+    let src_dir = format!("{}/src", krate);
+    let src = load(src_dir.as_str(), ".rt")?;
+    let specs = load(specs, ".md")?;
+    let tests_dir = format!("{}/tests", krate);
+    let tests = if std::fs::metadata(tests_dir.as_str()).is_ok() { load(tests_dir.as_str(), ".rt")? } else { Vec::new() };
+    let p = plan(&src, &specs, &tests);
+    for f in p.writes.iter() {
+        let path = format!("{}/{}.rt", src_dir, f.name);
+        if check {
+            println!("{}: not current", path);
+        } else {
+            if std::fs::write(path.as_str(), f.text.as_bytes()).is_err() { return Err(path); }
+            println!("{}: written", path);
+        }
+    }
+    for w in p.wrong.iter() { println!("{}", w); }
+    Ok(if p.wrong.len() > 0 || (check && p.writes.len() > 0) { 1 } else { 0 })
+}
+
+fn main() -> u8 {
+    let mut check = false;
+    let mut paths: Vec<String> = Vec::new();
+    for a in std::env::args().skip(1) { if a.as_str() == "--check" { check = true; } else { paths.push(a); } }
+    if paths.len() != 2 {
+        println!("graph_gen [--check] SPECS CRATE");
+        return 2;
+    }
+    match run(check, paths[0].as_str(), paths[1].as_str()) {
+        Ok(n) => n,
+        Err(path) => { println!("can't read or write {}", path); 2 }
+    }
+}

@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// work: service Jobs, docs/specs/tasks/op.md. An operator gives a closure to a thread, keeps the `Job` in its State and
+// looks for the result in a later frame. When the last copy of a Job is dropped, its job ends.
+// A job that panics ends the program, as every panic does: a job returns its errors as part of its result.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use base::{Fail, ARG, IO};
+use std::any::Any;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
+
+type Value = Box<dyn Any + Send>;
+type Work = Box<dyn FnOnce(&Halt) -> Value + Send>;
+
+// Given to the closure. A thread can't be stopped from outside: a long job asks now and then and returns early.
+pub struct Halt(Arc<AtomicBool>);
+
+impl Halt {
+    // true: nobody waits for the result any more
+    pub fn asked(&self) -> bool { self.0.load(Ordering::Acquire) }
+}
+
+struct Found { value: Value, frame: u64 }
+
+struct Ticket { halt: Arc<AtomicBool>, found: Mutex<Option<Found>> }
+
+struct Task { work: Work, ticket: Arc<Ticket>, due: u64 }
+
+struct Queue { tasks: VecDeque<Task>, frame: u64, closed: bool }
+
+// Lock order: queue, then found.
+struct Pool { queue: Mutex<Queue>, more: Condvar }
+
+impl Pool {
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        match self.queue.lock() { Ok(g) => g, Err(e) => e.into_inner() }
+    }
+
+    fn frame(&self) -> u64 { self.lock().frame }
+
+    fn run(&self, t: Task) {
+        let Task { work, ticket, due: _ } = t;
+        let halt = Halt(ticket.halt.clone());
+        if halt.asked() { return; }
+        let value = work(&halt);
+        // both locks held: no result appears in the middle of a frame
+        let q = self.lock();
+        let found = Found { value: value, frame: q.frame };
+        match ticket.found.lock() { Ok(mut g) => *g = Some(found), Err(e) => *e.into_inner() = Some(found) }
+    }
+
+    // None: closed
+    fn next(&self) -> Option<Task> {
+        let mut q = self.lock();
+        loop {
+            if q.closed { return None; }
+            if let Some(t) = q.tasks.pop_front() { return Some(t); }
+            q = match self.more.wait(q) { Ok(g) => g, Err(e) => e.into_inner() };
+        }
+    }
+
+    fn close(&self) {
+        let left = {
+            let mut q = self.lock();
+            q.closed = true;
+            std::mem::replace(&mut q.tasks, VecDeque::new())
+        };
+        self.more.notify_all();
+        drop(left);
+    }
+}
+
+fn worker(p: Arc<Pool>) {
+    while let Some(t) = p.next() { p.run(t); }
+}
+
+struct Owner(Arc<Pool>);
+
+impl Drop for Owner {
+    fn drop(&mut self) { self.0.close(); }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode { Threads, AtOnce, After(u64) }
+
+// The service. A clone is the same one; when the last is dropped, waiting jobs never run and the threads end.
+#[derive(Clone)]
+pub struct Jobs { owner: Arc<Owner>, mode: Mode }
+
+impl Jobs {
+    fn make(mode: Mode) -> Jobs {
+        let q = Queue { tasks: VecDeque::new(), frame: 0, closed: false };
+        Jobs { owner: Arc::new(Owner(Arc::new(Pool { queue: Mutex::new(q), more: Condvar::new() }))), mode: mode }
+    }
+
+    // ARG without threads; IO when the system gives none (fewer than asked is no error)
+    pub fn new(threads: usize) -> Result<Jobs, Fail> {
+        if threads == 0 { return Err(Fail { code: ARG, msg: String::from("work: no threads") }); }
+        let jobs = Jobs::make(Mode::Threads);
+        let mut started: usize = 0;
+        let mut i: usize = 0;
+        while i < threads {
+            let p = jobs.owner.0.clone();
+            if thread::Builder::new().spawn(move || worker(p)).is_ok() { started = started.saturating_add(1); }
+            i = i.saturating_add(1);
+        }
+        if started == 0 { return Err(Fail { code: IO, msg: String::from("work: no thread could be started") }); }
+        Ok(jobs)
+    }
+
+    // no threads: a job runs inside `start`, its result is there from the next frame
+    pub fn for_tests() -> Jobs { Jobs::make(Mode::AtOnce) }
+
+    // no threads: a job runs inside the n-th `next_frame` after `start` (0 as 1), its result is there in that frame
+    pub fn for_tests_after(n: u64) -> Jobs { Jobs::make(Mode::After(if n == 0 { 1 } else { n })) }
+
+    // Called once at the start of every frame, before any cook. Results that came in since are seen from here on.
+    pub fn next_frame(&self) {
+        let pool = &self.owner.0;
+        let mut due: Vec<Task> = Vec::new();
+        {
+            let mut q = pool.lock();
+            if self.mode != Mode::Threads {
+                let frame = q.frame.saturating_add(1);
+                let mut rest: VecDeque<Task> = VecDeque::new();
+                while let Some(t) = q.tasks.pop_front() {
+                    if t.due <= frame { due.push(t); } else { rest.push_back(t); }
+                }
+                q.tasks = rest;
+            }
+        }
+        for t in due { pool.run(t); }
+        let mut q = pool.lock();
+        q.frame = q.frame.saturating_add(1);
+    }
+
+    // jobs that no thread has taken yet
+    pub fn waiting(&self) -> usize { self.owner.0.lock().tasks.len() }
+
+    pub fn start<T: Any + Send, F: FnOnce(&Halt) -> T + Send + 'static>(&mut self, f: F) -> Job {
+        let pool = &self.owner.0;
+        let ticket = Arc::new(Ticket { halt: Arc::new(AtomicBool::new(false)), found: Mutex::new(None) });
+        let job = Job(Arc::new(Held { ticket: ticket.clone(), pool: pool.clone() }));
+        let work: Work = Box::new(move |h: &Halt| -> Value { Box::new(f(h)) });
+        let task = Task { work: work, ticket: ticket, due: 0 };
+        match self.mode {
+            Mode::AtOnce => pool.run(task),
+            Mode::Threads => {
+                pool.lock().tasks.push_back(task);
+                pool.more.notify_one();
+            }
+            Mode::After(n) => {
+                let mut task = task;
+                let mut q = pool.lock();
+                task.due = q.frame.saturating_add(n);
+                q.tasks.push_back(task);
+            }
+        }
+        job
+    }
+}
+
+struct Held { ticket: Arc<Ticket>, pool: Arc<Pool> }
+
+impl Drop for Held {
+    fn drop(&mut self) { self.ticket.halt.store(true, Ordering::Release); }
+}
+
+// Kept in State. A clone is the same job, so a cook that still waits puts a clone into its new state.
+#[derive(Clone)]
+pub struct Job(Arc<Held>);
+
+impl Job {
+    // the same answer all through one frame
+    pub fn done(&self) -> bool {
+        let now = self.0.pool.frame();
+        let g = match self.0.ticket.found.lock() { Ok(g) => g, Err(e) => e.into_inner() };
+        match &*g { Some(f) => f.frame < now, None => false }
+    }
+
+    // None: not done, or the closure gave another type. Large results: give an Arc, a copy shares it
+    pub fn result<T: Any + Clone>(&self) -> Option<T> {
+        let now = self.0.pool.frame();
+        let g = match self.0.ticket.found.lock() { Ok(g) => g, Err(e) => e.into_inner() };
+        match &*g {
+            Some(f) => {
+                if f.frame >= now { return None; }
+                let a: &dyn Any = &*f.value;
+                match a.downcast_ref::<T>() { Some(v) => Some(v.clone()), None => None }
+            }
+            None => None,
+        }
+    }
+}
