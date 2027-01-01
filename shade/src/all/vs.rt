@@ -2,15 +2,15 @@
 //! The fullscreen triangle vertex shader.
 
 use super::asm::{self, Asm, Id};
-use super::ast::Kind;
+use super::ir::Scalar;
 
 /// Vertices 0, 1, 2 get uv (0,0), (2,0), (0,2) and position `(uv*2-1, 0, 1)`; entry `main`.
 pub fn fullscreen_vs() -> Vec<u32> {
     let mut a = Asm::new();
-    let void = a.ty(Kind::None);
-    let int = a.ty(Kind::I1);
-    let v2 = a.ty(Kind::F2);
-    let v4 = a.ty(Kind::F4);
+    let void = a.void();
+    let int = a.scalar(Scalar::Int);
+    let v2 = a.vector(Scalar::Float, 2);
+    let v4 = a.vector(Scalar::Float, 4);
 
     let in_int = a.ty_ptr(asm::SC_INPUT, int);
     let index = a.global(in_int, asm::SC_INPUT);
@@ -35,9 +35,9 @@ pub fn fullscreen_vs() -> Vec<u32> {
 
 /// `(float((i << 1) & 2), float(i & 2))`.
 fn emit_uv(a: &mut Asm, index: Id) -> Id {
-    let int = a.ty(Kind::I1);
-    let f1 = a.ty(Kind::F1);
-    let v2 = a.ty(Kind::F2);
+    let int = a.scalar(Scalar::Int);
+    let f1 = a.scalar(Scalar::Float);
+    let v2 = a.vector(Scalar::Float, 2);
     let one = a.i32c(1);
     let two = a.i32c(2);
     let i = a.op(asm::OP_LOAD, int, &[index]);
@@ -51,8 +51,8 @@ fn emit_uv(a: &mut Asm, index: Id) -> Id {
 
 /// `(uv * 2 - 1, 0, 1)`.
 fn emit_position(a: &mut Asm, uv: Id) -> Id {
-    let v2 = a.ty(Kind::F2);
-    let v4 = a.ty(Kind::F4);
+    let v2 = a.vector(Scalar::Float, 2);
+    let v4 = a.vector(Scalar::Float, 4);
     let zero = a.f32c(0.0);
     let one = a.f32c(1.0);
     let two = a.f32c(2.0);

@@ -1,0 +1,406 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Expressions.
+
+use super::super::asm::*;
+use super::super::ir::{ExprId, Kind, Op1, Scalar, Type};
+use super::super::Diag;
+use super::{broken, State};
+
+/// The scalar type and the number of components of a scalar or a vector.
+pub fn shape(ty: Type) -> (Scalar, u32) {
+    match ty {
+        Type::Scalar(s) => (s, 1),
+        Type::Vector(s, n) => (s, n),
+        _ => (Scalar::Float, 1),
+    }
+}
+
+impl State<'_> {
+    /// The bits of a constant scalar, or of a vector that has it in every component.
+    pub fn const_bits(&self, id: ExprId) -> Option<u32> {
+        match &self.ir.exprs[id].kind {
+            Kind::Const(bits) => Some(*bits),
+            Kind::Splat(x) => self.const_bits(*x),
+            _ => None,
+        }
+    }
+
+    fn scalar_const(&mut self, ty: Type, bits: u32) -> Id {
+        let (s, _) = shape(ty);
+        if s == Scalar::Bool {
+            return self.asm.boolc(bits != 0);
+        }
+        let t = self.asm.scalar(s);
+        self.asm.constant(OP_CONSTANT, t, &[bits])
+    }
+
+    /// A constant scalar in every component of a scalar or a vector type.
+    pub fn filled(&mut self, ty: Type, bits: u32) -> Id {
+        let (s, n) = shape(ty);
+        let one = self.scalar_const(Type::Scalar(s), bits);
+        self.repeat(one, ty, n)
+    }
+
+    /// `x` as `n` parts of a `ty`.
+    fn repeat(&mut self, x: Id, ty: Type, n: u32) -> Id {
+        if n < 2 {
+            return x;
+        }
+        let parts = vec![x; n as usize];
+        self.compose(ty, &parts)
+    }
+
+    /// A composite of its parts, as a constant if they all are.
+    pub fn compose(&mut self, ty: Type, parts: &[Id]) -> Id {
+        let to = self.ty(ty);
+        let mut constant = !parts.is_empty();
+        for p in parts {
+            constant = constant && self.asm.is_constant(*p);
+        }
+        if constant {
+            self.asm.constant(OP_CONSTANT_COMPOSITE, to, parts)
+        } else {
+            self.asm.op(OP_COMPOSITE_CONSTRUCT, to, parts)
+        }
+    }
+
+    /// Computes an expression. One of type `void` gives an id that must not be used.
+    pub fn expr(&mut self, id: ExprId) -> Result<Id, Diag> {
+        let ir = self.ir;
+        if id >= ir.exprs.len() {
+            return broken();
+        }
+        let e = &ir.exprs[id];
+        match &e.kind {
+            Kind::Const(bits) => Ok(self.scalar_const(e.ty, *bits)),
+            Kind::Zero => {
+                let ty = self.ty(e.ty);
+                Ok(self.asm.null(ty))
+            }
+            Kind::Var(_) | Kind::Field(_, _) | Kind::Index(_, _) | Kind::Swizzle(_, _) => self.part(id),
+            Kind::Un(op, x) => {
+                let v = self.expr(*x)?;
+                Ok(self.unary(*op, e.ty, v))
+            }
+            Kind::Bin(op, a, b) => self.bin(*op, e.ty, *a, *b),
+            Kind::Equal(a, b, differ) => {
+                let ty = ir.exprs[*a].ty;
+                let x = self.expr(*a)?;
+                let y = self.expr(*b)?;
+                let same = self.equal(ty, x, y);
+                if !*differ {
+                    return Ok(same);
+                }
+                let to = self.asm.scalar(Scalar::Bool);
+                Ok(self.asm.op(OP_LOGICAL_NOT, to, &[same]))
+            }
+            Kind::Logic(a, b, is_or) => self.logic(*a, *b, *is_or),
+            Kind::Cond(c, a, b) => self.cond(e.ty, *c, *a, *b),
+            Kind::Convert(x) => {
+                let v = self.expr(*x)?;
+                Ok(self.convert(ir.exprs[*x].ty, e.ty, v))
+            }
+            Kind::Splat(x) => {
+                let v = self.expr(*x)?;
+                Ok(self.splat(e.ty, v))
+            }
+            Kind::Make(args) => self.make(e.ty, args),
+            Kind::Diagonal(x) => {
+                let v = self.expr(*x)?;
+                Ok(self.diagonal(e.ty, v))
+            }
+            Kind::Resize(x) => {
+                let v = self.expr(*x)?;
+                Ok(self.resize(ir.exprs[*x].ty, e.ty, v))
+            }
+            Kind::Assign(to, x) => {
+                let p = self.place(*to)?;
+                let v = self.expr(*x)?;
+                self.store(&p, v);
+                Ok(v)
+            }
+            Kind::Modify(to, tmp, new, wants_old) => {
+                let p = self.place(*to)?;
+                let old = self.load(&p);
+                let t = self.pointer(*tmp)?;
+                self.asm.stmt(OP_STORE, &[t, old]);
+                let v = self.expr(*new)?;
+                self.store(&p, v);
+                Ok(if *wants_old { old } else { v })
+            }
+            Kind::Call(f, args) => self.call(*f, args),
+            Kind::Builtin(op, args) => self.builtin(*op, e.ty, args),
+            Kind::Comma(a, b) => {
+                self.expr(*a)?;
+                self.expr(*b)
+            }
+        }
+    }
+
+    /// Reads a variable or a part of a value.
+    fn part(&mut self, id: ExprId) -> Result<Id, Diag> {
+        if self.is_place(id) {
+            let p = self.place(id)?;
+            return Ok(self.load(&p));
+        }
+        let ir = self.ir;
+        let e = &ir.exprs[id];
+        match &e.kind {
+            Kind::Field(x, i) => {
+                let v = self.expr(*x)?;
+                let ty = self.ty(e.ty);
+                Ok(self.asm.op(OP_COMPOSITE_EXTRACT, ty, &[v, *i]))
+            }
+            Kind::Swizzle(x, comps) => {
+                let v = self.expr(*x)?;
+                Ok(self.pick(v, ir.exprs[*x].ty, comps))
+            }
+            Kind::Index(x, i) => {
+                let len = self.length(ir.exprs[*x].ty);
+                if let Some(bits) = self.const_bits(*i) {
+                    if bits < len {
+                        let v = self.expr(*x)?;
+                        let ty = self.ty(e.ty);
+                        return Ok(self.asm.op(OP_COMPOSITE_EXTRACT, ty, &[v, bits]));
+                    }
+                }
+                let p = self.place_of_value(*x)?;
+                let i = self.index(*i, len)?;
+                Ok(self.element(&p, i, e.ty))
+            }
+            _ => broken(),
+        }
+    }
+
+    fn unary(&mut self, op: Op1, ty: Type, v: Id) -> Id {
+        if let Type::Matrix(c, r) = ty {
+            let column = Type::Vector(Scalar::Float, r);
+            let mut parts = Vec::new();
+            for i in 0..c {
+                let x = self.column(v, r, i);
+                parts.push(self.unary(op, column, x));
+            }
+            return self.compose(ty, &parts);
+        }
+        let code = match op {
+            Op1::Not => OP_LOGICAL_NOT,
+            Op1::BitNot => OP_NOT,
+            Op1::Neg if shape(ty).0 == Scalar::Float => OP_F_NEGATE,
+            Op1::Neg => OP_S_NEGATE,
+        };
+        let to = self.ty(ty);
+        self.asm.op(code, to, &[v])
+    }
+
+    pub fn column(&mut self, m: Id, rows: u32, i: u32) -> Id {
+        let ty = self.asm.vector(Scalar::Float, rows);
+        self.asm.op(OP_COMPOSITE_EXTRACT, ty, &[m, i])
+    }
+
+    fn splat(&mut self, ty: Type, v: Id) -> Id {
+        match ty {
+            Type::Matrix(c, r) => {
+                let column = self.repeat(v, Type::Vector(Scalar::Float, r), r);
+                self.repeat(column, ty, c)
+            }
+            _ => {
+                let (_, n) = shape(ty);
+                self.repeat(v, ty, n)
+            }
+        }
+    }
+
+    // Two ways
+
+    /// Branches on `c`. The caller fills the first arm, then calls `other`, fills the second and calls `join`.
+    fn fork(&mut self, c: Id) -> (Id, Id) {
+        let yes = self.asm.id();
+        let no = self.asm.id();
+        let done = self.asm.id();
+        self.asm.stmt(OP_SELECTION_MERGE, &[done, SEL_CTL_NONE]);
+        self.asm.stmt(OP_BRANCH_CONDITIONAL, &[c, yes, no]);
+        self.label(yes);
+        (no, done)
+    }
+
+    fn cond(&mut self, ty: Type, c: ExprId, a: ExprId, b: ExprId) -> Result<Id, Diag> {
+        let c = self.expr(c)?;
+        let slot = self.temporary(ty);
+        let (no, done) = self.fork(c);
+        let x = self.expr(a)?;
+        self.asm.stmt(OP_STORE, &[slot, x]);
+        self.go(done);
+        self.label(no);
+        let y = self.expr(b)?;
+        self.asm.stmt(OP_STORE, &[slot, y]);
+        self.go(done);
+        self.label(done);
+        let to = self.ty(ty);
+        Ok(self.asm.op(OP_LOAD, to, &[slot]))
+    }
+
+    /// `&&` and `||`: the second operand runs only if the first doesn't decide.
+    fn logic(&mut self, a: ExprId, b: ExprId, is_or: bool) -> Result<Id, Diag> {
+        let ty = Type::Scalar(Scalar::Bool);
+        let slot = self.temporary(ty);
+        let x = self.expr(a)?;
+        self.asm.stmt(OP_STORE, &[slot, x]);
+        let to = self.ty(ty);
+        let goes_on = if is_or { self.asm.op(OP_LOGICAL_NOT, to, &[x]) } else { x };
+        let more = self.asm.id();
+        let done = self.asm.id();
+        self.asm.stmt(OP_SELECTION_MERGE, &[done, SEL_CTL_NONE]);
+        self.asm.stmt(OP_BRANCH_CONDITIONAL, &[goes_on, more, done]);
+        self.label(more);
+        let y = self.expr(b)?;
+        self.asm.stmt(OP_STORE, &[slot, y]);
+        self.go(done);
+        self.label(done);
+        Ok(self.asm.op(OP_LOAD, to, &[slot]))
+    }
+
+    // Constructors
+
+    fn make(&mut self, ty: Type, args: &[ExprId]) -> Result<Id, Diag> {
+        let ir = self.ir;
+        let mut parts: Vec<(Id, Type)> = Vec::new();
+        for a in args {
+            let v = self.expr(*a)?;
+            parts.push((v, ir.exprs[*a].ty));
+        }
+        match ty {
+            Type::Vector(s, n) => Ok(self.gather(ty, s, n, &parts)),
+            Type::Matrix(c, r) => {
+                let column = Type::Vector(Scalar::Float, r);
+                let mut whole = parts.len() == c as usize;
+                for p in &parts {
+                    whole = whole && p.1 == column;
+                }
+                let columns = if whole { ids(&parts) } else { self.columns(c, r, &parts) };
+                Ok(self.compose(ty, &columns))
+            }
+            _ => Ok(self.compose(ty, &ids(&parts))),
+        }
+    }
+
+    /// A vector of `n` components from the first ones of its parts.
+    fn gather(&mut self, ty: Type, s: Scalar, n: u32, parts: &[(Id, Type)]) -> Id {
+        let mut have = 0;
+        let mut simple = true;
+        for p in parts {
+            simple = simple && !matches!(p.1, Type::Matrix(_, _));
+            have += shape(p.1).1;
+        }
+        if simple && have == n {
+            if parts.len() == 1 {
+                return parts[0].0;
+            }
+            // `OpConstantComposite` takes only scalars here.
+            for p in parts {
+                simple = simple && shape(p.1).1 == 1;
+            }
+            if simple {
+                return self.compose(ty, &ids(parts));
+            }
+            let to = self.ty(ty);
+            return self.asm.op(OP_COMPOSITE_CONSTRUCT, to, &ids(parts));
+        }
+        let scalars = self.scalars(s, n, parts);
+        self.compose(ty, &scalars)
+    }
+
+    /// The first `n` scalars of the parts.
+    fn scalars(&mut self, s: Scalar, n: u32, parts: &[(Id, Type)]) -> Vec<Id> {
+        let to = self.asm.scalar(s);
+        let mut found = Vec::new();
+        let n = n as usize;
+        for (v, ty) in parts {
+            match *ty {
+                Type::Matrix(c, r) => {
+                    for i in 0..c * r {
+                        if found.len() < n {
+                            found.push(self.asm.op(OP_COMPOSITE_EXTRACT, to, &[*v, i / r, i % r]));
+                        }
+                    }
+                }
+                Type::Vector(_, size) => {
+                    for i in 0..size {
+                        if found.len() < n {
+                            found.push(self.asm.op(OP_COMPOSITE_EXTRACT, to, &[*v, i]));
+                        }
+                    }
+                }
+                _ => {
+                    if found.len() < n {
+                        found.push(*v);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    fn columns(&mut self, c: u32, r: u32, parts: &[(Id, Type)]) -> Vec<Id> {
+        let all = self.scalars(Scalar::Float, c * r, parts);
+        let mut columns = Vec::new();
+        let mut column = Vec::new();
+        for x in &all {
+            column.push(*x);
+            if column.len() == r as usize {
+                columns.push(self.compose(Type::Vector(Scalar::Float, r), &column));
+                column.clear();
+            }
+        }
+        columns
+    }
+
+    fn diagonal(&mut self, ty: Type, v: Id) -> Id {
+        let (c, r) = match ty {
+            Type::Matrix(c, r) => (c, r),
+            _ => return v,
+        };
+        let zero = self.asm.f32c(0.0);
+        let mut columns = Vec::new();
+        for i in 0..c {
+            let mut column = vec![zero; r as usize];
+            if i < r {
+                column[i as usize] = v;
+            }
+            columns.push(self.compose(Type::Vector(Scalar::Float, r), &column));
+        }
+        self.compose(ty, &columns)
+    }
+
+    fn resize(&mut self, from: Type, to: Type, v: Id) -> Id {
+        let (fc, fr, c, r) = match (from, to) {
+            (Type::Matrix(fc, fr), Type::Matrix(c, r)) => (fc, fr, c, r),
+            _ => return v,
+        };
+        let float = self.asm.scalar(Scalar::Float);
+        let zero = self.asm.f32c(0.0);
+        let one = self.asm.f32c(1.0);
+        let mut columns = Vec::new();
+        for i in 0..c {
+            let mut column = Vec::new();
+            for k in 0..r {
+                column.push(if i < fc && k < fr {
+                    self.asm.op(OP_COMPOSITE_EXTRACT, float, &[v, i, k])
+                } else if i == k {
+                    one
+                } else {
+                    zero
+                });
+            }
+            columns.push(self.compose(Type::Vector(Scalar::Float, r), &column));
+        }
+        self.compose(to, &columns)
+    }
+}
+
+fn ids(parts: &[(Id, Type)]) -> Vec<Id> {
+    let mut list = Vec::new();
+    for p in parts {
+        list.push(p.0);
+    }
+    list
+}

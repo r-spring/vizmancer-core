@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Statements, as structured control flow.
+
+use super::super::asm::*;
+use super::super::ir::{BlockId, ExprId, Loop, Scalar, Section, Stmt, Type};
+use super::super::Diag;
+use super::{broken, State};
+
+/// After so many turns a loop without a bound of its own ends, so that a mistake doesn't hang the device.
+const MAX_TURNS: i32 = 65536;
+
+impl State<'_> {
+    pub fn label(&mut self, id: Id) {
+        self.asm.stmt(OP_LABEL, &[id]);
+        self.open = true;
+    }
+
+    /// Ends the current basic block, unless a jump has.
+    pub fn go(&mut self, to: Id) {
+        if self.open {
+            self.asm.stmt(OP_BRANCH, &[to]);
+            self.open = false;
+        }
+    }
+
+    /// Leaves out what follows a jump.
+    pub fn block(&mut self, id: BlockId) -> Result<(), Diag> {
+        let ir = self.ir;
+        if id >= ir.blocks.len() {
+            return broken();
+        }
+        for s in &ir.blocks[id] {
+            if self.open {
+                self.stmt(s)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn stmt(&mut self, s: &Stmt) -> Result<(), Diag> {
+        match s {
+            Stmt::Expr(e) => {
+                self.expr(*e)?;
+            }
+            Stmt::Start(v, value) => {
+                let id = match value {
+                    Some(e) => self.expr(*e)?,
+                    None => {
+                        let ty = self.ty(self.ir.vars[*v].ty);
+                        self.asm.null(ty)
+                    }
+                };
+                let p = self.pointer(*v)?;
+                self.asm.stmt(OP_STORE, &[p, id]);
+            }
+            Stmt::Block(b) => self.block(*b)?,
+            Stmt::If(c, yes, no) => self.if_else(*c, *yes, *no)?,
+            Stmt::Loop(l) => self.repeat_loop(l)?,
+            Stmt::Switch(e, sections) => self.switch(*e, sections)?,
+            Stmt::Break => match self.exits.last() {
+                Some(x) => self.go(x.0),
+                None => return broken(),
+            },
+            Stmt::Continue => match self.exits.last() {
+                Some(x) if x.1 != 0 => self.go(x.1),
+                _ => return broken(),
+            },
+            Stmt::Return(value) => {
+                match value {
+                    Some(e) => {
+                        let v = self.expr(*e)?;
+                        if self.ret == Type::Void {
+                            self.asm.stmt(OP_RETURN, &[]);
+                        } else {
+                            self.asm.stmt(OP_RETURN_VALUE, &[v]);
+                        }
+                    }
+                    None => self.asm.stmt(OP_RETURN, &[]),
+                }
+                self.open = false;
+            }
+            Stmt::Discard => {
+                self.asm.stmt(OP_KILL, &[]);
+                self.open = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn if_else(&mut self, c: ExprId, yes: BlockId, no: Option<BlockId>) -> Result<(), Diag> {
+        let c = self.expr(c)?;
+        let first = self.asm.id();
+        let done = self.asm.id();
+        let second = if no.is_some() { self.asm.id() } else { done };
+        self.asm.stmt(OP_SELECTION_MERGE, &[done, SEL_CTL_NONE]);
+        self.asm.stmt(OP_BRANCH_CONDITIONAL, &[c, first, second]);
+        self.label(first);
+        self.block(yes)?;
+        let mut reached = self.open;
+        self.go(done);
+        match no {
+            Some(no) => {
+                self.label(second);
+                self.block(no)?;
+                reached = reached || self.open;
+                self.go(done);
+            }
+            None => reached = true,
+        }
+        self.label(done);
+        if !reached {
+            self.asm.stmt(OP_UNREACHABLE, &[]);
+            self.open = false;
+        }
+        Ok(())
+    }
+
+    fn repeat_loop(&mut self, l: &Loop) -> Result<(), Diag> {
+        let head = self.asm.id();
+        let start = self.asm.id();
+        let next = self.asm.id();
+        let done = self.asm.id();
+        let mut count = 0;
+        if l.is_capped {
+            count = self.temporary(Type::Scalar(Scalar::Int));
+            let zero = self.asm.i32c(0);
+            self.asm.stmt(OP_STORE, &[count, zero]);
+        }
+        self.go(head);
+        self.label(head);
+        self.asm.stmt(OP_LOOP_MERGE, &[done, next, LOOP_CTL_NONE]);
+        if l.is_do {
+            self.go(start);
+        } else {
+            let test = self.asm.id();
+            self.go(test);
+            self.label(test);
+            let ok = self.goes_on(l.cond, count)?;
+            self.asm.stmt(OP_BRANCH_CONDITIONAL, &[ok, start, done]);
+        }
+        self.label(start);
+        self.exits.push((done, next));
+        self.block(l.body)?;
+        self.exits.pop();
+        self.go(next);
+        self.label(next);
+        if let Some(e) = l.step {
+            self.expr(e)?;
+        }
+        if l.is_capped {
+            let int = self.asm.scalar(Scalar::Int);
+            let old = self.asm.op(OP_LOAD, int, &[count]);
+            let one = self.asm.i32c(1);
+            let new = self.asm.op(OP_I_ADD, int, &[old, one]);
+            self.asm.stmt(OP_STORE, &[count, new]);
+        }
+        if l.is_do {
+            let ok = self.goes_on(l.cond, count)?;
+            self.asm.stmt(OP_BRANCH_CONDITIONAL, &[ok, head, done]);
+            self.open = false;
+        } else {
+            self.go(head);
+        }
+        self.label(done);
+        Ok(())
+    }
+
+    /// The condition of a loop, and whether its counter, if it has one, allows another turn.
+    fn goes_on(&mut self, cond: Option<ExprId>, count: Id) -> Result<Id, Diag> {
+        let ok = match cond {
+            Some(e) => self.expr(e)?,
+            None => self.asm.boolc(true),
+        };
+        if count == 0 {
+            return Ok(ok);
+        }
+        let int = self.asm.scalar(Scalar::Int);
+        let bool_ty = self.asm.scalar(Scalar::Bool);
+        let i = self.asm.op(OP_LOAD, int, &[count]);
+        let most = self.asm.i32c(MAX_TURNS);
+        let few = self.asm.op(OP_S_LESS_THAN, bool_ty, &[i, most]);
+        Ok(self.asm.op(OP_LOGICAL_AND, bool_ty, &[ok, few]))
+    }
+
+    fn switch(&mut self, e: ExprId, sections: &[Section]) -> Result<(), Diag> {
+        let v = self.expr(e)?;
+        if sections.is_empty() {
+            return Ok(());
+        }
+        let done = self.asm.id();
+        let mut labels = Vec::new();
+        let mut other = done;
+        for s in sections {
+            let id = self.asm.id();
+            labels.push(id);
+            if s.is_default {
+                other = id;
+            }
+        }
+        let mut args = vec![v, other];
+        for i in 0..sections.len() {
+            for bits in &sections[i].labels {
+                args.push(*bits);
+                args.push(labels[i]);
+            }
+        }
+        self.asm.stmt(OP_SELECTION_MERGE, &[done, SEL_CTL_NONE]);
+        self.asm.stmt(OP_SWITCH, &args);
+        let around = match self.exits.last() {
+            Some(x) => x.1,
+            None => 0,
+        };
+        self.exits.push((done, around));
+        for i in 0..sections.len() {
+            self.label(labels[i]);
+            self.block(sections[i].body)?;
+            let after = if i + 1 < labels.len() { labels[i + 1] } else { done };
+            self.go(after);
+        }
+        self.exits.pop();
+        self.label(done);
+        Ok(())
+    }
+}

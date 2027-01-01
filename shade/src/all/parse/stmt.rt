@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Statements.
+
+use super::item::{is_qualifier, Quals};
+use super::{words, Parser};
+use super::super::ast::{fail, Pos, Storage, StmtId, StmtKind};
+use super::super::pre::{Punct, Tok};
+use super::super::Diag;
+
+impl Parser {
+    /// `{ .. }` in the scope around it. Returns the place of the `}` too.
+    pub(super) fn block(&mut self) -> Result<(StmtId, Pos), Diag> {
+        let at = self.expect(Punct::LBrace)?;
+        let mut list = Vec::new();
+        loop {
+            if self.is(Punct::RBrace) {
+                let end = self.pos();
+                self.bump();
+                return Ok((self.stmt_node(at, StmtKind::Block(list)), end));
+            }
+            if self.toks[self.index(0)].tok == Tok::Eof {
+                return self.found("`}`");
+            }
+            list.push(self.statement()?);
+        }
+    }
+
+    pub(super) fn statement(&mut self) -> Result<StmtId, Diag> {
+        self.enter()?;
+        self.level += 1;
+        let id = self.any_statement()?;
+        self.level -= 1;
+        self.leave();
+        Ok(id)
+    }
+
+    /// A statement with its own scope.
+    fn scoped(&mut self) -> Result<StmtId, Diag> {
+        let mark = self.scope();
+        let id = self.statement()?;
+        self.end_scope(mark);
+        Ok(id)
+    }
+
+    fn any_statement(&mut self) -> Result<StmtId, Diag> {
+        let at = self.pos();
+        if self.is(Punct::LBrace) {
+            let mark = self.scope();
+            let id = self.block()?.0;
+            self.end_scope(mark);
+            return Ok(id);
+        }
+        if self.eat(Punct::Semi) {
+            return Ok(self.stmt_node(at, StmtKind::Empty));
+        }
+        let w = self.word();
+        match w.as_str() {
+            "if" => self.if_statement(),
+            "for" => self.for_statement(),
+            "while" => self.while_statement(),
+            "do" => self.do_statement(),
+            "switch" => self.switch_statement(),
+            "break" | "continue" => self.jump(w.as_str()),
+            "return" => self.return_statement(),
+            "discard" => {
+                self.bump();
+                self.expect(Punct::Semi)?;
+                Ok(self.stmt_node(at, StmtKind::Discard))
+            }
+            "case" | "default" => fail(at, format!("`{}` can only be directly inside the braces of a `switch`", w)),
+            "else" => fail(at, String::from("`else` without an `if` before it")),
+            "precision" => {
+                self.precision()?;
+                Ok(self.stmt_node(at, StmtKind::Empty))
+            }
+            _ => self.simple_statement(),
+        }
+    }
+
+    /// A declaration or an expression, with its `;`.
+    fn simple_statement(&mut self) -> Result<StmtId, Diag> {
+        let at = self.pos();
+        let w = self.word();
+        if let Some(msg) = words::refusal(w.as_str()) {
+            return fail(at, msg);
+        }
+        if is_qualifier(w.as_str()) || self.starts_declaration() {
+            return self.local_declaration();
+        }
+        let e = self.expression()?;
+        self.expect(Punct::Semi)?;
+        Ok(self.stmt_node(at, StmtKind::Expr(e)))
+    }
+
+    fn local_storage(&self, q: &Quals) -> Result<Storage, Diag> {
+        if q.storage.len() > 0 {
+            return fail(q.storage_at, format!("`{}` can't be used inside a function", q.storage));
+        }
+        Ok(if q.is_const { Storage::Const } else { Storage::Plain })
+    }
+
+    fn local_declaration(&mut self) -> Result<StmtId, Diag> {
+        let at = self.pos();
+        let q = self.qualifiers()?;
+        if q.requalify && q.any && self.requalification()? {
+            return Ok(self.stmt_node(at, StmtKind::Empty));
+        }
+        let storage = self.local_storage(&q)?;
+        if self.word().as_str() == "struct" {
+            return self.local_struct(at, storage);
+        }
+        let ty = self.type_ref()?;
+        if self.eat(Punct::Semi) {
+            return Ok(self.stmt_node(at, StmtKind::Empty));
+        }
+        let first = self.name("a variable name")?;
+        if self.is(Punct::LParen) {
+            return fail(first.1, format!("functions can't be declared inside functions; move `{}` outside", first.0));
+        }
+        let decl = self.declarators(storage, &ty, Some(first))?;
+        Ok(self.stmt_node(at, StmtKind::Var(decl)))
+    }
+
+    fn local_struct(&mut self, at: Pos, storage: Storage) -> Result<StmtId, Diag> {
+        let anonymous = self.punct_at(self.index(1)) == Some(Punct::LBrace);
+        let n = self.struct_specifier()?;
+        let first = self.stmt_node(at, StmtKind::Struct(n));
+        if !anonymous && self.eat(Punct::Semi) {
+            return Ok(first);
+        }
+        let ty = self.struct_type(n)?;
+        let decl = self.declarators(storage, &ty, Option::None)?;
+        let second = self.stmt_node(at, StmtKind::Var(decl));
+        let mut list = Vec::new();
+        list.push(first);
+        list.push(second);
+        Ok(self.stmt_node(at, StmtKind::Group(list)))
+    }
+
+    fn if_statement(&mut self) -> Result<StmtId, Diag> {
+        let at = self.pos();
+        self.bump();
+        self.expect(Punct::LParen)?;
+        let cond = self.expression()?;
+        self.expect(Punct::RParen)?;
+        let then = self.scoped()?;
+        let mut other = Option::None;
+        if self.word().as_str() == "else" {
+            self.bump();
+            other = Some(self.scoped()?);
+        }
+        Ok(self.stmt_node(at, StmtKind::If(cond, then, other)))
+    }
+
+    /// The condition of a loop, which can't declare a variable.
+    fn loop_condition(&mut self) -> Result<usize, Diag> {
+        let w = self.word();
+        if is_qualifier(w.as_str()) || self.starts_declaration() {
+            return fail(self.pos(), String::from("a loop's condition can't declare a variable; declare it before the loop"));
+        }
+        self.expression()
+    }
+
+    /// The body of a loop; its braces open no further scope.
+    fn loop_body(&mut self) -> Result<StmtId, Diag> {
+        self.loops += 1;
+        let id = self.scoped()?;
+        self.loops -= 1;
+        Ok(id)
+    }
+
+    fn for_statement(&mut self) -> Result<StmtId, Diag> {
+        let at = self.pos();
+        self.bump();
+        self.expect(Punct::LParen)?;
+        let mark = self.scope();
+        let init = if self.is(Punct::Semi) {
+            let p = self.pos();
+            self.bump();
+            self.stmt_node(p, StmtKind::Empty)
+        } else {
+            self.simple_statement()?
+        };
+        let mut cond = Option::None;
+        if !self.is(Punct::Semi) {
+            cond = Some(self.loop_condition()?);
+        }
+        self.expect(Punct::Semi)?;
+        let mut step = Option::None;
+        if !self.is(Punct::RParen) {
+            step = Some(self.expression()?);
+        }
+        self.expect(Punct::RParen)?;
+        let body = self.loop_body()?;
+        self.end_scope(mark);
+        Ok(self.stmt_node(at, StmtKind::For(init, cond, step, body)))
+    }
+
+    fn while_statement(&mut self) -> Result<StmtId, Diag> {
+        let at = self.pos();
+        self.bump();
+        self.expect(Punct::LParen)?;
+        let cond = self.loop_condition()?;
+        self.expect(Punct::RParen)?;
+        let body = self.loop_body()?;
+        Ok(self.stmt_node(at, StmtKind::While(cond, body)))
+    }
+
+    fn do_statement(&mut self) -> Result<StmtId, Diag> {
+        let at = self.pos();
+        self.bump();
+        let body = self.loop_body()?;
+        if self.word().as_str() != "while" {
+            return self.found("`while` after the body of `do`");
+        }
+        self.bump();
+        self.expect(Punct::LParen)?;
+        let cond = self.expression()?;
+        self.expect(Punct::RParen)?;
+        self.expect(Punct::Semi)?;
+        Ok(self.stmt_node(at, StmtKind::Do(body, cond)))
+    }
+
+    fn switch_statement(&mut self) -> Result<StmtId, Diag> {
+        let at = self.pos();
+        self.bump();
+        self.expect(Punct::LParen)?;
+        let selector = self.expression()?;
+        self.expect(Punct::RParen)?;
+        self.expect(Punct::LBrace)?;
+        let mark = self.scope();
+        self.switches += 1;
+        let mut list = Vec::new();
+        while !self.eat(Punct::RBrace) {
+            let w = self.word();
+            if w.as_str() == "case" || w.as_str() == "default" {
+                list.push(self.label(w.as_str())?);
+                continue;
+            }
+            if self.toks[self.index(0)].tok == Tok::Eof {
+                return self.found("`}`");
+            }
+            if list.len() == 0 {
+                return fail(self.pos(), String::from("a statement in a `switch` must come after a `case` or `default`"));
+            }
+            list.push(self.statement()?);
+        }
+        if list.len() > 0 {
+            let last = &self.stmts[list[list.len() - 1]];
+            if let StmtKind::Case(_) | StmtKind::Default = last.kind {
+                return fail(last.at, String::from("the last label of a `switch` needs a statement after it, such as `break;`"));
+            }
+        }
+        self.switches -= 1;
+        self.end_scope(mark);
+        Ok(self.stmt_node(at, StmtKind::Switch(selector, list)))
+    }
+
+    fn label(&mut self, word: &str) -> Result<StmtId, Diag> {
+        let at = self.pos();
+        self.bump();
+        let mut kind = StmtKind::Default;
+        if word == "case" {
+            self.level += 1;
+            let value = self.expression()?;
+            self.level -= 1;
+            kind = StmtKind::Case(value);
+        }
+        self.expect(Punct::Colon)?;
+        Ok(self.stmt_node(at, kind))
+    }
+
+    fn jump(&mut self, word: &str) -> Result<StmtId, Diag> {
+        let at = self.pos();
+        let is_break = word == "break";
+        if is_break && self.loops == 0 && self.switches == 0 {
+            return fail(at, String::from("`break` can only be used in a loop or a `switch`"));
+        }
+        if !is_break && self.loops == 0 {
+            return fail(at, String::from("`continue` can only be used in a loop"));
+        }
+        self.bump();
+        self.expect(Punct::Semi)?;
+        let kind = if is_break { StmtKind::Break } else { StmtKind::Continue };
+        Ok(self.stmt_node(at, kind))
+    }
+
+    fn return_statement(&mut self) -> Result<StmtId, Diag> {
+        let at = self.pos();
+        self.bump();
+        let mut value = Option::None;
+        if !self.is(Punct::Semi) {
+            value = Some(self.expression()?);
+        }
+        self.expect(Punct::Semi)?;
+        Ok(self.stmt_node(at, StmtKind::Return(value)))
+    }
+}

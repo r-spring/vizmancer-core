@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Fields, swizzles, elements, and which expressions can be assigned to (S5.5 to S5.8).
+
+use super::super::ast::{fail, Ast, ExprId, ExprKind, Pos};
+use super::super::ir;
+use super::super::ir::{Kind, Scalar, Type};
+use super::super::Diag;
+use super::{expr, node, quoted, scope, ty_of, Access, State};
+
+/// `x.name`
+pub fn field(st: &mut State, at: Pos, x: ir::ExprId, name: &str) -> Result<ir::ExprId, Diag> {
+    match ty_of(st, x) {
+        Type::Struct(i) => struct_field(st, at, x, i, name),
+        Type::Vector(s, n) => swizzle(st, at, x, s, n, name),
+        Type::Scalar(s) => swizzle(st, at, x, s, 1, name),
+        Type::Matrix(_, _) => {
+            let ty = quoted(st, ty_of(st, x));
+            fail(at, format!("{} has no `.{}`. `m[0]` is its first column and `m[0].x` a number in it", ty, name))
+        }
+        _ => {
+            let ty = quoted(st, ty_of(st, x));
+            fail(at, format!("{} has no `.{}`. Pick an element first, such as `[0]`", ty, name))
+        }
+    }
+}
+
+fn struct_field(st: &mut State, at: Pos, x: ir::ExprId, i: usize, name: &str) -> Result<ir::ExprId, Diag> {
+    let mut found = None;
+    let mut all = String::new();
+    if let Some(s) = st.ir.types.structs.get(i) {
+        for k in 0..s.fields.len() {
+            if s.fields[k].0.as_str() == name {
+                found = Some((k, s.fields[k].1));
+            }
+            if k < 8 {
+                all.push_str(if k > 0 { ", `" } else { "`" });
+                all.push_str(s.fields[k].0.as_str());
+                all.push_str("`");
+            }
+        }
+    }
+    match found {
+        Some((k, ty)) => Ok(node(st, ty, Kind::Field(x, k as u32))),
+        None => {
+            let ty = quoted(st, Type::Struct(i));
+            fail(at, format!("{} has no field `{}`. It has {}", ty, name, all))
+        }
+    }
+}
+
+/// The set of a component's name, 0 to 2, and its place in the set.
+fn component(letter: u8) -> Option<(u32, u32)> {
+    match letter {
+        b'x' => Some((0, 0)),
+        b'y' => Some((0, 1)),
+        b'z' => Some((0, 2)),
+        b'w' => Some((0, 3)),
+        b'r' => Some((1, 0)),
+        b'g' => Some((1, 1)),
+        b'b' => Some((1, 2)),
+        b'a' => Some((1, 3)),
+        b's' => Some((2, 0)),
+        b't' => Some((2, 1)),
+        b'p' => Some((2, 2)),
+        b'q' => Some((2, 3)),
+        _ => None,
+    }
+}
+
+fn letters(n: u32) -> &'static str {
+    match n {
+        1 => "`x` (or `r`)",
+        2 => "`x` and `y` (or `r` and `g`)",
+        3 => "`x`, `y` and `z` (or `r`, `g` and `b`)",
+        _ => "`x`, `y`, `z` and `w` (or `r`, `g`, `b` and `a`)",
+    }
+}
+
+/// Components `name` of a vector, or of a scalar, for which `n` is 1.
+fn swizzle(st: &mut State, at: Pos, x: ir::ExprId, s: Scalar, n: u32, name: &str) -> Result<ir::ExprId, Diag> {
+    let mut picks: Vec<u32> = Vec::new();
+    let mut set = None;
+    for b in name.as_bytes() {
+        let (group, pick) = match component(*b) {
+            Some(c) => c,
+            None => {
+                let ty = quoted(st, ty_of(st, x));
+                return fail(at, format!("{} has no `.{}`. Its components are {}", ty, name, letters(n)));
+            }
+        };
+        if let Some(first) = set {
+            if first != group {
+                let msg = format!("`.{}` mixes names. Use only `xyzw`, only `rgba` or only `stpq` after one dot", name);
+                return fail(at, msg);
+            }
+        }
+        set = Some(group);
+        if pick >= n {
+            let ty = quoted(st, ty_of(st, x));
+            return fail(at, format!("`.{}` is not in a {}, which has only {}", name, ty, letters(n)));
+        }
+        picks.push(pick);
+    }
+    let count = picks.len() as u32;
+    if count == 0 || count > 4 {
+        return fail(at, format!("`.{}` picks {} components, but a vector has at most 4", name, count));
+    }
+    let ty = if count == 1 { Type::Scalar(s) } else { Type::Vector(s, count) };
+    if n > 1 {
+        return Ok(node(st, ty, Kind::Swizzle(x, picks)));
+    }
+    if count == 1 {
+        return Ok(x);
+    }
+    Ok(node(st, ty, Kind::Splat(x)))
+}
+
+/// Is it `gl_FragData`, which no name can hide?
+fn is_frag_data(ast: &Ast, id: ExprId) -> bool {
+    match ast.exprs.get(id) {
+        Some(e) => match &e.kind {
+            ExprKind::Name(name) => name.as_str() == "gl_FragData",
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+/// `a[i]`
+pub fn index(ast: &Ast, st: &mut State, a: ExprId, i: ExprId) -> Result<ir::ExprId, Diag> {
+    if is_frag_data(ast, a) {
+        let k = expr::value(ast, st, i)?;
+        let at = expr::start(ast, a);
+        if expr::constant_bits(st, k) != Some(0) {
+            return fail(at, "only `gl_FragData[0]` exists, because this shader has one output".to_string());
+        }
+        return expr::frag_color(st, at, "gl_FragData[0]");
+    }
+    let x = expr::value(ast, st, a)?;
+    let k = expr::value(ast, st, i)?;
+    let whole = ty_of(st, x);
+    let (count, ty) = match whole {
+        Type::Array(n) if n < st.ir.types.arrays.len() => (st.ir.types.arrays[n].1, st.ir.types.arrays[n].0),
+        Type::Vector(s, n) => (n, Type::Scalar(s)),
+        Type::Matrix(c, r) => (c, Type::Vector(Scalar::Float, r)),
+        _ => {
+            let msg = format!("{} has no elements, so `[ ]` can't follow it", quoted(st, whole));
+            return fail(expr::start(ast, a), msg);
+        }
+    };
+    let at = expr::start(ast, i);
+    let by = ty_of(st, k);
+    if by != Type::Scalar(Scalar::Int) && by != Type::Scalar(Scalar::Uint) {
+        let hint = if by == Type::Scalar(Scalar::Float) { ". Write `int(..)` around it" } else { "" };
+        return fail(at, format!("an index must be a whole number (`int`), but this is {}{}", quoted(st, by), hint));
+    }
+    if let Some(bits) = expr::constant_bits(st, k) {
+        if bits >= count {
+            let mut shown = format!("{}", bits);
+            if by == Type::Scalar(Scalar::Int) {
+                shown = format!("{}", bits as i32);
+            }
+            let msg = format!("there is no element {} in {}. They go from 0 to {}", shown, quoted(st, whole), count - 1);
+            return fail(at, msg);
+        }
+    }
+    Ok(node(st, ty, Kind::Index(x, k)))
+}
+
+/// The name that a chain of fields and indices starts with.
+fn root(ast: &Ast, id: ExprId) -> (Pos, String) {
+    let mut id = id;
+    let mut at = super::START;
+    while let Some(e) = ast.exprs.get(id) {
+        at = e.at;
+        id = match &e.kind {
+            ExprKind::Field(a, _) | ExprKind::Index(a, _) => *a,
+            ExprKind::Name(name) => return (at, name.clone()),
+            _ => return (at, String::new()),
+        };
+    }
+    (at, String::new())
+}
+
+/// Refuses an expression that can't be written to. `id` is what the shader says and `x` its checked form.
+pub fn writable(ast: &Ast, st: &State, id: ExprId, x: ir::ExprId) -> Result<(), Diag> {
+    let mut x = x;
+    while let Some(e) = st.ir.exprs.get(x) {
+        x = match &e.kind {
+            Kind::Var(v) => {
+                let access = match st.info.get(*v) {
+                    Some(info) => info.access,
+                    None => Access::Free,
+                };
+                return may_write(ast, st, id, access);
+            }
+            Kind::Field(a, _) | Kind::Index(a, _) => *a,
+            Kind::Swizzle(a, picks) => {
+                for i in 0..picks.len() {
+                    for j in 0..i {
+                        if picks[i] == picks[j] {
+                            let at = expr::get(ast, id)?.at;
+                            return fail(at, "a component can't be written twice at once. Name each one only once".to_string());
+                        }
+                    }
+                }
+                *a
+            }
+            _ => break,
+        };
+    }
+    let msg = "this can't be changed, because it is not a variable or a part of one";
+    fail(expr::start(ast, id), msg.to_string())
+}
+
+fn may_write(ast: &Ast, st: &State, id: ExprId, access: Access) -> Result<(), Diag> {
+    let (at, name) = root(ast, id);
+    let name = name.as_str();
+    let msg = match access {
+        Access::Free => return Ok(()),
+        Access::Const => format!("`{}` is `const`, so it can't be changed. Remove `const` from its declaration", name),
+        Access::ConstParam => format!("the parameter `{}` is `const`, so it can't be changed. Remove `const` there", name),
+        Access::Uniform => {
+            format!("`{}` is a `uniform`, which only the host sets. Copy it to a variable of your own and change that", name)
+        }
+        Access::Input => format!("`{}` is an input, so it can't be changed. Copy it to a variable of your own", name),
+        Access::Host => {
+            let ty = match scope::lookup(st, name) {
+                Some(super::What::Var(v)) => st.ir.types.spell(st.ir.vars[v].ty),
+                _ => "float".to_string(),
+            };
+            format!("`{}` is set by the host and can't be changed. Copy it first: `{} my_{} = {};`", name, ty, name, name)
+        }
+        Access::Sampler => format!("`{}` is a sampler, so it can't be changed", name),
+    };
+    fail(at, msg)
+}

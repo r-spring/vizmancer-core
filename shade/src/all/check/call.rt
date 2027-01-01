@@ -1,0 +1,431 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Calls and the choice between overloads (S6.1).
+
+use super::super::ast::{fail, Ast, ExprId, Pass, Pos};
+use super::super::builtin;
+use super::super::builtin::Sig;
+use super::super::fold;
+use super::super::ir;
+use super::super::ir::{Kind, Op2, Scalar, Type, VarId};
+use super::super::Diag;
+use super::{expr, habits, make, node, place, quoted, read, scope, temporary, ty_of, types, State, What};
+
+/// How a call's arguments fit the overloads of a name.
+enum Choice {
+    /// Index in `State::funcs`.
+    Exact(usize),
+    Converted(usize),
+    /// Neither of these two is better.
+    Unclear(usize, usize),
+    None,
+}
+
+pub fn call(ast: &Ast, st: &mut State, at: Pos, name: &str, args: &Vec<ExprId>) -> Result<ir::ExprId, Diag> {
+    let group = match scope::lookup(st, name) {
+        Some(What::Struct(i)) => return make::structure(ast, st, at, i, args),
+        Some(What::Var(_)) => return fail(at, hidden(name)),
+        Some(What::Funcs(g)) => Some(g),
+        None => {
+            if !builtin::is_builtin(name) {
+                return fail(at, habits::unknown_function(ast, st, name));
+            }
+            None
+        }
+    };
+    let mut values = Vec::new();
+    for a in args {
+        let v = expr::expr(ast, st, *a)?;
+        if ty_of(st, v) == Type::Void {
+            return fail(expr::start(ast, *a), "this function returns nothing (`void`), so it can't be passed on".to_string());
+        }
+        values.push(v);
+    }
+    let mut got = Vec::new();
+    for v in &values {
+        got.push(ty_of(st, *v));
+    }
+    let g = match group {
+        Some(g) => g,
+        None => return library(ast, st, at, name, args, &values, &got),
+    };
+    // A shader may add overloads to a library function, and replace some.
+    let choice = choose(st, g, &got);
+    if let Choice::Exact(f) = choice {
+        return user(ast, st, at, f, args, &values);
+    }
+    let sig = match builtin::resolve(name, &got) {
+        Ok(sig) => Some(sig),
+        Err(_) => None,
+    };
+    if let Some(sig) = &sig {
+        if is_exact(sig, &got) {
+            return library(ast, st, at, name, args, &values, &got);
+        }
+    }
+    match choice {
+        Choice::Exact(f) | Choice::Converted(f) => user(ast, st, at, f, args, &values),
+        Choice::Unclear(a, b) => {
+            let msg = format!(
+                "this call could mean `{}` or `{}`. Convert the arguments, for example with `float(..)`",
+                signature(st, a),
+                signature(st, b)
+            );
+            fail(at, msg)
+        }
+        Choice::None => {
+            if sig.is_some() {
+                return library(ast, st, at, name, args, &values, &got);
+            }
+            no_match(st, at, name, g, &got)
+        }
+    }
+}
+
+fn hidden(name: &str) -> String {
+    if builtin::is_builtin(name) {
+        return format!("`{}` is a variable here, which hides the function `{}`. Give the variable another name", name, name);
+    }
+    format!("`{}` is a variable, not a function", name)
+}
+
+/// "float f(vec2, inout int)"
+fn signature(st: &State, f: usize) -> String {
+    let mut text = String::new();
+    if let Some(info) = st.funcs.get(f) {
+        text = format!("{} {}(", st.ir.types.spell(info.ret), info.name);
+        for i in 0..info.params.len() {
+            if i > 0 {
+                text.push_str(", ");
+            }
+            text.push_str(match info.params[i].1 {
+                Pass::In => "",
+                Pass::Out => "out ",
+                Pass::InOut => "inout ",
+            });
+            text.push_str(st.ir.types.spell(info.params[i].0).as_str());
+        }
+        text.push_str(")");
+    }
+    text
+}
+
+fn passes(from: Type, param: (Type, Pass)) -> bool {
+    match param.1 {
+        Pass::In => types::widens(from, param.0),
+        Pass::Out => types::widens(param.0, from),
+        Pass::InOut => from == param.0,
+    }
+}
+
+fn fits(params: &Vec<(Type, Pass)>, got: &Vec<Type>) -> bool {
+    if params.len() != got.len() {
+        return false;
+    }
+    for i in 0..got.len() {
+        if !passes(got[i], params[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Is `a` a better match than `b`? Among the types here, only an exact match beats a conversion.
+fn better(a: &Vec<(Type, Pass)>, b: &Vec<(Type, Pass)>, got: &Vec<Type>) -> bool {
+    let mut some = false;
+    for i in 0..got.len() {
+        let in_a = a[i].0 == got[i];
+        let in_b = b[i].0 == got[i];
+        if in_b && !in_a {
+            return false;
+        }
+        some = some || (in_a && !in_b);
+    }
+    some
+}
+
+fn choose(st: &State, group: usize, got: &Vec<Type>) -> Choice {
+    let all = match st.groups.get(group) {
+        Some(all) => all,
+        None => return Choice::None,
+    };
+    let mut best: Option<usize> = None;
+    let mut fitting = Vec::new();
+    for f in all {
+        let params = &st.funcs[*f].params;
+        if !fits(params, got) {
+            continue;
+        }
+        fitting.push(*f);
+        best = match best {
+            None => Some(*f),
+            Some(b) => {
+                if better(params, &st.funcs[b].params, got) {
+                    Some(*f)
+                } else {
+                    Some(b)
+                }
+            }
+        };
+    }
+    let best = match best {
+        Some(b) => b,
+        None => return Choice::None,
+    };
+    let params = &st.funcs[best].params;
+    let mut exact = true;
+    for i in 0..got.len() {
+        exact = exact && params[i].0 == got[i];
+    }
+    if exact {
+        return Choice::Exact(best);
+    }
+    for f in &fitting {
+        if *f != best && !better(params, &st.funcs[*f].params, got) {
+            return Choice::Unclear(best, *f);
+        }
+    }
+    Choice::Converted(best)
+}
+
+/// Explains why no overload of the shader's own fits.
+fn no_match(st: &State, at: Pos, name: &str, group: usize, got: &Vec<Type>) -> Result<ir::ExprId, Diag> {
+    let all = &st.groups[group];
+    if all.len() == 1 && !builtin::is_builtin(name) {
+        let params = &st.funcs[all[0]].params;
+        if params.len() != got.len() {
+            let msg = format!("`{}` takes {}, but gets {}", signature(st, all[0]), make::counted(params.len(), "argument"), got.len());
+            return fail(at, msg);
+        }
+        for i in 0..got.len() {
+            if passes(got[i], params[i]) {
+                continue;
+            }
+            let way = match params[i].1 {
+                Pass::In => "",
+                _ => " (a variable, because the function writes to it)",
+            };
+            let hint = if params[i].1 == Pass::In { types::advice(st, got[i], params[i].0) } else { String::new() };
+            let msg = format!(
+                "argument {} of `{}` must be {}{}, but this is {}{}",
+                i + 1,
+                name,
+                quoted(st, params[i].0),
+                way,
+                quoted(st, got[i]),
+                hint
+            );
+            return fail(at, msg);
+        }
+    }
+    let mut text = format!("no `{}` takes (", name);
+    for i in 0..got.len() {
+        if i > 0 {
+            text.push_str(", ");
+        }
+        text.push_str(st.ir.types.spell(got[i]).as_str());
+    }
+    text.push_str("). There is ");
+    for i in 0..all.len() {
+        if i == 4 {
+            text.push_str(" and more");
+            break;
+        }
+        if i > 0 {
+            text.push_str(", ");
+        }
+        text.push_str(format!("`{}`", signature(st, all[i])).as_str());
+    }
+    fail(at, text)
+}
+
+fn note_call(st: &mut State, f: usize, at: Pos) {
+    let caller = st.current;
+    if st.funcs[f].caller != caller {
+        st.funcs[f].caller = caller;
+        st.funcs[caller].calls.push((f, at));
+    }
+}
+
+/// Calls one of the shader's functions, whose parameters the arguments fit. `ir::Kind::Call` holds the index in
+/// `State::funcs` until all functions are known.
+fn user(
+    ast: &Ast,
+    st: &mut State,
+    at: Pos,
+    f: usize,
+    args: &Vec<ExprId>,
+    values: &Vec<ir::ExprId>,
+) -> Result<ir::ExprId, Diag> {
+    if st.funcs[f].name.as_str() == "main" {
+        return fail(at, "`main` can't be called. The host runs it for each pixel".to_string());
+    }
+    note_call(st, f, at);
+    let ret = st.funcs[f].ret;
+    let mut parts = Vec::new();
+    // Results that need a conversion: the place, and the variable that gets them first.
+    let mut later: Vec<(ir::ExprId, VarId)> = Vec::new();
+    for i in 0..values.len() {
+        let (ty, pass) = st.funcs[f].params[i];
+        let v = values[i];
+        if pass == Pass::In {
+            match types::convert(st, v, ty) {
+                Some(v) => parts.push(v),
+                None => return fail(at, "broken call".to_string()),
+            }
+            continue;
+        }
+        place::writable(ast, st, args[i], v)?;
+        if ty_of(st, v) == ty {
+            parts.push(v);
+        } else {
+            let whole = temporary(st, ty);
+            parts.push(read(st, whole));
+            later.push((v, whole));
+        }
+    }
+    let done = node(st, ret, Kind::Call(f, parts));
+    if later.is_empty() {
+        return Ok(done);
+    }
+    Ok(store_converted(st, done, ret, &later))
+}
+
+/// Runs `done`, stores each variable of `later` in its place, and gives the result of `done`. The places are nested
+/// around the call, so that their indices run first.
+fn store_converted(st: &mut State, done: ir::ExprId, ret: Type, later: &Vec<(ir::ExprId, VarId)>) -> ir::ExprId {
+    let mut inner = done;
+    let mut result = None;
+    if ret != Type::Void {
+        let keep = temporary(st, ret);
+        let to = read(st, keep);
+        inner = node(st, ret, Kind::Assign(to, done));
+        result = Some(keep);
+    }
+    for (to, from) in later {
+        let ty = ty_of(st, *to);
+        let old = temporary(st, ty);
+        let v = read(st, *from);
+        let new = match types::convert(st, v, ty) {
+            Some(v) => v,
+            None => v,
+        };
+        let new = node(st, ty, Kind::Comma(inner, new));
+        inner = node(st, ty, Kind::Modify(*to, old, new, false));
+    }
+    match result {
+        Some(keep) => {
+            let v = read(st, keep);
+            node(st, ret, Kind::Comma(inner, v))
+        }
+        None => {
+            let nothing = node(st, Type::Scalar(Scalar::Int), Kind::Const(0));
+            // Its type says that it can't be used.
+            node(st, Type::Void, Kind::Comma(inner, nothing))
+        }
+    }
+}
+
+// Library functions
+
+fn is_exact(sig: &Sig, got: &Vec<Type>) -> bool {
+    for i in 0..got.len() {
+        if i >= sig.params.len() {
+            return false;
+        }
+        let same = match (got[i], sig.params[i]) {
+            (Type::Scalar(a), Type::Vector(b, _)) => a == b,
+            (a, b) => a == b,
+        };
+        if !same {
+            return false;
+        }
+    }
+    true
+}
+
+fn library(
+    ast: &Ast,
+    st: &mut State,
+    at: Pos,
+    name: &str,
+    args: &Vec<ExprId>,
+    values: &Vec<ir::ExprId>,
+    got: &Vec<Type>,
+) -> Result<ir::ExprId, Diag> {
+    for i in 0..got.len() {
+        match got[i] {
+            Type::Array(_) | Type::Struct(_) => {
+                return fail(at, format!("`{}` can't take {}. Pass an element or a field of it", name, quoted(st, got[i])));
+            }
+            _ => {}
+        }
+    }
+    let sig = match builtin::resolve(name, got) {
+        Ok(sig) => sig,
+        Err(msg) => return fail(at, msg),
+    };
+    let mut ready = Vec::new();
+    for i in 0..values.len() {
+        if i >= sig.params.len() || i >= sig.outs.len() {
+            return fail(at, "broken call".to_string());
+        }
+        if sig.outs[i] {
+            place::writable(ast, st, args[i], values[i])?;
+            ready.push(values[i]);
+        } else {
+            ready.push(prepare(st, values[i], sig.params[i]));
+        }
+    }
+    if name == "textureProj" || name == "texture2DProj" {
+        if ready.len() > 1 {
+            ready[1] = projected(st, ready[1]);
+        }
+    }
+    let mut parts = Vec::new();
+    let mut used: Vec<bool> = vec![false; ready.len()];
+    for k in &sig.args {
+        if *k >= ready.len() {
+            return fail(at, "broken call".to_string());
+        }
+        used[*k] = true;
+        parts.push(ready[*k]);
+    }
+    let mut out = node(st, sig.ret, Kind::Builtin(sig.op, parts));
+    let mut i = ready.len();
+    while i > 0 {
+        i -= 1;
+        if !used[i] {
+            out = expr::after(st, ready[i], out);
+        }
+    }
+    Ok(out)
+}
+
+/// Converts an argument and spreads a scalar that goes with vectors.
+fn prepare(st: &mut State, v: ir::ExprId, to: Type) -> ir::ExprId {
+    let from = ty_of(st, v);
+    let v = match fold::scalar(to) {
+        Some(s) => types::cast(st, v, s),
+        None => v,
+    };
+    match (from, to) {
+        (Type::Scalar(_), Type::Vector(_, _)) => node(st, to, Kind::Splat(v)),
+        _ => v,
+    }
+}
+
+/// `p.xy / p.z`, or `p.xy / p.w` (S8.9.2).
+fn projected(st: &mut State, p: ir::ExprId) -> ir::ExprId {
+    let ty = ty_of(st, p);
+    let last = types::components(st, ty).saturating_sub(1);
+    let vec2 = Type::Vector(Scalar::Float, 2);
+    let keep = temporary(st, ty);
+    let to = read(st, keep);
+    let stored = node(st, ty, Kind::Assign(to, p));
+    let a = read(st, keep);
+    let xy = node(st, vec2, Kind::Swizzle(a, vec![0, 1]));
+    let b = read(st, keep);
+    let w = node(st, vec2, Kind::Swizzle(b, vec![last, last]));
+    let ratio = node(st, vec2, Kind::Bin(Op2::Div, xy, w));
+    node(st, vec2, Kind::Comma(stored, ratio))
+}

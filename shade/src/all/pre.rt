@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Source text to tokens: comments, line continuation, the preprocessor of GLSL S3.3 and literals.
+//! A token made by a macro carries the place where the macro is used.
+
+mod cond;
+mod expand;
+mod lex;
+
+use super::ast::{fail, Pos};
+use super::Diag;
+
+/// Largest source accepted, in bytes.
+const MAX_SRC: usize = 1 << 20;
+
+/// An operator or bracket.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Punct {
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Dot,
+    Comma,
+    Colon,
+    Semi,
+    Question,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Inc,
+    Dec,
+    Shl,
+    Shr,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    EqEq,
+    Ne,
+    Amp,
+    Caret,
+    Pipe,
+    AndAnd,
+    XorXor,
+    OrOr,
+    Bang,
+    Tilde,
+    Eq,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
+    ShlEq,
+    ShrEq,
+    AndEq,
+    XorEq,
+    OrEq,
+}
+
+/// How an operator is written.
+pub(super) fn punct_text(p: Punct) -> &'static str {
+    match p {
+        Punct::LParen => "(",
+        Punct::RParen => ")",
+        Punct::LBracket => "[",
+        Punct::RBracket => "]",
+        Punct::LBrace => "{",
+        Punct::RBrace => "}",
+        Punct::Dot => ".",
+        Punct::Comma => ",",
+        Punct::Colon => ":",
+        Punct::Semi => ";",
+        Punct::Question => "?",
+        Punct::Plus => "+",
+        Punct::Minus => "-",
+        Punct::Star => "*",
+        Punct::Slash => "/",
+        Punct::Percent => "%",
+        Punct::Inc => "++",
+        Punct::Dec => "--",
+        Punct::Shl => "<<",
+        Punct::Shr => ">>",
+        Punct::Lt => "<",
+        Punct::Gt => ">",
+        _ => punct_text_rest(p),
+    }
+}
+
+fn punct_text_rest(p: Punct) -> &'static str {
+    match p {
+        Punct::Le => "<=",
+        Punct::Ge => ">=",
+        Punct::EqEq => "==",
+        Punct::Ne => "!=",
+        Punct::Amp => "&",
+        Punct::Caret => "^",
+        Punct::Pipe => "|",
+        Punct::AndAnd => "&&",
+        Punct::XorXor => "^^",
+        Punct::OrOr => "||",
+        Punct::Bang => "!",
+        Punct::Tilde => "~",
+        Punct::Eq => "=",
+        Punct::PlusEq => "+=",
+        Punct::MinusEq => "-=",
+        Punct::StarEq => "*=",
+        Punct::SlashEq => "/=",
+        Punct::PercentEq => "%=",
+        Punct::ShlEq => "<<=",
+        Punct::ShrEq => ">>=",
+        Punct::AndEq => "&=",
+        Punct::XorEq => "^=",
+        Punct::OrEq => "|=",
+        _ => "?",
+    }
+}
+
+/// Keywords are `Ident`s.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Tok {
+    Ident(String),
+    Int(i32),
+    Uint(u32),
+    Float(f32),
+    Op(Punct),
+    Eof,
+}
+
+/// A token and the place of its first byte. `range` is set on a `;` that a comment such as `// 0..4` follows.
+#[derive(Clone, Debug)]
+pub struct Token {
+    pub at: Pos,
+    pub tok: Tok,
+    pub range: Option<(f32, f32)>,
+}
+
+/// A preprocessor token. Names and number texts are interned.
+#[derive(Clone, Copy, Debug)]
+struct PTok {
+    kind: Kind,
+    at: Pos,
+    /// Is there white space or a comment before it.
+    space: bool,
+    /// Is it the first token of its line.
+    bol: bool,
+    /// Is it the name of a macro that must not be expanded any more.
+    painted: bool,
+    range: Option<(f32, f32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Ident(u32),
+    Num(u32),
+    Punct(Punct),
+    Hash,
+    Paste,
+    /// A character that starts no token.
+    Other(u32),
+    /// In a macro's body: its argument of this number.
+    Param(usize),
+    /// What an empty argument next to `##` stands for.
+    Empty,
+}
+
+/// One open `#if`.
+struct Group {
+    at: Pos,
+    /// Are the lines of the current branch kept.
+    active: bool,
+    /// Has a branch been kept, or is the whole group skipped.
+    done: bool,
+    seen_else: bool,
+}
+
+struct Pre {
+    pp: expand::Expander,
+    groups: Vec<Group>,
+    /// Kept tokens that are not yet expanded.
+    pending: Vec<PTok>,
+    out: Vec<PTok>,
+}
+
+impl Pre {
+    fn active(&self) -> bool {
+        let n = self.groups.len();
+        n == 0 || self.groups[n - 1].active
+    }
+
+    fn flush(&mut self) -> Result<(), Diag> {
+        let mut segment = Vec::new();
+        for t in &self.pending {
+            segment.push(*t);
+        }
+        self.pending.clear();
+        self.pp.expand(segment, 0, false, &mut self.out)
+    }
+
+    /// `line` is the tokens of one directive, starting with its `#`.
+    fn directive(&mut self, line: &[PTok]) -> Result<(), Diag> {
+        if line.len() < 2 {
+            return Ok(());
+        }
+        let at = line[0].at;
+        let name = match line[1].kind {
+            Kind::Ident(id) => self.pp.names.text(id),
+            _ => String::new(),
+        };
+        let rest = &line[2..line.len()];
+        match name.as_str() {
+            "if" => self.open(at, rest, false, false),
+            "ifdef" => self.open(at, rest, true, false),
+            "ifndef" => self.open(at, rest, true, true),
+            "elif" | "else" | "endif" => self.branch(at, name.as_str(), rest),
+            _ => {
+                if self.active() {
+                    self.other(at, name.as_str(), rest)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// `#if`, `#ifdef` and `#ifndef`.
+    fn open(&mut self, at: Pos, rest: &[PTok], named: bool, negate: bool) -> Result<(), Diag> {
+        let outer = self.active();
+        let mut yes = false;
+        if outer {
+            if named {
+                yes = self.pp.is_defined(at, rest)? != negate;
+            } else {
+                yes = cond::value(&mut self.pp, at, rest)? != 0;
+            }
+        }
+        self.groups.push(Group { at, active: outer && yes, done: !outer || yes, seen_else: false });
+        Ok(())
+    }
+
+    /// `#elif`, `#else` and `#endif`.
+    fn branch(&mut self, at: Pos, name: &str, rest: &[PTok]) -> Result<(), Diag> {
+        let n = self.groups.len();
+        if n == 0 {
+            return fail(at, format!("`#{}` without an `#if` before it", name));
+        }
+        if name == "endif" {
+            self.groups.pop();
+            return Ok(());
+        }
+        if self.groups[n - 1].seen_else {
+            return fail(at, format!("`#{}` after `#else`; end the group with `#endif` first", name));
+        }
+        if name == "else" {
+            self.groups[n - 1].seen_else = true;
+        }
+        if self.groups[n - 1].done {
+            self.groups[n - 1].active = false;
+            return Ok(());
+        }
+        let yes = name == "else" || cond::value(&mut self.pp, at, rest)? != 0;
+        self.groups[n - 1].active = yes;
+        self.groups[n - 1].done = yes;
+        Ok(())
+    }
+
+    /// A directive that is no condition, in a kept part of the source.
+    fn other(&mut self, at: Pos, name: &str, rest: &[PTok]) -> Result<(), Diag> {
+        match name {
+            "define" => {
+                self.flush()?;
+                self.pp.define(at, rest)
+            }
+            "undef" => {
+                self.flush()?;
+                self.pp.undef(at, rest)
+            }
+            "version" | "extension" | "pragma" | "line" => Ok(()),
+            "error" => fail(at, format!("`#error`: {}", self.pp.spell_line(rest))),
+            "include" => fail(at, String::from("`#include` is not supported; paste the file's text here instead")),
+            "" => fail(at, String::from("expected a directive name such as `define` after `#`")),
+            _ => fail(at, format!("unknown directive `#{}`", name)),
+        }
+    }
+
+    fn run(&mut self, toks: &Vec<PTok>) -> Result<(), Diag> {
+        let n = toks.len();
+        let mut i = 0;
+        while i < n {
+            if toks[i].kind == Kind::Hash && toks[i].bol {
+                let mut j = i + 1;
+                while j < n && !toks[j].bol {
+                    j += 1;
+                }
+                self.directive(&toks[i..j])?;
+                i = j;
+            } else {
+                if self.active() {
+                    self.pending.push(toks[i]);
+                }
+                i += 1;
+            }
+        }
+        let open = self.groups.len();
+        if open > 0 {
+            return fail(self.groups[open - 1].at, String::from("this `#if` has no `#endif`"));
+        }
+        self.flush()
+    }
+}
+
+/// Splits a source into the tokens left after preprocessing; the last one is `Eof`.
+pub fn tokens(src: &str) -> Result<Vec<Token>, Diag> {
+    if src.len() > MAX_SRC {
+        return fail(Pos { line: 1, col: 1 }, String::from("source too large, expected at most 1 MiB"));
+    }
+    let mut pre = Pre { pp: expand::Expander::new(), groups: Vec::new(), pending: Vec::new(), out: Vec::new() };
+    let (raw, end) = lex::scan(src, &mut pre.pp.names)?;
+    pre.run(&raw)?;
+    let mut result = Vec::new();
+    // A long name that a macro repeats costs its length each time.
+    let mut text = 0;
+    for t in &pre.out {
+        let tok = match t.kind {
+            Kind::Ident(id) => {
+                let name = pre.pp.names.text(id);
+                text += name.len();
+                if text > 4 * MAX_SRC {
+                    return fail(t.at, String::from("macro expansion is too large"));
+                }
+                Tok::Ident(name)
+            }
+            Kind::Num(id) => lex::number(pre.pp.names.text(id).as_str(), t.at)?,
+            Kind::Punct(p) => Tok::Op(p),
+            Kind::Other(c) => return fail(t.at, lex::stray(c)),
+            _ => return fail(t.at, String::from("`#` can only start a directive, as the first thing on a line")),
+        };
+        result.push(Token { at: t.at, tok, range: t.range });
+    }
+    result.push(Token { at: end, tok: Tok::Eof, range: Option::None });
+    Ok(result)
+}

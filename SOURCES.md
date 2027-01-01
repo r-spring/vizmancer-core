@@ -61,12 +61,14 @@ font|loca, simple+composite glyf|Microsoft OpenType spec|https://learn.microsoft
 font|GPOS pair adjustment|Microsoft OpenType spec|https://learn.microsoft.com/en-us/typography/opentype/spec/gpos , /chapter2
 font|kern table|Microsoft OpenType spec; Apple TrueType RM|https://learn.microsoft.com/en-us/typography/opentype/spec/kern ; https://developer.apple.com/fonts/TrueType-Reference-Manual/RM06/Chap6kern.html
 font|coverage rasteriser (signed area accumulation), quad flattening bound|own derivation|geometry
-shade|language syntax, types, scoping, limits|own design for this project|shade/LANG.md
+shade|language syntax, types, preprocessor, functions|Khronos GLSL 4.60.8|https://registry.khronos.org/OpenGL/specs/gl/GLSLangSpec.4.60.html
+shade|parameter ranges, host values, limits, deviations|own design for this project|shade/LANG.md
+shade|name suggestions|edit distance, Levenshtein 1966|public math
 shade|SPIR-V words, layout, structured control flow|Khronos SPIR-V unified1|spirv.core.grammar.json + spirv.h (Ubuntu spirv-headers); spec sec 2.4, 2.11
 shade|elementary functions|Khronos GLSL.std.450|extinst.glsl.std.450.grammar.json + GLSL.std.450.h
 shade|uniform layout std140; undefined SRem/SMod signs|Khronos Vulkan 1.3|chapters "Shader Interfaces", "Vulkan Environment for SPIR-V"
-shade|luma weights 0.2126 0.7152 0.0722|ITU-R BT.709|sec 3 luminance
 shade|test generator xorshift 13,17,5|Marsaglia 2003, "Xorshift RNGs", J. Stat. Software 8(14)|sec 3
+shade|test shaders luma weights|ITU-R BT.601 + BT.709|0.299 0.587 0.114; 0.2126 0.7152 0.0722
 midi|messages, running status|MIDI 1.0 Detailed Specification (MIDI Manufacturers Association)|channel/system messages
 midi|file read/write, tempo map|Standard MIDI Files 1.0 (RP-001)|chunks, track events, meta events
 midi|sequencer ioctls, event records, limits|Linux UAPI headers|sound/asequencer.h
@@ -81,3 +83,4 @@ build|call table, logic hashes|rattle 3237c1496|rattle/bootstrap/steps.sh, bazel
 build|cache deletion|rattle 3237c1496|rattle/docs/THREAT_MODEL.md "Stale AnTT caches"
 specs|values, network, cooking, task plan|user-supplied spec pack core-1 (2026-12-27)|docs/specs/, hashes docs/specs/packs.jsonl
 graph|text, names, hash/rand|docs/specs/core/values.md (R2 R3 R11-R15 R17), network.md R3; Rattle std fmt/parse|docs/specs/core/
+build|in-crate tests: --tests build, harness, runner|rattle 3237c1496|rattle/tests/runner/README.md, rattle/bazel/{rules.bzl,harness/plain.rt,run_tests.sh}
