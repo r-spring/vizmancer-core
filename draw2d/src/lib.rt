@@ -14,10 +14,9 @@ pub mod scene;
 pub mod encode;
 pub mod soft;
 pub mod text;
-// proved + run in a scratch copy; off until gfx, font and the GLSL shade are on the default branch.
-// then CRATE.txt: deps=gfx,shade,font clibs=vulkan axioms=gfx::vk::* ; test = project file draw2d/gpu_test.rt
+// off until crate shade compiles GLSL; then: CRATE.txt deps+=gfx,shade clibs=vulkan axioms=gfx::vk::* ; test = project file draw2d/gpu_test.rt
 // pub mod gpu;
-// mod font_glyphs;
+mod font_glyphs;
 
 pub use affine::Affine;
 pub use path::{Path, Poly, Seg};

@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+//! text through a real TrueType font, drawn on the CPU
+
+use draw2d::*;
+
+const FONTS: [&str; 3] = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+];
+
+fn run(bytes: &[u8]) -> Result<bool, Fail> {
+    let f = match font::Font::parse(bytes) {
+        Ok(f) => f,
+        Err(e) => return fail(FONT, e.msg.as_str()),
+    };
+    let p = text_path(&f, "Wave AV\ngr\u{e9}en", &TextStyle::new(32.0))?;
+    let mut s = Scene::new(200, 100)?;
+    s.fill(&p, &Affine::translate(8.0, 90.0), Rule::NonZero, &Paint::solid([1.0, 1.0, 1.0, 1.0]))?;
+    let img = soft::render(&encode(&s)?, None, &[])?;
+    let (mut ink, mut upper, mut lower) = (0.0f32, 0.0f32, 0.0f32);
+    for y in 0..100 {
+        for x in 0..200 {
+            let a = img.px[y * 200 + x][3];
+            ink += a;
+            if y >= 60 {
+                upper += a;
+            } else {
+                lower += a;
+            }
+        }
+    }
+    println!("ink {} upper {} lower {}", ink, upper, lower);
+    // two lines of text: ink on both, far from empty and from full
+    Ok(!p.segs.is_empty() && ink > 500.0 && ink < 8000.0 && upper > 200.0 && lower > 200.0)
+}
+
+fn main() -> u8 {
+    for name in FONTS {
+        if let Ok(b) = std::fs::read(name) {
+            return match run(&b) {
+                Ok(true) => 0,
+                Ok(false) => 1,
+                Err(e) => {
+                    println!("error {}: {}", e.code, e.msg);
+                    1
+                }
+            };
+        }
+    }
+    println!("SKIP no known font installed");
+    0
+}
