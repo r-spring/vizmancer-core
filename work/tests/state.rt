@@ -1,0 +1,218 @@
+// op.md piece jobs: an operator gives a job to a thread and takes the result back into its State; on the rig with both
+// test forms of Jobs, on the graph with real threads; an operator that goes ends its job.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use base::{Chan, Rate};
+use graph::*;
+use std::any::Any;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread::sleep;
+use std::time::Duration;
+use work::{Halt, Job, Jobs};
+
+// ---- an operator with background work: THE PATTERN. A new job when the input has changed; until it is done the
+// outputs stay.
+const CHOP_NEED: &[InDef] = &[InDef { family: Family::Chop, need: true, label: "source" }];
+const CHOP_OUT: &[Family] = &[Family::Chop];
+static EXSLOW: OpDef = OpDef {
+    name: "exslowCHOP", family: Family::Chop, ins: CHOP_NEED, outs: CHOP_OUT, cook: slow, ..OpDef::NONE
+};
+
+// the input the job works on, and the job while it runs
+struct Slow { source: Data, job: Option<Job> }
+
+fn sum(d: &Data) -> f64 {
+    let mut s = 0.0;
+    if let Data::Chop(b) = d {
+        for c in b.chans().iter() { for x in c.samples().iter() { s += *x; } }
+    }
+    s
+}
+
+fn slow(cx: &mut Cx) -> Result<(), Stop> {
+    let d = match cx.input(0)? { Some(d) => d, None => return Ok(()) };
+    let mut job: Option<Job> = None;
+    let mut known = false;
+    if let Some(s) = cx.state::<Slow>() {
+        if s.source.same(&d) { known = true; job = s.job.clone(); }
+    }
+    if known {
+        // nothing runs: the outputs are those of this input
+        let j = match &job { Some(j) => j, None => { cx.keep(); return Ok(()); } };
+        if let Some(x) = j.result::<f64>() {
+            let c = match Chan::new("sum", vec![x]) { Ok(c) => c, Err(f) => return Err(Stop::Fail(f.msg.clone())) };
+            let out = match Data::chop(Rate::near(60.0), 0, false, vec![c]) { Ok(d) => d, Err(f) => return Err(Stop::Fail(f.msg.clone())) };
+            cx.set_state(Slow { source: d, job: None });
+            cx.out(0, out);
+            return Ok(());
+        }
+        cx.again();
+        cx.keep();
+        return Ok(());
+    }
+    cx.again();
+    // Data shares by Arc: the job takes the input without a copy
+    let source = d.clone();
+    let new = match cx.service::<Jobs>() {
+        Some(jobs) => jobs.start(move |_h: &Halt| sum(&source)),
+        None => return Err(Stop::Fail(String::from("no Jobs"))),
+    };
+    cx.set_state(Slow { source: d, job: Some(new) });
+    cx.keep();
+    Ok(())
+}
+
+// ---- an operator whose job never ends by itself
+static BEGUN: AtomicU32 = AtomicU32::new(0);
+static ENDED: AtomicU32 = AtomicU32::new(0);
+static EXFOREVER: OpDef = OpDef { name: "exforeverCHOP", family: Family::Chop, outs: CHOP_OUT, cook: forever, ..OpDef::NONE };
+struct Forever(Job);
+
+fn forever(cx: &mut Cx) -> Result<(), Stop> {
+    if let Some(f) = cx.state::<Forever>() {
+        let j = f.0.clone();
+        cx.set_state(Forever(j));
+        cx.keep();
+        return Ok(());
+    }
+    let j = match cx.service::<Jobs>() {
+        Some(jobs) => jobs.start(|h: &Halt| {
+            BEGUN.fetch_add(1, Ordering::AcqRel);
+            while !h.asked() { sleep(Duration::from_millis(1)); }
+            ENDED.fetch_add(1, Ordering::AcqRel);
+        }),
+        None => return Err(Stop::Fail(String::from("no Jobs"))),
+    };
+    cx.set_state(Forever(j));
+    Ok(())
+}
+
+// ---- on the rig
+fn one(x: f64) -> Data {
+    match test_sample(x) { Ok(d) => d, Err(_) => Data::dat(Dat::text(String::from("no sample"))) }
+}
+
+fn first(d: &Option<Data>) -> Option<f64> { match d { Some(d) => test_last(d), None => None } }
+
+fn show_state(a: &dyn Any) -> String {
+    match a.downcast_ref::<Slow>() { Some(s) => String::from(if s.job.is_some() { "runs" } else { "done" }), None => String::new() }
+}
+
+fn show_jobs(a: &dyn Any) -> String {
+    match a.downcast_ref::<Jobs>() { Some(j) => format!("{} wait", j.waiting()), None => String::new() }
+}
+
+fn cooked(r: &mut Rig, what: &str, want: Option<f64>) {
+    let ok = r.cook() == Ok(()) && first(&r.out(0)) == want;
+    r.check(ok, what);
+}
+
+fn next(r: &mut Rig, jobs: &Jobs) {
+    r.tick();
+    jobs.next_frame();
+}
+
+fn case(r: &mut Rig, jobs: Jobs, frames: u32) {
+    r.show_state = Some(show_state);
+    r.set_service(jobs.clone(), show_jobs);
+    r.wire(0, one(3.0));
+    cooked(r, "nothing yet", None);
+    cooked(r, "second cook of the frame", None);
+    let mut i: u32 = 1;
+    while i < frames { next(r, &jobs); cooked(r, "waits", None); i += 1; }
+    next(r, &jobs);
+    cooked(r, "result", Some(3.0));
+    next(r, &jobs);
+    cooked(r, "stays", Some(3.0));
+    r.wire(0, one(5.0));
+    next(r, &jobs);
+    cooked(r, "old while the new one runs", Some(3.0));
+    i = 1;
+    while i < frames { next(r, &jobs); cooked(r, "still old", Some(3.0)); i += 1; }
+    next(r, &jobs);
+    cooked(r, "new", Some(5.0));
+}
+
+fn case_at_once(r: &mut Rig) { case(r, Jobs::for_tests(), 1); }
+fn case_after(r: &mut Rig) { case(r, Jobs::for_tests_after(3), 3); }
+fn case_none(r: &mut Rig) {
+    r.wire(0, one(3.0));
+    let end = r.cook();
+    r.check(end == Err(String::from("no Jobs")), "no service");
+}
+
+fn on_rig() -> bool {
+    let cases: [(&'static str, fn(&mut Rig)); 3] = [("at once", case_at_once), ("after", case_after), ("none", case_none)];
+    let mut ok = true;
+    for (name, c) in cases.iter() {
+        if let Err(t) = twice(&EXSLOW, *c) { println!("rig {}: {}", name, t); ok = false; }
+    }
+    ok
+}
+
+// ---- on the graph, with threads
+struct Turn(Jobs);
+impl Steps for Turn {
+    fn step(&mut self, n: u8, _w: &mut World, _c: &mut Cooks) { if n == 1 { self.0.next_frame(); } }
+    fn asked(&mut self, _op: Op, _w: &mut World, _c: &mut Cooks) {}
+}
+
+fn bad(what: &str) -> bool { println!("graph: {}", what); false }
+
+fn reaches(n: &AtomicU32, want: u32) -> bool {
+    let mut i: u32 = 0;
+    while i < 10000 {
+        if n.load(Ordering::Acquire) == want { return true; }
+        sleep(Duration::from_millis(1));
+        i += 1;
+    }
+    false
+}
+
+fn on_graph() -> bool {
+    let mut types = Types::new();
+    for d in test_types().iter() { if types.add(*d).is_err() { return bad("types"); } }
+    if types.add(&EXSLOW).is_err() || types.add(&EXFOREVER).is_err() { return bad("own types"); }
+    let mut f = Frames::new(Rate::near(60.0));
+    let mut w = World::new(types);
+    let mut c = Cooks::new(f.clock());
+    let jobs = match Jobs::new(2) { Ok(j) => j, Err(_) => return bad("threads") };
+    c.set_service(jobs.clone());
+    let mut turn = Turn(jobs);
+    let root = w.root();
+    let src = match w.create(root, "testconstCHOP", Some("src")) { Ok(o) => o, Err(_) => return bad("src") };
+    let op = match w.create(root, "exslowCHOP", Some("slow")) { Ok(o) => o, Err(_) => return bad("slow") };
+    let run = match w.create(root, "exforeverCHOP", Some("run")) { Ok(o) => o, Err(_) => return bad("run") };
+    if connect(&mut w, src, 0, op, Some(0)).is_err() { return bad("wire"); }
+    if w.set_par(src, "value", Val::F(4.0)).is_err() { return bad("value"); }
+    c.par_set(&w, src, "value");
+    f.watch(op, true);
+    f.watch(run, true);
+    f.run(&mut w, &mut c, &mut turn);
+    if first(&c.data(&w, op, 0)).is_some() { return bad("result in the first frame"); }
+    let mut i: u32 = 0;
+    while first(&c.data(&w, op, 0)) != Some(4.0) {
+        if i == 10000 { return bad("no result"); }
+        sleep(Duration::from_millis(1));
+        f.run(&mut w, &mut c, &mut turn);
+        i += 1;
+    }
+    // done: it cooks no more
+    f.run(&mut w, &mut c, &mut turn);
+    let n = c.cooks(&w, op);
+    f.run(&mut w, &mut c, &mut turn);
+    if c.cooks(&w, op) != n { return bad("cooks on"); }
+
+    if !reaches(&BEGUN, 1) || ENDED.load(Ordering::Acquire) != 0 { return bad("runs"); }
+    if delete_ops(&mut w, &vec![run]).is_err() { return bad("delete"); }
+    f.run(&mut w, &mut c, &mut turn);
+    f.run(&mut w, &mut c, &mut turn);
+    if !reaches(&ENDED, 1) { return bad("a deleted operator ends its job"); }
+    true
+}
+
+fn main() -> u8 {
+    let a = on_rig();
+    let b = on_graph();
+    if a && b { 0 } else { 1 }
+}

@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// spec_gen: op.md piece gen. From the `param:` `in:` `out:` lines of a spec (docs/specs/FORMAT.md): constants, parameters,
+// inputs and outputs of `src/<name>.rt` between two marks; `src/lib.rt` from the folder. Texts in, texts out; the
+// program graph_gen reads and writes the files.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+mod files;
+mod literal;
+mod spec;
+mod write;
+pub use files::*;
+pub use literal::*;
+pub use spec::*;
+pub use write::*;

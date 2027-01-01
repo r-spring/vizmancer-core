@@ -1,0 +1,121 @@
+// Jobs by itself: what runs when, later frames, types, ends.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::thread::sleep;
+use std::time::Duration;
+use work::{Halt, Job, Jobs};
+
+fn bad(what: &str) -> bool { println!("jobs: {}", what); false }
+
+// until the job is done, at most 10 s
+fn wait(jobs: &Jobs, job: &Job) -> bool {
+    let mut i: u32 = 0;
+    while i < 10000 {
+        jobs.next_frame();
+        if job.done() { return true; }
+        sleep(Duration::from_millis(1));
+        i += 1;
+    }
+    false
+}
+
+fn reaches(n: &Arc<AtomicU32>, want: u32) -> bool {
+    let mut i: u32 = 0;
+    while i < 10000 {
+        if n.load(Ordering::Acquire) == want { return true; }
+        sleep(Duration::from_millis(1));
+        i += 1;
+    }
+    false
+}
+
+fn count(n: &Arc<AtomicU32>) -> impl FnOnce(&Halt) -> u32 + Send + 'static {
+    let n = n.clone();
+    move |_h: &Halt| n.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+fn at_once() -> bool {
+    let n = Arc::new(AtomicU32::new(0));
+    let mut jobs = Jobs::for_tests();
+    let job = jobs.start(count(&n));
+    if n.load(Ordering::Acquire) != 1 { return bad("runs at once"); }
+    if job.done() || job.result::<u32>().is_some() { return bad("not in the same frame"); }
+    jobs.next_frame();
+    if !job.done() || job.result::<u32>() != Some(1) { return bad("next frame"); }
+    if job.result::<String>().is_some() { return bad("other type"); }
+    let copy = job.clone();
+    drop(job);
+    if copy.result::<u32>() != Some(1) { return bad("stays as long as a copy does"); }
+    true
+}
+
+fn after() -> bool {
+    let n = Arc::new(AtomicU32::new(0));
+    let mut jobs = Jobs::for_tests_after(3);
+    let a = jobs.start(count(&n));
+    let b = jobs.start(count(&n));
+    jobs.next_frame();
+    jobs.next_frame();
+    if a.done() || n.load(Ordering::Acquire) != 0 || jobs.waiting() != 2 { return bad("two frames"); }
+    drop(b);
+    jobs.next_frame();
+    if a.result::<u32>() != Some(1) { return bad("three frames"); }
+    if n.load(Ordering::Acquire) != 1 || jobs.waiting() != 0 { return bad("a dropped job never runs"); }
+    true
+}
+
+fn threads() -> bool {
+    if Jobs::new(0).is_ok() { return bad("no threads"); }
+    let mut jobs = match Jobs::new(2) { Ok(j) => j, Err(_) => return bad("new") };
+    let text = String::from("abc");
+    let job = jobs.start(move |_h: &Halt| { let mut s = text; s.push_str("def"); s });
+    if job.done() { return bad("done in the frame of the start"); }
+    if !wait(&jobs, &job) || job.result::<String>() != Some(String::from("abcdef")) { return bad("result"); }
+
+    // more jobs than threads, each once
+    let n = Arc::new(AtomicU32::new(0));
+    let mut all: Vec<Job> = Vec::new();
+    let mut i: u32 = 0;
+    while i < 50 { all.push(jobs.start(count(&n))); i += 1; }
+    for j in all.iter() { if !wait(&jobs, j) { return bad("many"); } }
+    if n.load(Ordering::Acquire) != 50 { return bad("each once"); }
+    true
+}
+
+// runs until it is told to stop, then counts
+fn endless(n: &Arc<AtomicU32>, begun: &Arc<AtomicU32>) -> impl FnOnce(&Halt) -> () + Send + 'static {
+    let n = n.clone();
+    let begun = begun.clone();
+    move |h: &Halt| {
+        begun.fetch_add(1, Ordering::AcqRel);
+        while !h.asked() { sleep(Duration::from_millis(1)); }
+        n.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+fn ends() -> bool {
+    let n = Arc::new(AtomicU32::new(0));
+    let begun = Arc::new(AtomicU32::new(0));
+    let mut jobs = match Jobs::new(1) { Ok(j) => j, Err(_) => return bad("new") };
+    let a = jobs.start(endless(&n, &begun));
+    let copy = a.clone();
+    let late = jobs.start(count(&n));
+    if !reaches(&begun, 1) { return bad("begins"); }
+    drop(a);
+    sleep(Duration::from_millis(20));
+    if n.load(Ordering::Acquire) != 0 { return bad("a copy keeps it running"); }
+    drop(late);
+    drop(copy);
+    if !reaches(&n, 1) { return bad("the last copy ends it"); }
+    // the thread is free again, and the job dropped while it waited has not run
+    let next = jobs.start(count(&n));
+    if !wait(&jobs, &next) || next.result::<u32>() != Some(2) { return bad("thread free again"); }
+    true
+}
+
+fn main() -> u8 {
+    let ok = at_once() && after() && threads() && ends();
+    if ok { 0 } else { 1 }
+}
