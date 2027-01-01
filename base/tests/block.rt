@@ -1,0 +1,126 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use base::{Block, Chan, Rate};
+
+fn chan(name: &str, a: f64, b: f64) -> Chan {
+    match Chan::new(name, vec![a, b]) {
+        Ok(c) => c,
+        Err(_) => std::process::abort(),
+    }
+}
+
+fn block(start: i64, ch: Vec<Chan>) -> Block {
+    match Block::new(Rate::near(60.0), start, false, ch) {
+        Ok(b) => b,
+        Err(_) => std::process::abort(),
+    }
+}
+
+fn code(r: Result<Block, base::Fail>) -> i32 {
+    match r {
+        Ok(_) => 0,
+        Err(f) => f.code,
+    }
+}
+
+// "c" followed by the digits of n.
+fn numbered(n: usize) -> String {
+    let mut s = String::from("c");
+    let mut d = 10000;
+    while d > 0 {
+        s.push(((n / d % 10) as u8 + b'0') as char);
+        d /= 10;
+    }
+    s
+}
+
+fn many(count: usize) -> Vec<Chan> {
+    let mut v = Vec::new();
+    let mut i = 0;
+    while i < count {
+        match Chan::new(&numbered(i), Vec::new()) {
+            Ok(c) => v.push(c),
+            Err(_) => std::process::abort(),
+        }
+        i += 1;
+    }
+    v
+}
+
+fn main() -> u8 {
+    let bad = ["", "a b", "a*", "a.b", "\u{e4}", "tx[0]"];
+    let mut i = 0;
+    while i < bad.len() {
+        match Chan::new(bad[i], Vec::new()) {
+            Ok(_) => return 1,
+            Err(f) => {
+                if f.code != base::ARG {
+                    return 2;
+                }
+            }
+        }
+        i += 1;
+    }
+    if Chan::new("a:b/c-_09Z", Vec::new()).is_err() {
+        return 3;
+    }
+    let b = block(-3, vec![chan("a", 1.0, 2.0), chan("A", 0.0, f64::NAN)]);
+    if b.len() != 2 || b.start() != -3 || b.end() != -2 || b.sliced() || b.rate().num() != 60 || b.chans().len() != 2 {
+        return 4;
+    }
+    match b.find("A") {
+        Some(c) => {
+            if c.name() != "A" || c.samples().len() != 2 {
+                return 5;
+            }
+        }
+        None => return 6,
+    }
+    if b.find("z").is_some() {
+        return 7;
+    }
+    // R9
+    if !b.same(&block(-3, vec![chan("a", 1.0, 2.0), chan("A", -0.0, f64::NAN)])) {
+        return 8;
+    }
+    if b.same(&block(-2, vec![chan("a", 1.0, 2.0), chan("A", 0.0, f64::NAN)]))
+        || b.same(&block(-3, vec![chan("A", 0.0, f64::NAN), chan("a", 1.0, 2.0)]))
+        || b.same(&block(-3, vec![chan("a", 1.0, 3.0), chan("A", 0.0, f64::NAN)]))
+        || b.same(&Block::empty())
+    {
+        return 9;
+    }
+    let (rate, start, sliced, ch) = b.into_parts();
+    if rate.num() != 60 || start != -3 || sliced || ch.len() != 2 {
+        return 10;
+    }
+    let e = Block::empty();
+    if e.len() != 0 || e.start() != 0 || e.sliced() || e.rate().num() != 60 || e.rate().den() != 1 || e.chans().len() != 0 {
+        return 11;
+    }
+    let r = Rate::near(60.0);
+    let short = match Chan::new("b", vec![1.0]) {
+        Ok(c) => c,
+        Err(_) => return 12,
+    };
+    if code(Block::new(r, 0, false, vec![chan("a", 1.0, 2.0), short])) != base::SHAPE {
+        return 13;
+    }
+    if code(Block::new(r, 0, false, vec![chan("a", 1.0, 2.0), chan("a", 1.0, 2.0)])) != base::ARG {
+        return 14;
+    }
+    if code(Block::new(r, 0, false, many(65536))) != 0 {
+        return 15;
+    }
+    if code(Block::new(r, 0, false, many(65537))) != base::LIMIT {
+        return 16;
+    }
+    let long = match Chan::new("a", vec![0.0; 268435457]) {
+        Ok(c) => c,
+        Err(_) => return 17,
+    };
+    if code(Block::new(r, 0, false, vec![long])) != base::LIMIT {
+        return 18;
+    }
+    0
+}

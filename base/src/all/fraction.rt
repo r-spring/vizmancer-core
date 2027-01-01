@@ -1,0 +1,101 @@
+// Rate::near: a number as a rate, core.values R16. x = m / 2^e exactly; all tests are in whole numbers.
+use super::Rate;
+
+const LIMIT: u128 = 0xFFFF_FFFF;
+const TRILLION: u128 = 1_000_000_000_000;
+
+// |num * 2^e - m * den|, which is |num/den - x| * den * 2^e.
+fn distance(num: u128, den: u128, m: u128, e: u32) -> u128 {
+    (num << e).abs_diff(m * den)
+}
+
+// |num/den - x| <= x * 10^-12.
+fn close(num: u128, den: u128, m: u128, e: u32) -> bool {
+    match distance(num, den, m, e).checked_mul(TRILLION) {
+        Some(d) => d <= m * den,
+        None => false,
+    }
+}
+
+fn made(num: u128, den: u128) -> Rate {
+    match Rate::new(num as u32, den as u32) {
+        Some(r) => r,
+        None => Rate::near(60.0),
+    }
+}
+
+impl Rate {
+    // nan -> 60/1. Clamped to 0.001 ..= 10000000. Then the smallest den with distance <= 1e-12 * x;
+    // none with num, den < 2^32: the closest with den < 2^32 / x, of equals the smaller den.
+    pub fn near(x: f64) -> Rate {
+        if x.is_nan() {
+            return match Rate::new(60, 1) {
+                Some(r) => r,
+                None => Rate::near(60.0),
+            };
+        }
+        let x = if x < 0.001 { 0.001 } else if x > 10_000_000.0 { 10_000_000.0 } else { x };
+        // x is a normal float in 2^-10 .. 2^24, so 29 <= e <= 62.
+        let bits = x.to_bits();
+        let m = ((bits & 0x000F_FFFF_FFFF_FFFF) | 0x0010_0000_0000_0000) as u128;
+        let e = (1075 - ((bits >> 52) & 0x7FF)) as u32;
+        // Largest den allowed: den < 2^32 and den * x < 2^32.
+        let under = ((1u128 << (32 + e)) - 1) / m;
+        let most = if under < LIMIT { under } else { LIMIT };
+
+        // Walk the continued fraction of m / 2^e. (p0/q0, p1/q1) = the two last convergents.
+        let mut p0: u128 = 0;
+        let mut q0: u128 = 1;
+        let mut p1: u128 = 1;
+        let mut q1: u128 = 0;
+        let mut n = m;
+        let mut d = 1u128 << e;
+        while d != 0 {
+            let a = n / d;
+            // Largest step t <= a whose fraction (p0 + t p1)/(q0 + t q1) is in bounds.
+            let mut t = a;
+            if p1 != 0 && (LIMIT - p0) / p1 < t {
+                t = (LIMIT - p0) / p1;
+            }
+            if q1 != 0 && (most - q0) / q1 < t {
+                t = (most - q0) / q1;
+            }
+            // Along one level the distance falls as t grows: find the first t that is close.
+            if t >= 1 && close(p0 + t * p1, q0 + t * q1, m, e) {
+                let mut lo: u128 = 1;
+                let mut hi = t;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if close(p0 + mid * p1, q0 + mid * q1, m, e) {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                return made(p0 + lo * p1, q0 + lo * q1);
+            }
+            if t < a {
+                // Bounds reached: the last step that fits, or the convergent before it.
+                let p = p0 + t * p1;
+                let q = q0 + t * q1;
+                if p1 == 0 || q1 == 0 {
+                    return made(p, q);
+                }
+                if p != 0 && q != 0 && distance(p, q, m, e) * q1 < distance(p1, q1, m, e) * q {
+                    return made(p, q);
+                }
+                return made(p1, q1);
+            }
+            let p2 = p0 + a * p1;
+            let q2 = q0 + a * q1;
+            p0 = p1;
+            q0 = q1;
+            p1 = p2;
+            q1 = q2;
+            let r = n - a * d;
+            n = d;
+            d = r;
+        }
+        made(p1, q1)
+    }
+}

@@ -1,7 +1,10 @@
 #![dialect(Rust)]
+mod block;
 mod fail;
+mod fraction;
 mod id;
 mod rate;
+pub use block::*;
 pub use fail::*;
 pub use id::*;
 pub use rate::*;
