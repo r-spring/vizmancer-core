@@ -1,0 +1,48 @@
+// Block <-> interleaved 32-bit samples, core.values R10: nearest, ties to even; beyond the range -> infinity.
+use super::{Block, Chan, Fail, Rate, LIMIT, MAX_CHANNELS, MAX_SAMPLES, SHAPE};
+
+pub fn to_pcm(b: &Block) -> Vec<f32> {
+    let mut out = Vec::new();
+    let n = b.len();
+    let ch = b.chans();
+    let mut i = 0;
+    while i < n {
+        let mut c = 0;
+        while c < ch.len() {
+            out.push(ch[c].samples()[i] as f32);
+            c += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+// Channels chan1, chan2, ..; not sliced. SHAPE if p.len() is not a multiple of ch (ch = 0: p must be empty).
+// LIMIT above MAX_CHANNELS or MAX_SAMPLES.
+pub fn from_pcm(p: &[f32], ch: usize, rate: Rate, start: i64) -> Result<Block, Fail> {
+    if ch > MAX_CHANNELS || p.len() > MAX_SAMPLES {
+        return Err(Fail { code: LIMIT, msg: String::from("base: too large") });
+    }
+    let odd = if ch == 0 { p.len() != 0 } else { p.len() % ch != 0 };
+    if odd {
+        return Err(Fail { code: SHAPE, msg: String::from("base: pcm length is not a multiple of the channels") });
+    }
+    let mut out = Vec::new();
+    let mut c = 0;
+    while c < ch {
+        let mut v = Vec::new();
+        let mut i = c;
+        while i < p.len() {
+            v.push(p[i] as f64);
+            i += ch;
+        }
+        let mut name = String::from("chan");
+        name.push_str(&(c + 1).to_string());
+        match Chan::new(&name, v) {
+            Ok(made) => out.push(made),
+            Err(e) => return Err(e),
+        }
+        c += 1;
+    }
+    Block::new(rate, start, false, out)
+}
