@@ -106,3 +106,6 @@ graph/flagcook|gate by flags, out-of-date stamp from flag versions|own design fr
 graph/frame|roots, order in a frame, step hooks|own design from docs/specs|docs/specs/core/cook.md R2 R3
 graph/testops|test operator types|own design from docs/specs|docs/specs/core/cook.md R20, network.md R22
 graph/measure|per operator times, unload, timer handed in by the caller|own design from docs/specs|docs/specs/core/cook.md R21 E3
+graph|rig: Host without a graph on the list and mark of piece reads; other operators, frame and waits set by hand; log of ended cooks|own design over user-supplied spec|docs/specs/tasks/op.md rules 2, 5-9
+graph|twice: one case run without Ask and with Ask at every read, logs compared; state and handle content by a function of the test|own design from task spec|docs/specs/tasks/op.md pieces
+graph|op example: one made-up operator per pattern, cases run on rig and graph|own design over user-supplied spec|docs/specs/tasks/op.md, docs/specs/core/cook.md R6 R10 R14

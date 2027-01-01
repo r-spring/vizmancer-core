@@ -1,0 +1,113 @@
+// op.md piece twice: a sound operator passes, one with an effect before a read is caught
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use graph::*;
+use std::any::Any;
+use std::sync::Mutex;
+
+const INS: &[InDef] = &[InDef { family: Family::Chop, need: false, label: "" }];
+const OUT: &[Family] = &[Family::Chop];
+
+static GOOD: OpDef = OpDef { name: "goodCHOP", family: Family::Chop, ins: INS, outs: OUT, cook: good, ..OpDef::NONE };
+static LEAK: OpDef = OpDef { name: "leakCHOP", family: Family::Chop, ins: INS, outs: OUT, cook: leak, ..OpDef::NONE };
+static SEND: OpDef = OpDef { name: "sendCHOP", family: Family::Chop, ins: INS, outs: OUT, cook: send, ..OpDef::NONE };
+static HELD: OpDef = OpDef { name: "heldTOP", family: Family::Sop, outs: &[Family::Sop], cook: held, ..OpDef::NONE };
+
+struct Total(f64);
+struct Count(Mutex<u64>);
+
+fn value(d: &Option<Data>) -> f64 {
+    match d { Some(d) => match test_last(d) { Some(x) => x, None => 0.0 }, None => 0.0 }
+}
+
+// effects before and after the read, all through Cx
+fn good(cx: &mut Cx) -> Result<(), Stop> {
+    cx.warn("w");
+    cx.info("nan", Val::F(0.0 / 0.0));
+    cx.set_state(Total(-1.0));
+    let x = value(&cx.input(0)?);
+    let s = x + match cx.state::<Total>() { Some(s) => s.0, None => 0.0 };
+    cx.set_state(Total(s));
+    cx.out(0, test_sample(s)?);
+    Ok(())
+}
+// counts in its state before it reads
+fn counted(cx: &mut Cx) -> u64 {
+    match cx.state::<Count>() {
+        Some(c) => match c.0.lock() { Ok(mut g) => { *g = g.saturating_add(1); *g } Err(_) => 0 },
+        None => { cx.set_state(Count(Mutex::new(0))); 0 }
+    }
+}
+fn leak(cx: &mut Cx) -> Result<(), Stop> {
+    let n = counted(cx);
+    cx.input(0)?;
+    cx.out(0, test_sample(n as f64)?);
+    Ok(())
+}
+// the same, seen only by a service
+fn send(cx: &mut Cx) -> Result<(), Stop> {
+    let n = counted(cx);
+    cx.input(0)?;
+    if let Some(s) = cx.service::<u64>() { *s = n; }
+    Ok(())
+}
+struct Shape(u64);
+fn held(cx: &mut Cx) -> Result<(), Stop> {
+    cx.out(0, Data::Sop(Handle::new(Shape(3))));
+    Ok(())
+}
+
+fn shown(a: &dyn Any) -> String {
+    if let Some(t) = a.downcast_ref::<Total>() { return format!("{}", t.0); }
+    if let Some(n) = a.downcast_ref::<u64>() { return format!("{}", n); }
+    // the count itself is not shown: only what it leads to
+    String::new()
+}
+
+fn twice_cooked(r: &mut Rig) {
+    r.show_state = Some(shown);
+    r.set_service(0u64, shown);
+    if let Ok(d) = test_sample(2.0) { r.wire(0, d); }
+    let _ = r.cook();
+    r.tick();
+    let _ = r.cook();
+}
+fn no_show(r: &mut Rig) { let _ = r.cook(); }
+fn no_cook(_r: &mut Rig) {}
+fn wrong(r: &mut Rig) {
+    let ok = r.cook() != Ok(());
+    r.check(ok, "no error");
+}
+fn wrong_with_ask(r: &mut Rig) {
+    let _ = r.cook();
+    let ok = !r.every;
+    r.check(ok, "asked");
+}
+fn shape(d: &Data) -> String {
+    match d { Data::Sop(h) => match h.get::<Shape>() { Some(s) => format!("{}", s.0), None => String::new() }, _ => String::new() }
+}
+fn shaped(r: &mut Rig) {
+    r.show_data = Some(shape);
+    let _ = r.cook();
+}
+
+fn is(r: Result<(), String>, want: &str) -> bool {
+    match r {
+        Ok(()) => want == "",
+        Err(t) => { if t.as_str() != want { println!("got: {}", t); } t.as_str() == want }
+    }
+}
+
+fn main() -> u8 {
+    let mut bad = 0;
+    if !is(twice(&GOOD, twice_cooked), "") { println!("sound operator"); bad = 1; }
+    if !is(twice(&LEAK, twice_cooked), "cook 1 from 0: outputs differ") { println!("effect before a read"); bad = 1; }
+    if !is(twice(&SEND, twice_cooked), "cook 1 from 0: service calls differ") { println!("effect seen by a service"); bad = 1; }
+    if !is(twice(&GOOD, no_show), "state without show_state") { println!("state without show"); bad = 1; }
+    if !is(twice(&HELD, wrong), "case: no error") { println!("check"); bad = 1; }
+    if !is(twice(&HELD, wrong_with_ask), "case with Ask: asked") { println!("check with Ask"); bad = 1; }
+    if !is(twice(&GOOD, no_cook), "no cook") { println!("no cook"); bad = 1; }
+    if !is(twice(&HELD, no_show), "content without show_data") { println!("handle unseen"); bad = 1; }
+    if !is(twice(&HELD, shaped), "") { println!("handle shown"); bad = 1; }
+    bad
+}

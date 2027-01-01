@@ -1,0 +1,608 @@
+// op.md piece rig: a Host without a graph, for the tests of operators. Inputs, parameters, other operators and the
+// frame are set by hand; chosen reads are answered Ask. Rules 5-8 as in the graph: list and mark of piece reads.
+#![dialect(Rust)]
+use super::{
+    par_named, About, Answer, Call, Clock, Cooked, Cx, Data, Def, End, Host, Kind, Memory, Next, Op, OpDef, ParDef,
+    Reads, Stop, Tl, TlPart, TlVal, Val,
+};
+use base::{Id, Ids, Rate};
+use std::any::{Any, TypeId};
+
+// how a test writes down a state or the record of a service, so that two runs can be compared
+pub type Show = fn(&dyn Any) -> String;
+
+// one ended cook
+#[derive(Drop)]
+pub struct Ran {
+    pub fail: Option<String>,
+    pub outs: Vec<Option<Data>>, // as a reader finds them afterwards; None: empty
+    pub keep: bool,
+    pub spare: bool,
+    pub again: bool,
+    pub warnings: Vec<String>,
+    pub info: Vec<(String, Val)>,
+    pub state: Option<String>, // what the cook set, by `show_state`; None: left as it was
+    pub services: Vec<String>, // one per service taken: its record after the cook, "none": not there
+    pub pulses: Vec<usize>, // taken
+    pub starts: usize,
+}
+
+// another operator, reached by its path
+#[derive(Drop)]
+pub struct Other {
+    pub op: Op,
+    pub path: String, // the text a parameter must have
+    pub about: About,
+    pub data: Vec<Option<Data>>, // one per output
+    pub last: Vec<Option<Data>>, // of the frame before
+    pub pars: Vec<(String, Val)>,
+}
+
+#[derive(Drop)]
+struct Par { name: String, value: Result<Val, String>, expr: bool }
+
+#[derive(Drop)]
+struct Served { t: TypeId, v: Box<dyn Any>, show: Show }
+
+pub struct Rig {
+    pub def: &'static OpDef,
+    pub clock: Clock,
+    pub every: bool, // every read that can wait is answered Ask once
+    pub show_state: Option<Show>,
+    pub show_data: Option<fn(&Data) -> String>, // content behind a Handle, for twice
+    pub log: Vec<Ran>,
+    pub failed: Vec<String>, // what `check` found wrong
+    pub reads: usize, // answers worked out
+    pub starts: usize,
+    pub exprs: usize, // expressions worked out
+    inputs: Vec<Option<Data>>,
+    pars: Vec<Par>,
+    later: Vec<(String, Val)>,
+    waits: Vec<(usize, usize)>, // read number, times
+    pressed: Vec<usize>,
+    others: Vec<Other>,
+    ids: Ids,
+    outs: Vec<Option<Data>>,
+    memory: Memory,
+    turn: u64,
+    services: Vec<Served>,
+    // of the cook that runs
+    list: Reads,
+    at: usize, // reads answered in this start
+    pending: bool,
+    asked: Vec<(usize, Call, usize)>,
+    taken: Vec<Option<usize>>,
+}
+
+fn wrong<T>() -> Result<T, Stop> { Err(Stop::Fail(String::from("wrong answer"))) }
+
+fn get(v: &Vec<Option<Data>>, k: usize) -> Option<Data> {
+    match v.get(k) { Some(d) => d.clone(), None => None }
+}
+
+fn put(v: &mut Vec<Option<Data>>, k: usize, d: Option<Data>) {
+    while v.len() <= k { v.push(None); }
+    v[k] = d;
+}
+
+// as the world keeps a value of this kind; None: does not fit
+fn fit(p: &ParDef, v: Val) -> Option<Val> {
+    match p.kind {
+        Kind::Float | Kind::Color => match v { Val::F(x) => Some(Val::F(x)), Val::I(n) => Some(Val::F(n as f64)), _ => None },
+        Kind::Int | Kind::Sequence => match v {
+            Val::I(n) => Some(Val::I(n)),
+            Val::F(x) => if x.abs() <= 9007199254740992.0 && x.floor() == x { Some(Val::I(x as i64)) } else { None },
+            _ => None,
+        },
+        Kind::Toggle => match v { Val::B(b) => Some(Val::B(b)), _ => None },
+        Kind::Menu => match v {
+            Val::S(s) => {
+                let mut ok = p.menu.len() == 0;
+                for (name, _) in p.menu.iter() { if *name == s.as_str() { ok = true; } }
+                if ok { Some(Val::S(s)) } else { None }
+            }
+            _ => None,
+        },
+        // momentary: held down or not, read with `on`
+        Kind::Momentary => match v { Val::B(b) => Some(Val::B(b)), _ => None },
+        Kind::Pulse | Kind::Header => None,
+        _ => match v { Val::S(s) => Some(Val::S(s)), _ => None },
+    }
+}
+
+fn default_of(p: &ParDef) -> Val {
+    let v = match p.default {
+        Def::F(x) => Val::F(x),
+        Def::I(n) => Val::I(n),
+        Def::B(b) => Val::B(b),
+        Def::S(s) => Val::S(String::from(s)),
+    };
+    match fit(p, v) {
+        Some(v) => v,
+        None => match p.kind {
+            Kind::Toggle | Kind::Pulse | Kind::Momentary => Val::B(p.default == Def::B(true)),
+            Kind::Float | Kind::Color => Val::F(0.0),
+            Kind::Int | Kind::Sequence => Val::I(0),
+            Kind::Menu => Val::S(match p.menu.get(0) { Some((name, _)) => String::from(*name), None => String::new() }),
+            _ => Val::S(String::new()),
+        },
+    }
+}
+
+// a menu with fixed entries is given by number
+fn entry(d: &ParDef, v: Val) -> Option<Val> {
+    if d.kind != Kind::Menu || d.menu.len() == 0 { return Some(v); }
+    let mut i: i64 = 0;
+    for e in d.menu.iter() {
+        if v == Val::S(String::from(e.0)) { return Some(Val::I(i)); }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+impl Rig {
+    // frame 1 at 60 per second, nothing wired, parameters at their defaults
+    pub fn new(def: &'static OpDef) -> Rig {
+        let rate = Rate::near(60.0);
+        Rig {
+            def: def, clock: Clock { frame: 1, time: 1.0 / 60.0, step: 1, n: 1, rate: rate }, every: false,
+            show_state: None, show_data: None, log: Vec::new(), failed: Vec::new(), reads: 0, starts: 0, exprs: 0, inputs: Vec::new(),
+            pars: Vec::new(), later: Vec::new(), waits: Vec::new(), pressed: Vec::new(), others: Vec::new(),
+            ids: Ids::new(), outs: Vec::new(), memory: Memory::new(), turn: 1, services: Vec::new(), list: Reads::new(),
+            at: 0, pending: false, asked: Vec::new(), taken: Vec::new(),
+        }
+    }
+
+    // an expectation of a case: twice is Err when one was not met
+    pub fn check(&mut self, ok: bool, what: &str) { if !ok { self.failed.push(String::from(what)); } }
+
+    pub fn wire(&mut self, i: usize, d: Data) { put(&mut self.inputs, i, Some(d)); }
+    pub fn unwire(&mut self, i: usize) { put(&mut self.inputs, i, None); }
+
+    fn place(&mut self, name: &str, value: Result<Val, String>, expr: bool) {
+        let p = Par { name: String::from(name), value: value, expr: expr };
+        let mut i: usize = 0;
+        while i < self.pars.len() {
+            if self.pars[i].name.as_str() == name { self.pars[i] = p; return; }
+            i = i.saturating_add(1);
+        }
+        self.pars.push(p);
+    }
+
+    // by full name (`const0value`). false: no such parameter, or the value does not fit its kind
+    pub fn set(&mut self, name: &str, v: Val) -> bool { self.assign(name, v, false) }
+
+    // as `set`, the value being that of an expression
+    pub fn expr(&mut self, name: &str, v: Val) -> bool { self.assign(name, v, true) }
+
+    fn assign(&mut self, name: &str, v: Val, expr: bool) -> bool {
+        let d = match par_named(self.def, name) { Some(d) => d, None => return false };
+        match fit(d, v) { Some(v) => { self.place(name, Ok(v), expr); true } None => false }
+    }
+
+    // a parameter without usable result (op.md 4)
+    pub fn broken(&mut self, name: &str, why: &str) { self.place(name, Err(String::from(why)), true); }
+
+    // set while the next read waits, as the cook of another operator might
+    pub fn set_later(&mut self, name: &str, v: Val) { self.later.push((String::from(name), v)); }
+
+    // read number `read` of each cook (from 0) is answered Ask `times` times
+    pub fn ask_at(&mut self, read: usize, times: usize) { self.waits.push((read, times)); }
+
+    // pulse parameter p pressed
+    pub fn press(&mut self, p: usize) { if !self.pressed.contains(&p) { self.pressed.push(p); } }
+
+    // another operator; what it has is set through `other`
+    pub fn add(&mut self, path: &str) -> Op {
+        let op = match self.ids.next() { Some(id) => Op::new(id), None => Op::new(Id::NONE) };
+        let mut about = About::NONE;
+        about.path = String::from(path);
+        about.name = match path.rsplit('/').next() { Some(n) => String::from(n), None => String::from(path) };
+        self.others.push(Other {
+            op: op, path: String::from(path), about: about, data: Vec::new(), last: Vec::new(), pars: Vec::new(),
+        });
+        op
+    }
+
+    pub fn other(&mut self, op: Op) -> Option<&mut Other> {
+        let mut i: usize = 0;
+        while i < self.others.len() {
+            if self.others[i].op == op { return Some(&mut self.others[i]); }
+            i = i.saturating_add(1);
+        }
+        None
+    }
+
+    fn at_op(&self, op: Op) -> Option<&Other> {
+        for o in self.others.iter() { if o.op == op { return Some(o); } }
+        None
+    }
+
+    fn found(&self, path: &str) -> Option<Op> {
+        for o in self.others.iter() { if o.path.as_str() == path { return Some(o.op); } }
+        None
+    }
+
+    // replaces one of the same type; `show` writes its record down after each cook that took it
+    pub fn set_service<T: Any>(&mut self, v: T, show: Show) {
+        let t = TypeId::of::<T>();
+        let mut rest: Vec<Served> = Vec::new();
+        for s in std::mem::replace(&mut self.services, Vec::new()) { if s.t != t { rest.push(s); } }
+        rest.push(Served { t: t, v: Box::new(v), show: show });
+        self.services = rest;
+    }
+
+    // a new frame with this clock (also the same frame number: time stands)
+    pub fn frame_at(&mut self, clock: Clock) {
+        self.clock = clock;
+        self.turn = self.turn.saturating_add(1);
+    }
+
+    // the next frame
+    pub fn tick(&mut self) {
+        let mut c = self.clock;
+        c.frame = c.frame.saturating_add(1);
+        c.n = c.n.saturating_add(1);
+        c.step = 1;
+        c.time = (c.frame as f64) / c.rate.as_f64();
+        self.frame_at(c);
+    }
+
+    // a frame in which the main timeline stands
+    pub fn stand(&mut self) {
+        let mut c = self.clock;
+        c.step = 0;
+        self.frame_at(c);
+    }
+
+    // what a reader of output k finds now
+    pub fn out(&self, k: usize) -> Option<Data> { get(&self.outs, k) }
+
+    pub fn ran(&self) -> Option<&Ran> {
+        match self.log.len().checked_sub(1) { Some(i) => self.log.get(i), None => None }
+    }
+
+    // one cook: starts until it ends. Err: the text of its Fail
+    pub fn cook(&mut self) -> Result<(), String> {
+        let def = self.def;
+        self.memory.begin(self.turn);
+        self.list = Reads::new();
+        self.asked = Vec::new();
+        let mut starts: usize = 0;
+        let mut last: Option<Cooked> = None;
+        let mut fail: Option<String> = None;
+        let mut on = true;
+        while on {
+            match self.list.start() {
+                Err(Stop::Fail(t)) => { fail = Some(t); on = false; }
+                Err(Stop::Ask) => { fail = Some(String::from("ask without read")); on = false; }
+                Ok(()) => {
+                    starts = starts.saturating_add(1);
+                    self.at = 0;
+                    self.pending = false;
+                    self.taken = Vec::new();
+                    let old = self.memory.lend();
+                    let c = {
+                        let state = match &old { Some(b) => Some(&**b), None => None };
+                        let mut cx = Cx::new(self, state, def);
+                        let r = (def.cook)(&mut cx);
+                        cx.done(r)
+                    };
+                    self.memory.back(old);
+                    match self.list.end(&c.end) {
+                        End::Restart => {}
+                        End::Done => { last = Some(c); on = false; }
+                        End::Fail(t) => { last = Some(c); fail = Some(t); on = false; }
+                    }
+                }
+            }
+        }
+        self.starts = self.starts.saturating_add(starts);
+        self.finish(last, fail.clone(), starts);
+        match fail { Some(t) => Err(t), None => Ok(()) }
+    }
+
+    fn finish(&mut self, c: Option<Cooked>, fail: Option<String>, starts: usize) {
+        let mut ran = Ran {
+            fail: fail, outs: Vec::new(), keep: false, spare: false, again: false, warnings: Vec::new(),
+            info: Vec::new(), state: None, services: Vec::new(), pulses: self.list.pulses(), starts: starts,
+        };
+        let mut left: Vec<usize> = Vec::new();
+        for p in self.pressed.iter() { if !ran.pulses.contains(p) { left.push(*p); } }
+        self.pressed = left;
+        for t in self.taken.iter() {
+            let found = match t { Some(i) => self.services.get(*i), None => None };
+            ran.services.push(match found {
+                Some(s) => { let show = s.show; show(&*s.v) }
+                None => String::from("none"),
+            });
+        }
+        let failed = ran.fail.is_some();
+        let mut keep = false;
+        match c {
+            Some(c) => {
+                let mut c = c;
+                keep = c.keep;
+                ran.keep = c.keep;
+                ran.spare = c.spare;
+                ran.again = c.again;
+                ran.warnings = std::mem::replace(&mut c.warnings, Vec::new());
+                ran.info = std::mem::replace(&mut c.info, Vec::new());
+                if !failed {
+                    ran.state = match (&c.state, self.show_state) {
+                        (Some(s), Some(show)) => Some(show((**s).any())),
+                        (Some(_), None) => Some(String::new()),
+                        (None, _) => None,
+                    };
+                    if !keep { self.outs = std::mem::replace(&mut c.outs, Vec::new()); }
+                    self.memory.end(c.state);
+                }
+            }
+            None => {}
+        }
+        if failed { self.outs = Vec::new(); }
+        ran.outs = self.outs.clone();
+        while ran.outs.len() < self.def.outs.len() { ran.outs.push(None); }
+        self.log.push(ran);
+    }
+
+    // before each read. Some: the listed answer. None: work it out, then `give`. Err(Ask): the mark is set
+    fn begin(&mut self, c: &Call) -> Result<Option<Answer>, Stop> {
+        match self.list.next(c)? {
+            Next::Known(a) => { self.at = self.at.saturating_add(1); Ok(Some(a)) }
+            Next::Work => {
+                if self.waits_now(c) {
+                    self.list.wait();
+                    self.pending = true;
+                    for (name, v) in std::mem::replace(&mut self.later, Vec::new()) { self.assign(&name, v, true); }
+                    return Err(Stop::Ask);
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn waits_now(&mut self, c: &Call) -> bool {
+        let mut times: usize = if self.every { 1 } else { 0 };
+        for (read, n) in self.waits.iter() { if *read == self.at { times = *n; } }
+        if times == 0 { return false; }
+        let mut i: usize = 0;
+        while i < self.asked.len() {
+            if self.asked[i].0 == self.at && self.asked[i].1 == *c {
+                if self.asked[i].2 >= times { return false; }
+                self.asked[i].2 = self.asked[i].2.saturating_add(1);
+                return true;
+            }
+            i = i.saturating_add(1);
+        }
+        self.asked.push((self.at, c.clone(), 1));
+        true
+    }
+
+    fn give(&mut self, c: Call, a: Answer) {
+        self.list.done(c, a, Vec::new());
+        self.at = self.at.saturating_add(1);
+        self.reads = self.reads.saturating_add(1);
+    }
+
+    // full name of a parameter of this operator
+    fn called(&self, p: usize, b: Option<usize>) -> Result<(&'static ParDef, String), Stop> {
+        let no = Stop::Fail(String::from("no such parameter"));
+        let def = self.def;
+        let d = match def.par(p) { Some(d) => d, None => return Err(no) };
+        match (d.seq, b) {
+            (None, None) => Ok((d, String::from(d.name))),
+            (Some(s), Some(b)) => match def.par(s) { Some(q) => Ok((d, format!("{}{}{}", q.name, b, d.name))), None => Err(no) },
+            _ => Err(no),
+        }
+    }
+
+    // worked out; `count`: not again for a read that had failed before
+    fn value(&mut self, d: &ParDef, name: &str, count: bool) -> Result<Val, Stop> {
+        let mut got: Option<(Result<Val, String>, bool)> = None;
+        for p in self.pars.iter() { if p.name.as_str() == name { got = Some((p.value.clone(), p.expr)); } }
+        match got {
+            None => Ok(default_of(d)),
+            Some((v, expr)) => {
+                if expr && count { self.exprs = self.exprs.saturating_add(1); }
+                match v { Ok(v) => Ok(v), Err(t) => Err(Stop::Fail(format!("parameter {}: {}", name, t))) }
+            }
+        }
+    }
+
+    fn fitting(&mut self, d: &ParDef, name: &str, count: bool) -> Result<Val, Stop> {
+        match entry(d, self.value(d, name, count)?) {
+            Some(v) => Ok(v),
+            None => Err(Stop::Fail(format!("parameter {}: no such entry", name))),
+        }
+    }
+
+    // text of an `op` parameter, for find and finds
+    fn text_of(&mut self, p: usize) -> Result<String, Stop> {
+        let (d, name) = self.called(p, None)?;
+        match self.value(d, &name, true)? { Val::S(s) => Ok(s), _ => wrong() }
+    }
+
+    // frame, time, step, slice: never wait
+    fn clocked(&mut self, c: Call, a: Answer) -> Option<Answer> {
+        match self.list.next(&c) {
+            Ok(Next::Known(a)) => { self.at = self.at.saturating_add(1); Some(a) }
+            Ok(Next::Work) => { self.give(c, a.clone()); Some(a) }
+            Err(_) => None,
+        }
+    }
+
+    fn data_of(&mut self, c: Call, op: Op, out: usize, last: bool) -> Result<Option<Data>, Stop> {
+        match self.begin(&c)? { Some(Answer::Data(d)) => return Ok(d), Some(_) => return wrong(), None => {} }
+        let d = match self.at_op(op) { Some(o) => get(if last { &o.last } else { &o.data }, out), None => None };
+        self.give(c, Answer::Data(d.clone()));
+        Ok(d)
+    }
+}
+
+impl Host for Rig {
+    fn input(&mut self, i: usize) -> Result<Option<Data>, Stop> {
+        let c = Call::Input(i);
+        match self.begin(&c)? { Some(Answer::Data(d)) => return Ok(d), Some(_) => return wrong(), None => {} }
+        let d = get(&self.inputs, i);
+        self.give(c, Answer::Data(d.clone()));
+        Ok(d)
+    }
+
+    fn inputs(&mut self) -> Result<usize, Stop> {
+        let c = Call::Inputs;
+        match self.begin(&c)? { Some(Answer::Count(n)) => return Ok(n), Some(_) => return wrong(), None => {} }
+        let first = self.def.ins.len().saturating_sub(1);
+        let mut n: usize = 0;
+        for d in self.inputs.iter().skip(first) { if d.is_some() { n = n.saturating_add(1); } }
+        self.give(c, Answer::Count(n));
+        Ok(n)
+    }
+
+    // the wired ones of the repeating input, in order: `0..` has no gaps in a network
+    fn all(&mut self) -> Result<Vec<Option<Data>>, Stop> {
+        let c = Call::All;
+        match self.begin(&c)? { Some(Answer::All(v)) => return Ok(v), Some(_) => return wrong(), None => {} }
+        let first = self.def.ins.len().saturating_sub(1);
+        let mut v: Vec<Option<Data>> = Vec::new();
+        for d in self.inputs.iter().skip(first) { if d.is_some() { v.push(d.clone()); } }
+        self.give(c, Answer::All(v.clone()));
+        Ok(v)
+    }
+
+    fn par(&mut self, p: usize, b: Option<usize>) -> Result<Val, Stop> {
+        let c = Call::Par(p, b);
+        let (d, name) = self.called(p, b)?;
+        match self.begin(&c)? {
+            Some(Answer::Val(Some(v))) => return Ok(v),
+            Some(_) => return self.fitting(d, &name, false),
+            None => {}
+        }
+        match self.fitting(d, &name, true) {
+            Ok(v) => { self.give(c, Answer::Val(Some(v.clone()))); Ok(v) }
+            Err(s) => { self.give(c, Answer::Val(None)); Err(s) }
+        }
+    }
+
+    fn blocks(&mut self, p: usize) -> Result<usize, Stop> {
+        let c = Call::Blocks(p);
+        let (d, name) = self.called(p, None)?;
+        match self.begin(&c)? { Some(Answer::Count(n)) => return Ok(n), Some(_) => return wrong(), None => {} }
+        match self.value(d, &name, true) {
+            Ok(Val::I(n)) => {
+                let n = if n > 0 { n as usize } else { 0 };
+                self.give(c, Answer::Count(n));
+                Ok(n)
+            }
+            Ok(_) => wrong(),
+            Err(s) => { self.give(c, Answer::Val(None)); Err(s) }
+        }
+    }
+
+    fn pulsed(&mut self, p: usize) -> Result<bool, Stop> {
+        let c = Call::Pulsed(p);
+        match self.begin(&c)? { Some(Answer::Bool(b)) => return Ok(b), Some(_) => return wrong(), None => {} }
+        let on = self.pressed.contains(&p);
+        self.give(c, Answer::Bool(on));
+        Ok(on)
+    }
+
+    fn find(&mut self, p: usize) -> Result<Option<Op>, Stop> {
+        let c = Call::Find(p);
+        match self.begin(&c)? { Some(Answer::Op(o)) => return Ok(o), Some(_) => return wrong(), None => {} }
+        match self.text_of(p) {
+            Ok(t) => {
+                let o = self.found(&t);
+                self.give(c, Answer::Op(o));
+                Ok(o)
+            }
+            Err(s) => { self.give(c, Answer::Val(None)); Err(s) }
+        }
+    }
+
+    fn finds(&mut self, p: usize) -> Result<Vec<Op>, Stop> {
+        let c = Call::Finds(p);
+        match self.begin(&c)? { Some(Answer::Ops(v)) => return Ok(v), Some(_) => return wrong(), None => {} }
+        match self.text_of(p) {
+            Ok(t) => {
+                let mut v: Vec<Op> = Vec::new();
+                for one in t.split_whitespace() {
+                    if let Some(o) = self.found(one) { if !v.contains(&o) { v.push(o); } }
+                }
+                self.give(c, Answer::Ops(v.clone()));
+                Ok(v)
+            }
+            Err(s) => { self.give(c, Answer::Val(None)); Err(s) }
+        }
+    }
+
+    fn data(&mut self, op: Op, out: usize) -> Result<Option<Data>, Stop> {
+        self.data_of(Call::Data(op, out), op, out, false)
+    }
+
+    fn last(&mut self, op: Op, out: usize) -> Result<Option<Data>, Stop> {
+        self.data_of(Call::Last(op, out), op, out, true)
+    }
+
+    fn par_of(&mut self, op: Op, name: &str) -> Result<Option<Val>, Stop> {
+        let c = Call::ParOf(op, String::from(name));
+        match self.begin(&c)? { Some(Answer::Val(v)) => return Ok(v), Some(_) => return wrong(), None => {} }
+        let mut v: Option<Val> = None;
+        if let Some(o) = self.at_op(op) { for (k, x) in o.pars.iter() { if k.as_str() == name { v = Some(x.clone()); } } }
+        self.give(c, Answer::Val(v.clone()));
+        Ok(v)
+    }
+
+    fn about(&mut self, op: Op) -> Result<About, Stop> {
+        let c = Call::About(op);
+        match self.begin(&c)? { Some(Answer::About(a)) => return Ok(a), Some(_) => return wrong(), None => {} }
+        let a = match self.at_op(op) { Some(o) => o.about.clone(), None => About::NONE };
+        self.give(c, Answer::About(a.clone()));
+        Ok(a)
+    }
+
+    fn frame(&mut self) -> u64 {
+        let now = self.clock.frame;
+        match self.clocked(Call::Frame, Answer::Frame(now)) { Some(Answer::Frame(n)) => n, _ => now }
+    }
+
+    fn time(&mut self) -> f64 {
+        let now = self.clock.time;
+        match self.clocked(Call::Time, Answer::Time(now)) { Some(Answer::Time(t)) => t, _ => now }
+    }
+
+    fn step(&mut self) -> u32 {
+        let now = self.clock.step;
+        match self.clocked(Call::Step, Answer::Step(now)) { Some(Answer::Step(n)) => n, _ => now }
+    }
+
+    fn slice(&mut self, rate: Rate) -> Option<(i64, i64)> {
+        let k = self.clock;
+        let now = if k.step == 0 { None } else {
+            match (Rate::last(k.n.saturating_sub(k.step as i64), rate, k.rate), Rate::last(k.n, rate, k.rate)) {
+                (Some(a), Some(b)) => if a < b { Some((a.saturating_add(1), b)) } else { None },
+                _ => None,
+            }
+        };
+        match self.clocked(Call::Slice(rate), Answer::Slice(now)) { Some(Answer::Slice(s)) => s, _ => now }
+    }
+
+    fn timeline(&mut self, _op: Option<Op>) -> Result<Tl, Stop> { Err(Stop::Fail(String::from("no timeline yet"))) }
+    fn tl(&mut self, _t: Tl, _part: TlPart) -> Result<TlVal, Stop> { Err(Stop::Fail(String::from("no timeline yet"))) }
+
+    // none in a start that ends in Ask
+    fn service(&mut self, t: TypeId) -> Option<&mut dyn Any> {
+        self.list.close();
+        if self.pending { return None; }
+        let mut i: usize = 0;
+        while i < self.services.len() {
+            if self.services[i].t == t {
+                self.taken.push(Some(i));
+                return Some(&mut *self.services[i].v);
+            }
+            i = i.saturating_add(1);
+        }
+        self.taken.push(None);
+        None
+    }
+}
