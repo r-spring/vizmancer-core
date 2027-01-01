@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # vz: proof-checked builds, no Bazel, no unproved step.
-# cmd: build [crate..] | test [crate..] | fmt [crate..] | compiler | pack | std (prove it only) | key (its folder's name) ; no crate = every top dir with CRATE.txt; deps are added
+# cmd: build [crate..] | test [crate..] | fmt [crate..] | compiler | std (prove it only) | key (its folder's name) ; no crate = every top dir with CRATE.txt; deps are added
 # out: `ok|FAIL|SKIP crate step secs [note]`, FAIL + <=40 log lines + `log: path`; last `vz: N ok N fail N skip`; also to $GITHUB_STEP_SUMMARY
 #      std:* lines appear only while std is (re)proved. exit 0=no FAIL, 1=FAIL, 2=setup refused
 # crate: NAME/CRATE.txt keys deps clibs axioms; src/{lib,main}.{rt,rs}; optional specs/ proofs/ lemmas/ (*.antt only); main => out/bin/NAME
@@ -11,7 +11,6 @@
 #      VZ_MEM_GB=memory to plan with  VZ_TEST_TIMEOUT=secs(120)  CC=cc  RATTLE_FORMAT=formatter executable for fmt
 # pins: PREBUILT below | toolchain.sha256 (self-built compiler) | toolchain.src (source commit)
 # files: out/std-KEY (proved std+logic, reusable; old keys may be deleted by hand) out/crate out/test out/bin out/log
-#      std.sha256=hashes of packed std (cache, /mnt/project-files/toolchain/std/*.part.*); VZ_PROVE_STD=1 proves it instead
 # trust: out/std-KEY/*.ok is believed, as Bazel believes its cache; every other proof step runs afresh with an empty <output>.cache
 set -uo pipefail
 export LC_ALL=C
@@ -255,7 +254,6 @@ prove_logic() {
         echo "$library=$folder/src" >&4
       done 3> "$std/logic.hashes" 4> "$std/logic.list"
     test -s "$std/logic.list"' - "$SRC/rattle" "$STD" || return 1
-  sed "s|=$STD/|=@STD@/|; s|=$SRC/|=@SRC@/|" "$STD/logic.list" > "$STD/logic.list.in"
   load_logic
   rt 4 logic "$STD/logic" --crate-name logic "${LOGIC[@]}"
 }
@@ -537,40 +535,16 @@ run_units() {
   done
 }
 
-# Sets STD to the folder for this compiler, source and way of proving. It can be moved: only logic.list has whole paths.
-# If std isn't proved yet, takes a packed copy whose sha256 is in std.sha256.
+# std's proof files name each other and the sources by whole paths, so a copy elsewhere is "out of date": the key has both.
 std_key() {
-  KEY=$({ echo "$COMPILER_SHA $COMMIT $STD_REV"; declare -p STD_DEPS STD_DEPTH STD_OPEN; } | sha256sum)
+  local src=${RATTLE_SRC:-$CACHE/rattle-src-$TAG}
+  KEY=$({ echo "$COMPILER_SHA $COMMIT $STD_REV $(realpath -m "$src") $OUT"; declare -p STD_DEPS STD_DEPTH STD_OPEN; } | sha256sum)
   KEY=std-${KEY:0:16}
 }
 begin_std() {
-  local key it tmp sha
   std_key
-  key=$KEY
-  STD=$OUT/$key
+  STD=$OUT/$KEY
   mkdir -p "$STD"
-  if [[ ! -e $STD/std.ok && -z ${VZ_PROVE_STD:-} ]] && sha=$(grep -s "  $key.tgz\$" "$HERE/std.sha256"); then
-    tmp=$CACHE/$key.tgz
-    for it in "$tmp" "/mnt/project-files/toolchain/std/$key.tgz"; do
-      [[ $it == "$tmp" ]] || cat "$it".part.* > "$tmp" 2> /dev/null
-      [[ -f $tmp && $(sha_of "$tmp") == "${sha%% *}" ]] || continue
-      tar -C "$STD" --no-same-owner -xzf "$tmp" && break
-      note "can't unpack $tmp"
-      find "$STD" -maxdepth 1 -name '*.ok' -delete
-    done
-    [[ -e $STD/std.ok ]] || note 'no packed std with a pinned sha256, so proving it (9 min on 4 cores)'
-  fi
-  [[ ! -f $STD/logic.list.in ]] || sed "s|=@STD@/|=$STD/|; s|=@SRC@/|=$SRC/|" "$STD/logic.list.in" > "$STD/logic.list"
-}
-
-# Packs the proved std for others, and prints its line for std.sha256.
-pack() {
-  find_compiler || die "$WHY"
-  find_source || die "$WHY"
-  begin_std
-  [[ -e $STD/std.ok ]] || die 'std is not proved; run a build first'
-  tar -C "$STD" --sort=name --owner=0 --group=0 --numeric-owner --exclude=logic.list -cf - . | gzip -1n > "$STD.tgz" || die 'tar failed'
-  (cd "$OUT" && sha256sum "${STD##*/}.tgz")
 }
 
 ## commands
@@ -641,7 +615,6 @@ MAIN=$$
 case ${1:-} in
   build | test) build "$@" ;;
   fmt) format "${@:2}" ;;
-  pack) pack ;;
   std) build std ;;
   key) find_compiler || die "$WHY"; std_key; echo "$KEY" ;;
   compiler) if find_compiler; then echo "$COMPILER"; else note "$WHY"; exit 2; fi ;;
