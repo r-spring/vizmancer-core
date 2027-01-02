@@ -164,6 +164,16 @@ jobs:
             [ "$n" -gt 0 ] || echo "::error::FAIL vz test $CRATE exit=$rc (no FAIL line)"
           fi
           exit "$rc"
+      - name: Check the Studio graph protocol
+        if: matrix.crate == 'studio_graph'
+        run: |
+          python3 studio/check_native.py
+      - uses: actions/upload-artifact@v7
+        if: matrix.crate == 'studio_graph'
+        with:
+          name: studio-graph-linux-x86_64
+          path: out/bin/studio_graph
+          if-no-files-found: error
       - uses: actions/upload-artifact@v7
         if: failure()
         with:

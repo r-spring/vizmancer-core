@@ -1,6 +1,6 @@
 // Return a grouping key only when a single parameter changed.
 function parameterEdit(before, after) {
-  const structure = ({nodes, selected, ...rest}) =>
+  const structure = ({nodes, selected, selection, ...rest}) =>
     JSON.stringify([rest, nodes.map(({params, ...node}) => node)])
   if (structure(before) !== structure(after)) return null
   let edit = null
@@ -29,11 +29,12 @@ export function historyFor(model, refresh) {
 
   function record() {
     const current = entries[cursor]
-    const {selected, ...graph} = model
+    const {selected, selection, ...graph} = model
     // Selection changes should not consume undo steps or discard redo.
-    if (JSON.stringify({...current, selected: undefined}) === JSON.stringify(graph)) {
-      if (selected !== current.selected) lastEdit = null
+    if (JSON.stringify({...current, selected: undefined, selection: undefined}) === JSON.stringify(graph)) {
+      if (selected !== current.selected || JSON.stringify(selection) !== JSON.stringify(current.selection)) lastEdit = null
       current.selected = selected
+      current.selection = structuredClone(selection)
       return
     }
     const now = performance.now()

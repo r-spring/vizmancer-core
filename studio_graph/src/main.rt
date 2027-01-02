@@ -1,0 +1,104 @@
+// Studio topology check. Input is a seekable file on fd 0 containing decimal words:
+// node count, edge count, (inputs, outputs) per node, (source, destination, port)
+// per edge. Node and port indices start at zero. Each source uses output zero.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use graph::{Family, InDef, Op, OpDef, Types, World, connect, create_op, wires};
+
+const INPUT: InDef = InDef { family: Family::Top, need: false, label: "" };
+static BASE: OpDef = OpDef { name: "baseCOMP", ..OpDef::NONE };
+static SOURCE: OpDef = OpDef {
+    name: "sourceTOP", family: Family::Top, outs: &[Family::Top], ..OpDef::NONE
+};
+static EFFECT: OpDef = OpDef {
+    name: "effectTOP", family: Family::Top, ins: &[INPUT], outs: &[Family::Top], ..OpDef::NONE
+};
+static MIX: OpDef = OpDef {
+    name: "mixTOP", family: Family::Top, ins: &[INPUT, INPUT], outs: &[Family::Top], ..OpDef::NONE
+};
+static SINK: OpDef = OpDef {
+    name: "sinkTOP", family: Family::Top, ins: &[INPUT], ..OpDef::NONE
+};
+
+// A partial graph can have unconnected inputs. Only actual links constrain the
+// evaluation order. Remove ready nodes until everything resolves or a cycle remains.
+fn acyclic(w: &World, nodes: &[Op]) -> bool {
+    let mut ready: Vec<Op> = Vec::new();
+    while ready.len() < nodes.len() {
+        let before = ready.len();
+        for op in nodes.iter() {
+            if ready.contains(op) { continue; }
+            let mut blocked = false;
+            for link in wires(w, *op).iter() {
+                if let Some((src, _)) = *link {
+                    if !ready.contains(&src) { blocked = true; break; }
+                }
+            }
+            if !blocked { ready.push(*op); }
+        }
+        if ready.len() == before { return false; }
+    }
+    true
+}
+
+fn check(text: &str) -> bool {
+    let mut words: Vec<usize> = Vec::new();
+    for token in text.split_whitespace() {
+        if words.len() >= 1202 { return false; }
+        let value = match token.parse::<usize>() { Ok(v) => v, Err(_) => return false };
+        words.push(value);
+    }
+    if words.len() < 2 { return false; }
+    let n = words[0];
+    let e = words[1];
+    if n > 150 || e > 300 || words.len() != 2 + 2 * n + 3 * e { return false; }
+
+    let mut types = Types::new();
+    let defs: [&'static OpDef; 5] = [&BASE, &SOURCE, &EFFECT, &MIX, &SINK];
+    for def in defs.iter() {
+        if types.add(*def).is_err() { return false; }
+    }
+    let mut world = World::new(types);
+    let root = world.root();
+    let mut nodes: Vec<Op> = Vec::new();
+    let mut i: usize = 2;
+    while i < words.len() && nodes.len() < n {
+        if words.len() - i < 2 { return false; }
+        let kind = match (words[i], words[i + 1]) {
+            (0, 1) => "sourceTOP",
+            (1, 1) => "effectTOP",
+            (2, 1) => "mixTOP",
+            (1, 0) => "sinkTOP",
+            _ => return false,
+        };
+        match create_op(&mut world, root, kind, None) {
+            Ok(op) => nodes.push(op),
+            Err(_) => return false,
+        }
+        i += 2;
+    }
+    while i < words.len() {
+        if words.len() - i < 3 { return false; }
+        let a = words[i];
+        let b = words[i + 1];
+        let port = words[i + 2];
+        if a >= nodes.len() || b >= nodes.len() || port >= 2 { return false; }
+        let dst = nodes[b];
+        let existing = wires(&world, dst);
+        if port < existing.len() && existing[port].is_some() { return false; }
+        if connect(&mut world, nodes[a], 0, dst, Some(port)).is_err() { return false; }
+        i += 3;
+    }
+    acyclic(&world, &nodes)
+}
+
+fn main() -> u8 {
+    if let Ok(text) = std::fs::read_to_string("/dev/stdin") {
+        if check(text.as_str()) {
+            println!("OK");
+            return 0;
+        }
+    }
+    println!("ERROR");
+    1
+}

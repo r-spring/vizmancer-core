@@ -1,5 +1,6 @@
+import {inputs} from './render.js';
+
 const W = 146, H = 118;
-const inputs = type => type === 'blend' ? 2 : ['transform','levels','blur','invert','pixelate','output'].includes(type) ? 1 : 0;
 const inlet = (node, port) => node.y + H/2 + (inputs(node.type) === 2 ? (port ? 22 : -22) : 0);
 const tint = type => type === 'output' ? '#55d7b1' : type === 'blend' ? '#eea95e' : inputs(type) ? '#61bfff' : '#b59bff';
 const clamp = n => Math.min(2.5, Math.max(.15, n));
@@ -20,7 +21,13 @@ export function mountEditor(host, model, changed) {
     .vz-card.active{box-shadow:0 0 0 2px var(--tone),0 7px 20px #0008;z-index:2}
     .vz-card header{display:flex;align-items:center;gap:6px;height:27px;padding:0 9px;font:600 12px system-ui;text-transform:capitalize;pointer-events:none}
     .vz-card header:before{content:'';width:6px;height:6px;border-radius:50%;background:var(--tone)}
-    .vz-card small{margin-left:auto;color:#a9b2c0;font:10px monospace;max-width:60px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .vz-card header span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .vz-card small{color:#ffbc68;font:10px monospace}
+    .vz-card small:empty{display:none}
+    .vz-card .vz-preview{pointer-events:auto;padding:0;width:21px;height:19px;line-height:1;color:#acb5c6;background:#16191e;border:0;flex:none;cursor:pointer}
+    .vz-card .vz-preview:hover{color:white}
+    .vz-card .vz-preview[aria-pressed=true]{background:#70efc3;color:#102017}
+    .vz-box{position:absolute;pointer-events:none;z-index:3;background:#69d6ff18;border:1px solid #69d6ff}
     .vz-card canvas{display:block;width:130px;height:82px;margin:auto;pointer-events:none;object-fit:contain;background:#0b0d11;border-radius:2px}
     .vz-port{position:absolute;display:grid;place-items:center;width:24px;height:24px;transform:translate(-50%,-50%);cursor:crosshair}
     .vz-port:after{content:'';width:9px;height:9px;border:2px solid #151820;border-radius:50%;background:var(--tone)}
@@ -28,15 +35,25 @@ export function mountEditor(host, model, changed) {
     .vz-board .vz-fit{position:absolute;bottom:12px;right:12px;color:#ced6df;padding:6px 10px;border:1px solid #404853;background:#21262e;border-radius:5px;font:11px monospace;cursor:pointer;z-index:4}
     .vz-board .vz-fit:hover{background:#333c48}
     </style>
-    <div class="vz-board" role="group" tabindex="0" aria-label="Node graph. F fits all. Enter frames a node. Arrows move selection, Shift moves ten units. Escape clears selection. Delete removes selection.">
+    <div class="vz-board" role="group" tabindex="0" aria-label="Node graph. Shift drag to select. V toggles viewer. F fits all. Enter frames a node. Arrows move selection, Shift moves ten units. Escape clears selection. Delete removes selection.">
       <div class="vz-world"><svg class="vz-lines"></svg></div>
       <button type="button" class="vz-fit" title="Frame graph (F)"></button>
     </div>`;
   const board = host.querySelector('.vz-board'), world = board.firstElementChild;
   const lines = world.firstElementChild, fitButton = board.lastElementChild;
   const cards = new Map();
+  const box = document.createElement('div');
+  box.className='vz-box';
   let scale=1, dx=0, dy=0, drag=null;
   const node = id => model.nodes.find(n => n.id === id);
+  function select(ids, primary=ids.at(-1)) {
+    model.selection=ids;
+    model.selected=primary ?? null;
+  }
+  function preview(id) {
+    model.viewer=model.viewer===id ? null : id;
+    commit();
+  }
   function view() {
     world.style.transform = `translate(${dx}px,${dy}px) scale(${scale})`;
     const grid = scale * (scale < .5 ? 64 : 24);
@@ -61,7 +78,7 @@ export function mountEditor(host, model, changed) {
     dx=board.clientWidth/2-(n.x+W/2)*scale;
     dy=board.clientHeight/2-(n.y+H/2)*scale;
     view();
-    if(model.selected!==id) {model.selected=id; commit();}
+    if(model.selected!==id || model.selection.length>1) {select([id]); commit();}
     board.focus({preventScroll:true});
   }
   function point(e) {
@@ -96,6 +113,10 @@ export function mountEditor(host, model, changed) {
     }
   }
   function redraw() {
+    if (!node(model.selected)) select([]);
+    else if (!model.selection?.includes(model.selected)) select([model.selected]);
+    else select(model.selection.filter(id=>node(id)),model.selected);
+    if (model.viewer && !node(model.viewer)) model.viewer=null;
     for (const [id,card] of cards) {
       if (node(id)?.type !== card.dataset.type) { card.remove(); cards.delete(id); }
     }
@@ -105,15 +126,12 @@ export function mountEditor(host, model, changed) {
         card=document.createElement('div');
         card.className='vz-card';
         card.tabIndex=0;
-        card.setAttribute('role','button');
-        card.setAttribute('aria-label',n.type+' '+n.id+', select and frame');
-        card.title='Double-click or press Enter to frame';
+        card.setAttribute('role','group');
         card.dataset.id=n.id;
         card.dataset.type=n.type;
         card.style.setProperty('--tone',tint(n.type));
-        card.innerHTML='<header><span></span><small></small></header><canvas width="256" height="144"></canvas>';
-        card.querySelector('span').textContent=n.type;
-        card.querySelector('small').textContent=n.id;
+        card.innerHTML='<header><span></span><small></small><button type="button" class="vz-preview" title="Toggle viewer (V)">◉</button></header><canvas width="256" height="144"></canvas>';
+        card.querySelector('button').onclick=()=>{preview(card.dataset.id); board.focus({preventScroll:true});};
         card.querySelector('canvas').dataset.node=n.id;
         function port(index,y) {
           const el=document.createElement('div');
@@ -131,8 +149,16 @@ export function mountEditor(host, model, changed) {
       }
       card.style.left=n.x+'px';
       card.style.top=n.y+'px';
-      card.classList.toggle('active',model.selected===n.id);
-      card.setAttribute('aria-pressed',String(model.selected===n.id));
+      const active=model.selection.includes(n.id);
+      card.classList.toggle('active',active);
+      const label=n.label || n.type;
+      card.querySelector('span').textContent=label;
+      card.querySelector('small').textContent=n.bypass?'BYP':'';
+      card.title=label+' · '+n.type+' · '+n.id+'\nDouble-click to frame · Shift-click to toggle selection';
+      card.setAttribute('aria-label',label+(active?', selected':'')+(n.bypass?', bypassed':''));
+      const button=card.querySelector('button');
+      button.setAttribute('aria-label','Preview '+label);
+      button.setAttribute('aria-pressed',String(model.viewer===n.id));
     }
     drawLines();
   }
@@ -149,20 +175,33 @@ export function mountEditor(host, model, changed) {
     return false;
   }
   board.onpointerdown=e=>{
-    if(drag || e.button>1 || e.target===fitButton) return;
+    if(drag || e.button>1 || e.target.closest('button')) return;
     board.focus({preventScroll:true});
     board.setPointerCapture(e.pointerId);
     const card=e.target.closest('.vz-card'), n=card && node(card.dataset.id);
     const p=point(e), start={id:e.pointerId,x:e.clientX,y:e.clientY};
-    if(!n || e.button===1) drag={...start,kind:'pan',dx,dy,clear:e.button===0};
+    if(!n && e.button===0 && e.shiftKey) {
+      drag={...start,kind:'box',p};
+    }
+    else if(!n || e.button===1) drag={...start,kind:'pan',dx,dy,clear:e.button===0};
     else if(e.target.matches('.vz-port')) {
       const port=Number(e.target.dataset.port);
       const old=model.edges.find(edge=>edge.to===n.id && edge.port===port);
       drag={...start,kind:'wire',p,port,old,from:port<0?n:old?node(old.from):null,to:n};
       drawLines();
     } else {
-      drag={...start,kind:'move',n,ox:p.x-n.x,oy:p.y-n.y};
-      if(model.selected!==n.id) {model.selected=n.id; commit();}
+      const included=model.selection.includes(n.id);
+      if(e.shiftKey && included) {
+        select(model.selection.filter(id=>id!==n.id));
+        return commit();
+      }
+      if(!included || model.selected!==n.id) {
+        select(included ? model.selection : e.shiftKey ? [...model.selection,n.id] : [n.id],n.id);
+        commit();
+      }
+      const group=model.nodes.filter(item=>model.selection.includes(item.id))
+        .map(item=>({item,x:item.x,y:item.y}));
+      drag={...start,kind:'move',group,single:e.shiftKey?null:n.id};
     }
   };
   board.onpointermove=e=>{
@@ -173,14 +212,41 @@ export function mountEditor(host, model, changed) {
     if(drag.kind==='pan') {dx=drag.dx+a; dy=drag.dy+b; view(); return;}
     const p=point(e);
     if(drag.kind==='wire') { drag.p=p; drawLines(); }
-    else {drag.n.x=Math.round(p.x-drag.ox); drag.n.y=Math.round(p.y-drag.oy); redraw();}
+    else if(drag.kind==='box') {
+      if(!box.isConnected) world.append(box);
+      box.style.left=Math.min(drag.p.x,p.x)+'px';
+      box.style.top=Math.min(drag.p.y,p.y)+'px';
+      box.style.width=Math.abs(drag.p.x-p.x)+'px';
+      box.style.height=Math.abs(drag.p.y-p.y)+'px';
+    } else {
+      for(const {item,x,y} of drag.group) {
+        item.x=x+Math.round(a/scale);
+        item.y=y+Math.round(b/scale);
+        const card=cards.get(item.id);
+        card.style.left=item.x+'px';
+        card.style.top=item.y+'px';
+      }
+      drawLines();
+    }
   };
   board.onpointerup=e=>{
     if(drag?.id!==e.pointerId) return;
     const d=drag;
     drag=null;
-    if(d.kind==='pan' && !d.moved && d.clear) {model.selected=null; commit();}
-    if(d.kind==='move' && d.moved) commit();
+    if(d.kind==='pan' && !d.moved && d.clear) {select([]); commit();}
+    if(d.kind==='box') {
+      box.remove();
+      if(!d.moved) return;
+      const p=point(e);
+      const hits=model.nodes.filter(n=>n.x+W>=Math.min(p.x,d.p.x) && n.x<=Math.max(p.x,d.p.x)
+        && n.y+H>=Math.min(p.y,d.p.y) && n.y<=Math.max(p.y,d.p.y));
+      select(hits.map(n=>n.id));
+      return commit();
+    }
+    if(d.kind==='move') {
+      if(d.moved) return commit();
+      if(d.single && d.group.length>1) {select([d.single]); commit();}
+    }
     if(d.kind!=='wire') return;
     const target=document.elementFromPoint(e.clientX,e.clientY);
     const n=target?.closest('.vz-card'), port=Number(target?.dataset.port);
@@ -199,7 +265,7 @@ export function mountEditor(host, model, changed) {
     drawLines();
   };
   board.onlostpointercapture=e=>{
-    if(drag?.id===e.pointerId) {const moved=drag.kind==='move' && drag.moved; drag=null; drawLines(); if(moved) changed();}
+    if(drag?.id===e.pointerId) {const moved=drag.kind==='move' && drag.moved; box.remove(); drag=null; drawLines(); if(moved) changed();}
   };
   board.oncontextmenu=e=>{
     if(e.target.dataset.edge!==undefined) {
@@ -218,18 +284,28 @@ export function mountEditor(host, model, changed) {
     // Pointer capture can retarget the click to the board.
     const hit=document.elementFromPoint(e.clientX,e.clientY);
     const card=hit?.closest('.vz-card');
-    if(card && world.contains(card) && !hit.closest('.vz-port')) focusNode(card.dataset.id);
+    if(card && world.contains(card) && !hit.closest('.vz-port,button')) focusNode(card.dataset.id);
   };
   board.onkeydown=e=>{
-    if(drag || e.ctrlKey || e.metaKey || e.altKey) return;
+    if(drag || e.altKey || e.target.closest('button')) return;
+    if(e.ctrlKey || e.metaKey) {
+      if(e.key.toLowerCase()==='a') {
+        e.preventDefault(); e.stopPropagation();
+        select(model.nodes.map(n=>n.id)); commit();
+      }
+      return;
+    }
     const card=e.target.closest('.vz-card');
     const selected=node(model.selected);
-    if (e.target===fitButton) return;
     if(e.key.toLowerCase()==='f') fit();
+    else if(e.key.toLowerCase()==='v' && (card || selected)) {
+      e.preventDefault(); e.stopPropagation();
+      preview(card?.dataset.id ?? selected.id);
+    }
     else if(e.key==='Escape') {
       e.preventDefault(); e.stopPropagation();
       board.focus({preventScroll:true});
-      if(selected) {model.selected=null; commit();}
+      if(selected) {select([]); commit();}
     }
     else if((e.key==='Enter' && (card || selected)) || (card && e.key===' ')) {
       e.preventDefault(); e.stopPropagation();
@@ -238,16 +314,18 @@ export function mountEditor(host, model, changed) {
     else if(selected && ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)) {
       e.preventDefault(); e.stopPropagation();
       const step=e.shiftKey ? 10 : 1;
-      selected.x+=step*((e.key==='ArrowRight')-(e.key==='ArrowLeft'));
-      selected.y+=step*((e.key==='ArrowDown')-(e.key==='ArrowUp'));
+      for(const n of model.nodes) if(model.selection.includes(n.id)) {
+        n.x+=step*((e.key==='ArrowRight')-(e.key==='ArrowLeft'));
+        n.y+=step*((e.key==='ArrowDown')-(e.key==='ArrowUp'));
+      }
       commit();
     }
     else if(['Delete','Backspace'].includes(e.key) && model.selected!==null) {
       e.preventDefault(); e.stopPropagation();
-      const id=model.selected;
-      model.nodes=model.nodes.filter(n=>n.id!==id);
-      model.edges=model.edges.filter(edge=>edge.from!==id && edge.to!==id);
-      model.selected=null; commit();
+      const removed=new Set(model.selection);
+      model.nodes=model.nodes.filter(n=>!removed.has(n.id));
+      model.edges=model.edges.filter(edge=>!removed.has(edge.from) && !removed.has(edge.to));
+      select([]); commit();
     }
   };
   fitButton.onclick=()=>{fit(); board.focus();};

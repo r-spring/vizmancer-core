@@ -1,4 +1,6 @@
-import {schema} from './render.js';
+import {validateMods} from './modulation.js';
+import {validateTracks} from './animation.js';
+import {schema, inputs} from './render.js';
 
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const coordinate = value => Number.isFinite(value) && Math.abs(value) <= 1e6;
@@ -24,16 +26,24 @@ export function validate(raw) {
     const params = {};
     for (const field of schema[type]) {
       const value = Object.hasOwn(source, field.key) ? source[field.key] : field.value;
-      const valid = field.color
+      const valid = field.text ? typeof value === 'string' && value.length <= field.maxLength : field.color
         ? typeof value === 'string' && /^#[a-f0-9]{6}$/i.test(value)
         : Number.isFinite(value) && value >= field.min && value <= field.max &&
           (field.step !== 1 || Number.isInteger(value));
       if (!valid) throw new Error(`Invalid ${field.label} on ${id}.`);
       params[field.key] = value;
     }
-    const ports = type === 'blend' ? 2 : ['transform','levels','blur','invert','pixelate','output'].includes(type) ? 1 : 0;
+    const ports = inputs(type);
     index.set(id, {type, ports, parents: new Map()});
-    return {id, type, x, y, params};
+    const label = typeof item.label === 'string' ? item.label.slice(0,64) : '';
+    const tracks = validateTracks(item, schema[type]);
+    const mods = validateMods(item, schema[type]);
+    const interpolation = {};
+    for (const field of schema[type]) {
+      const mode = item.interpolation?.[field.key];
+      if (['linear','hold','smooth'].includes(mode)) interpolation[field.key] = mode;
+    }
+    return {id, type, x, y, params, label, tracks, mods, interpolation, bypass: ports > 0 && item.bypass === true};
   });
 
   const edges = raw.edges.map((edge, i) => {
@@ -58,5 +68,8 @@ export function validate(raw) {
     done.add(id);
   }
   for (const id of index.keys()) visit(id);
-  return {nodes, edges, selected: index.has(raw.selected) ? raw.selected : null};
+  const selected = index.has(raw.selected) ? raw.selected : null;
+  const selection = selected ? [...new Set([selected, ...(Array.isArray(raw.selection)
+    ? raw.selection.filter(id => index.has(id)) : [])])] : [];
+  return {nodes, edges, selected, selection, viewer: index.has(raw.viewer) ? raw.viewer : null};
 }

@@ -1,22 +1,90 @@
 <!doctype html>
-<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="icon" href="data:,"><title>Vizmancer Studio</title>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Vizmancer Studio</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#101216;color:#e6eaf1;font:13px system-ui;display:grid;grid-template-rows:48px 1fr 38px;height:100dvh}
-nav,footer,.bar{display:flex;align-items:center;gap:7px;padding:7px 12px;background:#191d24;border-bottom:1px solid #30353e;overflow:auto;white-space:nowrap}
-strong{font-size:16px;letter-spacing:-.5px;margin-right:16px}strong b{color:#70efc3;font-size:21px;margin-right:7px}
-button,select{font:inherit;background:#272d37;color:inherit;border:1px solid #383f49;border-radius:5px;padding:5px 10px;cursor:pointer}
-button:hover,select:hover{border-color:#70efc3}main{display:grid;grid-template-columns:1fr clamp(300px,32vw,650px);min-height:0}
-section{display:grid;grid-template-rows:auto 1fr;min-width:0;min-height:0}aside{overflow:auto;border-left:1px solid #353a42;background:#191d24}
-#screen{width:100%;display:block;background:black}#scope{height:92px;margin:10px 16px}
-h3{font:600 11px system-ui;letter-spacing:1.5px;text-transform:uppercase;color:#aeb8c6;padding:12px 16px;border-block:1px solid #30353e;margin:0 0 10px}
-label{display:grid;grid-template-columns:105px 1fr 52px;padding:7px 16px;gap:9px;align-items:center}
-input{min-width:0;width:100%;accent-color:#70efc3}output,#tick{font:12px monospace;color:#70efc3;text-align:right}
-#msg{margin-left:auto;color:#aeb8c6}#board{min-height:0;overflow:hidden}footer{border-top:1px solid #353a42}
-@media(max-width:700px){main{grid-template-columns:1fr;grid-template-rows:55% 45%}#screen{width:50%;float:left;margin-right:12px}#scope{display:none}#params{clear:both}}
+:root{color-scheme:dark;--bg:#101216;--panel:#191d24;--line:#303741;--accent:#70efc3;--muted:#aeb8c6;--side:clamp(330px,32vw,580px)}
+*{box-sizing:border-box;scrollbar-color:#46505f transparent;scrollbar-width:thin}
+body{margin:0;background:var(--bg);color:#e6eaf1;font:13px system-ui,sans-serif;display:grid;grid-template-rows:auto minmax(0,1fr) auto;height:100dvh;overflow:hidden}
+nav,footer,.bar{display:flex;align-items:center;gap:6px;padding:7px 12px;background:var(--panel);border-bottom:1px solid var(--line);overflow:auto;white-space:nowrap}
+nav{padding-block:10px;background:#15191f}
+nav strong{font-size:16px;letter-spacing:-.5px;margin-right:12px;display:flex;align-items:center}
+nav strong svg{margin-right:8px;color:var(--accent)}
+nav>* ,footer>*,.bar>*{flex-shrink:0}
+#demo{max-width:150px}#shot{margin-left:auto;background:#23463e;color:#b7fce3;border-color:#326757}
+button,select{font:inherit;background:#262c35;color:inherit;border:1px solid #39414d;border-radius:5px;padding:5px 10px;cursor:pointer;min-height:28px}
+button:disabled{opacity:.45;cursor:default}
+button:enabled:hover,select:hover{border-color:var(--accent);background-color:#2a3939}
+:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+main{display:grid;grid-template-columns:minmax(0,1fr) 7px var(--side);min-height:0}
+main>section{display:grid;grid-template-rows:auto minmax(0,1fr);min-width:0;min-height:0}
+#board{min-height:0;overflow:hidden}
+#split{cursor:col-resize;touch-action:none;background:#21262e;display:grid;place-items:center}
+#split::before{content:"";width:3px;height:38px;border-radius:3px;background:#535c69}
+#split:is(:hover,:focus-visible,:active)::before{background:var(--accent)}
+aside{overflow:auto;min-width:0;background:var(--panel)}
+aside .bar{padding-inline:8px;gap:5px;font-size:12px}
+aside .bar button,aside .bar select{padding-inline:6px}
+.fold{margin-right:auto;border-color:transparent;background:transparent;font-weight:600}
+.fold::before{content:"▾";display:inline-block;width:14px;color:var(--accent)}
+.fold[aria-expanded=false]::before{content:"▸"}
+#screen{width:100%;height:auto;aspect-ratio:16/9;object-fit:contain;display:block;background:black}
+#screen:fullscreen{width:100%;height:100%}
+#scope{height:92px;margin:10px 16px}
+#params h3{font:600 11px system-ui;letter-spacing:1.5px;text-transform:uppercase;color:var(--muted);padding:12px 16px;border-block:1px solid var(--line);margin:0 0 10px}
+input{min-width:0;width:100%;accent-color:var(--accent)}
+output,#tick{font:12px monospace;color:var(--accent);text-align:right}
+footer{border-top:1px solid var(--line);font-size:12px}
+#msg{margin-left:auto;color:var(--muted);white-space:normal;overflow-wrap:anywhere;flex:1 0 180px;text-align:right;max-height:3em;overflow:auto}
+#play{min-width:60px;color:var(--accent)}
+[hidden]{display:none!important}
+@media(max-width:1000px){nav{flex-wrap:wrap}nav,footer,.bar{padding:5px;gap:4px}button,select{padding:4px 7px;font-size:12px}nav strong{margin-right:4px}}
+@media(max-width:720px){
+  main{grid-template-columns:100%;grid-template-rows:minmax(0,52fr) minmax(0,48fr)}
+  #split{display:none}aside{border-top:2px solid #414955}
+  #screen{max-height:31dvh}#demo{max-width:115px}
+}
+@media(max-height:540px){nav{flex-wrap:nowrap}}
 </style>
-<nav><strong><b>◢</b>Vizmancer</strong><select id="demo" aria-label="Examples"></select><button id="open">Open</button><input hidden type="file" id="file" accept=".json"><button id="save">Save</button><button id="undo">Undo</button><button id="redo">Redo</button><button id="shot">Export PNG</button></nav>
-<main><section><div class="bar" id="tools"></div><div id="board"></div></section>
-<aside><div class="bar">Output · 960 × 540 <button id="full">Fullscreen</button></div><canvas id="screen" width="960" height="540"></canvas><div id="scope"></div><div id="params"></div></aside></main>
-<footer><button id="play">Pause</button><button id="reset">↤</button><span id="tick"></span><span id="msg">Drag ports to connect · F to frame · Delete to remove</span></footer>
-<script type="module" src="./app.js"></script></html>
+</head>
+<body>
+<nav aria-label="Project">
+  <strong><svg width="23" height="23" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M1 3h6l5 11 5-11h6L12 23Z"/><path d="M9 3h6l-3 7Z" opacity=".6"/></svg>Vizmancer</strong>
+  <select id="demo" aria-label="Examples"></select>
+  <button id="open">Open</button><input hidden type="file" id="file" accept=".json">
+  <button id="save">Save</button><button id="undo">Undo</button><button id="redo">Redo</button>
+  <button id="checkGraph">Check graph</button><button id="shot">Export PNG</button>
+</nav>
+<main>
+  <section aria-label="Node network">
+    <div class="bar" id="tools"></div>
+    <div id="board"></div>
+  </section>
+  <div id="split" role="separator" tabindex="0" aria-label="Inspector width" aria-controls="sidebar" aria-orientation="vertical" title="Drag or use arrow keys to resize. Double-click to reset."></div>
+  <aside id="sidebar" aria-label="Output and parameters">
+    <div class="bar">
+      <button class="fold" aria-expanded="true" aria-controls="screen">Viewer</button>
+      <select id="resolution" aria-label="Output resolution">
+        <option value="640">640 × 360</option>
+        <option value="960" selected>960 × 540</option>
+        <option value="1280">1280 × 720</option>
+        <option value="1920">1920 × 1080</option>
+      </select>
+      <button id="full">Fullscreen</button>
+    </div>
+    <canvas id="screen" width="960" height="540" aria-label="Graph preview"></canvas>
+    <div class="bar"><button class="fold" aria-expanded="true" aria-controls="scope">RGB histogram</button></div>
+    <div id="scope"></div>
+    <div id="params"></div>
+  </aside>
+</main>
+<footer>
+  <button id="play">Pause</button><button id="reset" aria-label="Return to start">↤</button>
+  <span id="tick"></span><span id="msg" role="status">Drag ports to connect · F to frame · Delete to remove</span>
+</footer>
+<script type="module" src="./app.js"></script>
+</body>
+</html>

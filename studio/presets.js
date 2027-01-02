@@ -5,6 +5,35 @@ const edge = (from, to, port = 0) => ({ from, to, port });
 export function presets() {
   return [
     {
+      name: "Prismatic Bloom",
+      selected: "petals",
+      nodes: [
+        {...node("petals", "stripes", 0, 0, {count: 9, angle: 20, speed: 0.25, low: "#15172e", high: "#ff8559"}),
+          label: "Pulse", tracks: {angle: [{time:0,value:20},{time:8,value:130},{time:16,value:20}]}},
+        node("fold", "kaleidoscope", 1, 0, {segments: 7, speed: 4}),
+        node("wash", "gradient", 1, 1, {low: "#07555c", high: "#470a62", speed: -7}),
+        node("mix", "blend", 2, 0, {mix: 0.85, mode: 1}),
+        node("out", "output", 3, 0)
+      ],
+      edges: [edge("petals","fold"), edge("fold","mix"), edge("wash","mix",1), edge("mix","out")]
+    },
+    {
+      name: "Orbit Study",
+      selected: "ring",
+      nodes: [
+        {...node("ring", "geometry", 0, 0), mods:{tilt:{source:'sine',rate:0.12,depth:0.45,cc:1}}},
+        node("echo", "feedback", 1, 0, {decay:0.72, zoom:1.05, angle:2}),
+        node("out", "output", 2, 0)
+      ],
+      edges: [edge("ring","echo"),edge("echo","out")]
+    },
+    {
+      name: "Signal Trace",
+      selected: "series",
+      nodes: [node("series","plot",0,0),node("out","output",1,0)],
+      edges: [edge("series","out")]
+    },
+    {
       name: "Aurora Veil",
       nodes: [
         node("veil", "noise", 0, 0, { scale: 2.2, speed: 0.12, detail: 3, low: "#02121f", high: "#37f5b4" }),

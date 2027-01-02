@@ -1,4 +1,7 @@
-import {schema} from './render.js';
+import {inputs, schema} from './render.js';
+import {mountMedia} from './media.js';
+import {mountModulation} from './modulation.js';
+import {mountAnimation} from './animation.js';
 
 function element(tag, text = '') {
   const el = document.createElement(tag);
@@ -6,7 +9,7 @@ function element(tag, text = '') {
   return el;
 }
 
-export function mountInspector(host, model, edited) {
+export function mountInspector(host, model, edited, notify) {
   const style = element('style', `
     .vz-inspector { padding-bottom:14px; color-scheme:dark }
     .vz-inspector h3 { display:flex; align-items:center; gap:8px; flex-wrap:wrap }
@@ -21,6 +24,8 @@ export function mountInspector(host, model, edited) {
       font:12px monospace; text-align:right }
     .vz-field input[type=color] { padding:0 2px; cursor:pointer }
     .vz-field select { grid-column:2 / -1 }
+    .vz-field input[type=text]:last-child { grid-column:2 / -1; text-align:left }
+    .vz-field input[type=checkbox]:last-child { width:16px; height:16px; margin:0 }
     .vz-field input[aria-invalid=true] { border-color:#ff8166 }
     .vz-inspector :focus-visible { outline:2px solid #70efc3; outline-offset:2px }
   `);
@@ -38,6 +43,37 @@ export function mountInspector(host, model, edited) {
     }
     heading.append(element('small', node.id));
     const fields = schema[node.type];
+    const ports = inputs(node.type);
+    function option(key, caption, type) {
+      const row = element('div');
+      row.className = 'vz-field';
+      const label = element('label', caption);
+      const input = element('input');
+      input.id = label.htmlFor = 'vz-node-' + key;
+      input.type = type;
+      row.append(label, input);
+      panel.append(row);
+      return input;
+    }
+    const name = option('label', 'Label', 'text');
+    name.maxLength = 64;
+    name.placeholder = node.type;
+    name.value = node.label ?? '';
+    name.oninput = () => {
+      node.label = name.value;
+      edited(true);
+    };
+    if (ports && node.type !== 'output') {
+      const bypass = option('bypass', 'Bypass', 'checkbox');
+      bypass.checked = Boolean(node.bypass);
+      bypass.onchange = () => {
+        node.bypass = bypass.checked;
+        edited(true);
+      };
+    }
+    if (['image','video','audio','camera'].includes(node.type)) {
+      mountMedia(panel, node, notify);
+    }
     const sync = [];
     if (fields.length) {
       const reset = element('button', 'Reset');
@@ -52,12 +88,12 @@ export function mountInspector(host, model, edited) {
     }
     for (const field of fields) {
       const {key, min, max, step, color} = field;
-      const mode = key === 'mode';
+      const mode = node.type === 'blend' && key === 'mode';
       const caption = mode ? 'Blend mode' : field.label;
       const row = element('div');
       row.className = 'vz-field';
       const label = element('label', caption);
-      const control = element(mode ? 'select' : 'input');
+      const control = element(mode ? 'select' : field.maxLength > 256 ? 'textarea' : 'input');
       control.id = label.htmlFor = 'vz-param-' + key;
       row.append(label, control);
       const current = () => node.params?.[key] ?? field.value;
@@ -74,7 +110,14 @@ export function mountInspector(host, model, edited) {
           entry.removeAttribute('aria-invalid');
         }
       }
-      if (mode) {
+      if (field.text) {
+        if (control.tagName === 'TEXTAREA') {
+          control.rows = 6;
+          control.style.cssText = 'grid-column:2/-1;resize:vertical;font:12px monospace;background:#101419;color:#baf6e2';
+        } else control.type = 'text';
+        control.maxLength = field.maxLength ?? 256;
+        control.oninput = () => commit(control.value);
+      } else if (mode) {
         ['Normal', 'Screen', 'Multiply', 'Overlay'].forEach((name, i) =>
           control.add(new Option(name, String(i))));
         control.onchange = () => commit(Number(control.value));
@@ -111,12 +154,16 @@ export function mountInspector(host, model, edited) {
       update();
       panel.append(row);
     }
+    if (fields.some(f => typeof f.value === 'number')) {
+      mountAnimation(panel, node, edited, fields);
+      mountModulation(panel, node, edited, fields);
+    }
     const incoming = model.edges.filter(e => e.to === node.id).sort((a,b) => a.port - b.port);
     for (const edge of incoming) {
       const source = model.nodes.find(n => n.id === edge.from);
-      if (source) panel.append(element('p', `Input ${edge.port + 1} ← ${source.type} · ${source.id}`));
+      if (source) panel.append(element('p', `Input ${edge.port + 1} ← ${source.label || source.type} · ${source.id}`));
     }
-    if (!incoming.length && !['noise','checker','color','gradient'].includes(node.type)) {
+    if (!incoming.length && ports) {
       panel.append(element('p', 'Connect a source to the input port.'));
     }
   }
