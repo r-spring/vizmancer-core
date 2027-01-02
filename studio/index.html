@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,"><title>Vizmancer Studio</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101216;color:#e6eaf1;font:13px system-ui;display:grid;grid-template-rows:48px 1fr 38px;height:100dvh}
+nav,footer,.bar{display:flex;align-items:center;gap:7px;padding:7px 12px;background:#191d24;border-bottom:1px solid #30353e;overflow:auto;white-space:nowrap}
+strong{font-size:16px;letter-spacing:-.5px;margin-right:16px}strong b{color:#70efc3;font-size:21px;margin-right:7px}
+button,select{font:inherit;background:#272d37;color:inherit;border:1px solid #383f49;border-radius:5px;padding:5px 10px;cursor:pointer}
+button:hover,select:hover{border-color:#70efc3}main{display:grid;grid-template-columns:1fr clamp(300px,32vw,650px);min-height:0}
+section{display:grid;grid-template-rows:auto 1fr;min-width:0;min-height:0}aside{overflow:auto;border-left:1px solid #353a42;background:#191d24}
+#screen{width:100%;display:block;background:black}#scope{height:92px;margin:10px 16px}
+h3{font:600 11px system-ui;letter-spacing:1.5px;text-transform:uppercase;color:#aeb8c6;padding:12px 16px;border-block:1px solid #30353e;margin:0 0 10px}
+label{display:grid;grid-template-columns:105px 1fr 52px;padding:7px 16px;gap:9px;align-items:center}
+input{min-width:0;width:100%;accent-color:#70efc3}output,#tick{font:12px monospace;color:#70efc3;text-align:right}
+#msg{margin-left:auto;color:#aeb8c6}#board{min-height:0;overflow:hidden}footer{border-top:1px solid #353a42}
+@media(max-width:700px){main{grid-template-columns:1fr;grid-template-rows:55% 45%}#screen{width:50%;float:left;margin-right:12px}#scope{display:none}#params{clear:both}}
+</style>
+<nav><strong><b>◢</b>Vizmancer</strong><select id="demo" aria-label="Examples"></select><button id="open">Open</button><input hidden type="file" id="file" accept=".json"><button id="save">Save</button><button id="undo">Undo</button><button id="redo">Redo</button><button id="shot">Export PNG</button></nav>
+<main><section><div class="bar" id="tools"></div><div id="board"></div></section>
+<aside><div class="bar">Output · 960 × 540 <button id="full">Fullscreen</button></div><canvas id="screen" width="960" height="540"></canvas><div id="scope"></div><div id="params"></div></aside></main>
+<footer><button id="play">Pause</button><button id="reset">↤</button><span id="tick"></span><span id="msg">Drag ports to connect · F to frame · Delete to remove</span></footer>
+<script type="module" src="./app.js"></script></html>
